@@ -32,3 +32,13 @@
 - **投递验证**：发给自己的纯文本/中文主题/中文文件名附件/仅 `--bcc` 自己均到达 Inbox；附件回读字节一致（元数据 size 仍比实际大 1 字节，符合 P4 的 EstimatedDataSize 偏差）。
 - **Bcc**：EAS raw SendMail 无独立信封参数，`Bcc` 必须写入 raw MIME 头才能被服务器路由（仅 Bcc 的测试信成功到达）；CLI 用户可见输出只显示数量，不打印 Bcc 地址。
 - **`SaveInSentItems=1` 在本服务器（mail.example.com）不生效**：`sync -f 已发送` 无新增；query 参数顺序（尾/首）与值 `1`/`true` 均测过；发信仍保留该参数以兼容其它 EAS 服务器。
+
+## P6 实测（2026-12-22）
+
+- **触发变更（mark/delete）**：`Cmd=Sync`，`Collection` 子元素顺序 `SyncKey、CollectionId、DeletesAsMoves（0/1）、GetChanges=0、Commands`，无 Options；`Commands/Change{ServerId, ApplicationData{Email:Read=1|0}}` 或 `Commands/Delete{ServerId}`。非幂等不重试。
+- **变更响应**：`Sync/Collections/Collection{SyncKey, CollectionId, Status=1, Responses{Change|Delete{ServerId, Status=1}}}`；逐项 Status=1 才是成功；`SyncKey` 可能不变。P3 普通同步解析只读 `Commands`，变更 ack 在 `Responses`，需单独解析。
+- **MoveItems**：page 5 `MoveItems/Move{SrcMsgId, SrcFldId, DstFldId}`；响应 `MoveItems/Response{SrcMsgId, Status, DstMsgId}`，**Status==3 成功**（非 1）；`DstMsgId` 为目标文件夹前缀 + 原后缀（如 `1:xxx` → `5:xxx` / `1:xxx`）。
+- **服务端 Move 不同步事件**：Move 后源文件夹普通 Sync 不回传 Delete 事件，Move 回 Inbox 后也不回传 Add 事件；因此客户端成功后必须本地 relocate 消息行/更新 ServerId。目标文件夹 bootstrap/全量 Sync 能看到消息。
+- **软删除 vs 永久删除**：`DeletesAsMoves=1` 把消息移入已删除文件夹（`4:<后缀>`），源文件夹后续普通 Sync 会下发 `Commands/Delete`；`DeletesAsMoves=0`（含在已删除文件夹中删除）为永久删除，之后两处都不再出现。
+- **SyncKey 观察**：全量 bootstrap（SyncKey=0）后文件夹 key 回到 `1` → 后续页面 `101…`；本地较早的 key 会被服务器判为无效（`Status=3`），P3 的 invalid-key re-bootstrap 路径可自动恢复。变更请求返回失败（如 key 冲突/失效）时不得修改本地 DB。
+- **主控验收**：mark read/unread、move Inbox→垃圾邮件→Inbox、软删→已删除、永久删除均通过服务器全量 Sync 回读确认（`Email.Read` / 所在文件夹）。

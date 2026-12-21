@@ -16,7 +16,7 @@
 | P3 | Sync + 本地库 + `list`/`read` | ✅ 已完成 2026-12-22 | `sync` 同步 Inbox 200 封左右；`list` / `read` 正常显示 |
 | P4 | 附件（列表 + 下载） | ✅ 已完成 2026-12-22 | 下载附件字节数与服务器一致、PKCS7 魔数正确 |
 | P5 | 发信（raw MIME + 附件） | ✅ 已完成 2026-12-22 | `send` 给自己发信，Inbox 同步可见 |
-| P6 | 邮件状态变更（已读/移动/删除） | 待开始 | 三种操作后服务器侧同步回读验证 |
+| P6 | 邮件状态变更（已读/移动/删除） | ✅ 已完成 2026-12-22 | 三种操作后服务器侧同步回读验证 |
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | 待开始 | 二次 `sync` 只拉变化；`search` 有结果 |
 | P8 | S/MIME 解密/验签 | 待开始 | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | 待开始 | `login` 存 Keychain；README/帮助完整 |
@@ -169,10 +169,10 @@ eas-cli sync && eas-cli list -n 3     # 能看到自己发的测试信
 ## P6 · 邮件状态变更（已读/移动/删除）
 
 任务：
-- [ ] `eas/sync.rs` 扩展：`Sync` 请求带 `Commands.Change`（`ApplicationData` 里 `Email.Read`）与 `Commands.Delete`（`DeletesAsMoves`）
-- [ ] `eas/move.rs`：`MoveItems`（page 5）`Move{SrcMsgId, SrcFldId, DstFldId}` + 响应 Status
-- [ ] CLI：`mark <id> --read|--unread`、`move <id> <folder>`、`delete <id> [--permanent]`
-- [ ] 本地 DB 同步更新
+- [x] `eas/sync.rs` 扩展：`Sync` 请求带 `Commands.Change`（`ApplicationData` 里 `Email.Read`）与 `Commands.Delete`（`DeletesAsMoves`）
+- [x] `eas/move.rs`：`MoveItems`（page 5）`Move{SrcMsgId, SrcFldId, DstFldId}` + 响应 Status
+- [x] CLI：`mark <id> --read|--unread`、`move <id> <folder>`、`delete <id> [--permanent]`
+- [x] 本地 DB 同步更新
 
 **验收**（每项都要服务器回读确认）：
 ```
@@ -181,6 +181,13 @@ eas-cli move <id> 垃圾邮件 &&  eas-cli sync -f 垃圾邮件 && eas-cli list 
 eas-cli delete <id> && eas-cli sync && 确认从 Inbox 消失
 ```
 - 注意：Sync 变更请求用当前 SyncKey，成功后必须更新本地 SyncKey
+
+**验收记录（2026-12-22，主控实测，隔离 HOME + 独立 DB）**：用新发的测试信逐项实测并 Python 全量 Sync 回读服务器状态确认：
+- `mark <id> --read` / `--unread`：响应逐项 `Status=1`、SyncKey 保存，本地 read 更新；服务器回读 `Email.Read=1/0` 一致。
+- `move <id> 垃圾邮件`：MoveItems 返回 `Status=3`、`DstMsgId=5:<后缀>`；本地行移入垃圾邮件（附件/正文保留）；`sync -f 垃圾邮件` 正常；服务器回读 Junk 有、Inbox 无；再 move 回 `收件箱`（`DstMsgId=1:<后缀>`）回读 Inbox 有、Junk 无。
+- `delete <id>`（`DeletesAsMoves=1`）：本地行 relocate 到已删除为 `4:<后缀>`；`sync` Inbox 收到 `deletes=1`；服务器回读 Deleted 有、Inbox 无。
+- `delete <id> --permanent`（在已删除文件夹，`DeletesAsMoves=0`）：本地行删除；服务器回读三个文件夹均无。
+独立审查两轮：第一轮 2 should-fix（顶层 Status 被 Collection Status 吞掉、成功响应缺 SyncKey 静默沿用）+ 3 nit，已修复（保留双 Status 严格校验、要求响应非空 SyncKey、已删除文件夹软删不 no-op、网络错误测试、本地校验先于凭据解析）；复审通过（273 tests）。
 
 ---
 
@@ -267,7 +274,7 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 
 1. **HTML-only 邮件正文**（P3）——决定读信是否残废，最优先确认
 2. **SaveInSentItems 是否生效**（P5）——决定已发送副本
-3. **Sync Change/Delete 语义**（P6）——移动/删除/已读是否走 Sync 还是 MoveItems
+3. ~~**Sync Change/Delete 语义**（P6）~~ 已验证（2026-12-22）：读状态/删除走 Sync Commands（响应在 `Responses`），移动走 MoveItems（Status=3 成功）；详见 `docs/eas-notes.md`
 4. **S/MIME `security cms` 解密**（P8）——钥匙串身份是否可用
 5. ~~**发信签名+加密的互操作**（P8b）~~ 已用 openssl cms sign+encrypt 经 EAS 12.0 实测往返通过（2026-12-22，见 DESIGN §8.2 实测结果）；待对方客户端实际打开确认
 6. 以上每项验证完，结果补进 `DESIGN.md` §2 或 `docs/eas-notes.md`
