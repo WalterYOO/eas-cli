@@ -1,10 +1,8 @@
-// DESIGN.md §3.2 规划的存储/时间/MIME 依赖在 P3+ 才会实际使用；Cargo 1.100 的
+// DESIGN.md §3.2 规划的 MIME 依赖在 P5+ 才会实际使用；Cargo 1.100 的
 // `cargo::unused_dependencies` lint 默认会告警，这里用 `as _` 占位引用保留依赖，
-// 避免恢复 `[lints.cargo]` 配置。P3+ 真正使用后即可删除这几行。
+// 避免恢复 `[lints.cargo]` 配置。P3 已实际使用 chrono / rusqlite，故移除对应占位行。
 use anyhow as _;
-use chrono as _;
 use mail_builder as _;
-use rusqlite as _;
 
 mod cli;
 mod config;
@@ -32,6 +30,9 @@ use crate::eas::folder_sync;
 use crate::eas::models::Folder;
 use crate::eas::transport::{Transport, TransportConfig};
 use crate::error::{Error, Result};
+use crate::service::read as read_service;
+use crate::service::sync as sync_service;
+use crate::store::{Store, StoredMessage};
 
 fn main() {
     let cli = Cli::parse();
@@ -51,6 +52,21 @@ fn run(cli: Cli) -> Result<()> {
         } => run_login(&config_path, &email, &server, password_stdin, cli.json),
         Command::Whoami => run_whoami(&config_path, cli.json),
         Command::Folders => run_folders(&config_path, cli.json),
+        Command::Sync { folder, all } => run_sync(&config_path, folder.as_deref(), all, cli.json),
+        Command::List {
+            folder,
+            unread,
+            limit,
+            search,
+        } => run_list(
+            &config_path,
+            folder.as_deref(),
+            unread,
+            limit,
+            search.as_deref(),
+            cli.json,
+        ),
+        Command::Read { id, fetch } => run_read(&config_path, &id, fetch, cli.json),
     }
 }
 
@@ -167,6 +183,438 @@ fn run_folders(config_path: &Path, json: bool) -> Result<()> {
         print!("{}", format_folder_rows(&response.folders));
     }
     Ok(())
+}
+
+fn open_store() -> Result<Store> {
+    let path = store::default_db_path().ok_or_else(|| {
+        Error::Config("cannot determine data directory (HOME unset?)".to_string())
+    })?;
+    Store::open(&path)
+}
+
+fn local_account(store: &Store, account: &AccountConfig) -> Result<store::Account> {
+    store.account_by_email(&account.email)?.ok_or_else(|| {
+        Error::Config(format!(
+            "no local mailbox data for {}; run `eas-cli sync` first",
+            account.email
+        ))
+    })
+}
+
+fn run_sync(config_path: &Path, folder: Option<&str>, all: bool, json: bool) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let store = open_store()?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+
+    let mut options = sync_service::SyncOptions::from_sync_config(&config.sync);
+    options.folder = folder.map(str::to_string);
+    options.all = all;
+    let outcome = sync_service::sync_folders(&store, &transport, account, &options)?;
+
+    if json {
+        println!("{}", to_json(&outcome)?);
+    } else {
+        print!("{}", format_sync_outcome(&outcome));
+    }
+    Ok(())
+}
+
+fn run_list(
+    config_path: &Path,
+    folder: Option<&str>,
+    unread: bool,
+    limit: u32,
+    search: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    let local = local_account(&store, account)?;
+    let folder = sync_service::resolve_folder(&store, local.id, folder)?;
+    let messages = store.list_messages(folder.id, unread, Some(limit), search)?;
+
+    if json {
+        println!("{}", to_json(&messages)?);
+    } else {
+        print!("{}", format_message_table(&messages));
+    }
+    Ok(())
+}
+
+fn run_read(config_path: &Path, id: &str, force_fetch: bool, json: bool) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    let mut message = read_service::resolve_message(&store, id)?;
+
+    let fetch_outcome = fetch_for_read(&store, account, &mut message, force_fetch, &|email| {
+        keychain::resolve_password(email).map(|(_source, password)| password)
+    })?;
+
+    if let Some(warning) = &fetch_outcome.warning {
+        eprintln!("eas-cli: warning: {warning}");
+    }
+    let smime_hint = read_service::smime_hint(&message);
+
+    if json {
+        let output = ReadOutput {
+            message: &message,
+            fetched: fetch_outcome.fetched,
+            truncated: fetch_outcome.truncated,
+            fetch_warning: fetch_outcome.warning.as_deref(),
+            smime_hint,
+        };
+        println!("{}", to_json(&output)?);
+    } else {
+        print!("{}", format_message_detail(&message, smime_hint));
+    }
+    Ok(())
+}
+
+/// 解析凭据并在需要时 Fetch 正文；Fetch 所需的凭据解析遇到 Auth 错误且本地已有正文时
+/// 降级为 warning，仍输出本地缓存内容（本地无正文时继续返回错误）。
+fn fetch_for_read(
+    store: &Store,
+    account: &AccountConfig,
+    message: &mut StoredMessage,
+    force_fetch: bool,
+    resolve_credentials: &dyn Fn(&str) -> Result<String>,
+) -> Result<read_service::FetchOutcome> {
+    if !read_service::needs_fetch(message, force_fetch) {
+        return Ok(read_service::FetchOutcome {
+            fetched: false,
+            truncated: false,
+            warning: None,
+        });
+    }
+    match resolve_credentials(&account.email) {
+        Ok(password) => {
+            let transport = Transport::new(TransportConfig::from_account(account, &password));
+            read_service::ensure_full_body(store, &transport, message, force_fetch)
+        }
+        Err(err)
+            if matches!(err, Error::Auth(_))
+                && message
+                    .body_text
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty()) =>
+        {
+            Ok(read_service::FetchOutcome {
+                fetched: false,
+                truncated: false,
+                warning: Some(format!(
+                    "failed to resolve credentials for {}: {err}; showing locally cached content",
+                    account.email
+                )),
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ReadOutput<'a> {
+    #[serde(flatten)]
+    message: &'a StoredMessage,
+    fetched: bool,
+    truncated: bool,
+    fetch_warning: Option<&'a str>,
+    smime_hint: Option<&'static str>,
+}
+
+fn format_sync_outcome(outcome: &sync_service::SyncOutcome) -> String {
+    if outcome.folders.is_empty() {
+        return "no mail folders to sync\n".to_string();
+    }
+    let mut out = String::new();
+    for folder in &outcome.folders {
+        let key = folder.final_sync_key.as_deref().unwrap_or("-");
+        out.push_str(&format!(
+            "{} ({}): adds={} updates={} deletes={} pages={} sync_key={}",
+            folder.folder,
+            folder.server_id,
+            folder.adds,
+            folder.updates,
+            folder.deletes,
+            folder.pages,
+            key
+        ));
+        if folder.rebootstrapped {
+            out.push_str(" (re-bootstrapped)");
+        }
+        out.push('\n');
+        if folder.hit_max_pages {
+            out.push_str(
+                "warning: reached max_pages with MoreAvailable still set; run `eas-cli sync` again to continue\n",
+            );
+        }
+    }
+    out
+}
+
+fn format_received_local(raw: Option<&str>, format: &str) -> String {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => "-".to_string(),
+        Some(text) => match chrono::DateTime::parse_from_rfc3339(text) {
+            Ok(datetime) => datetime
+                .with_timezone(&chrono::Local)
+                .format(format)
+                .to_string(),
+            Err(_) => text.to_string(),
+        },
+    }
+}
+
+fn sanitize_cell(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_was_space = false;
+    for ch in text.chars() {
+        let ch = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if ch == ' ' {
+            if !last_was_space {
+                out.push(' ');
+            }
+            last_was_space = true;
+        } else {
+            out.push(ch);
+            last_was_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+fn char_width(ch: char) -> usize {
+    let code = ch as u32;
+    if ch.is_control() {
+        return 0;
+    }
+    // 组合附加符号宽度 0。
+    if matches!(code, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x20D0..=0x20FF) {
+        return 0;
+    }
+    if code < 0x1100 {
+        return 1;
+    }
+    // CJK、全角、韩文等常见宽字符按 2 列处理。
+    if matches!(
+        code,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if display_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let width = char_width(ch);
+        if used + width + 1 > max_width {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push('…');
+    out
+}
+
+fn pad_to_width(text: &str, width: usize) -> String {
+    let current = display_width(text);
+    let mut out = text.to_string();
+    if current < width {
+        out.push_str(&" ".repeat(width - current));
+    }
+    out
+}
+
+fn format_message_table(messages: &[StoredMessage]) -> String {
+    const FROM_MAX_WIDTH: usize = 28;
+    const SUBJECT_MAX_WIDTH: usize = 40;
+    let headers = ["id", "日期", "发件人", "主题", "已读"];
+    let rows: Vec<[String; 5]> = messages
+        .iter()
+        .map(|message| {
+            let from = sanitize_cell(message.from_addr.as_deref().unwrap_or("-"));
+            let subject = sanitize_cell(message.subject.as_deref().unwrap_or("(no subject)"));
+            [
+                message.id.to_string(),
+                format_received_local(message.received_at.as_deref(), "%Y-%m-%d %H:%M"),
+                truncate_to_width(&from, FROM_MAX_WIDTH),
+                truncate_to_width(&subject, SUBJECT_MAX_WIDTH),
+                if message.read { "已读" } else { "未读" }.to_string(),
+            ]
+        })
+        .collect();
+
+    let mut widths = [0usize; 5];
+    for (index, header) in headers.iter().enumerate() {
+        widths[index] = display_width(header);
+    }
+    for row in &rows {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(display_width(cell));
+        }
+    }
+
+    let mut out = String::new();
+    let header_cells: Vec<String> = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| {
+            if index + 1 == headers.len() {
+                header.to_string()
+            } else {
+                pad_to_width(header, widths[index])
+            }
+        })
+        .collect();
+    out.push_str(&header_cells.join("  "));
+    out.push('\n');
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| {
+                if index + 1 == row.len() {
+                    cell.clone()
+                } else {
+                    pad_to_width(cell, widths[index])
+                }
+            })
+            .collect();
+        out.push_str(&cells.join("  "));
+        out.push('\n');
+    }
+    out
+}
+
+/// 正文的最小终端控制字符清理：保留正常换行与制表符，移除 ESC 等控制字符
+/// （防止终端转义序列注入）；CRLF/孤立 CR 归一为 LF。
+fn sanitize_body_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(ch),
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_attachment_summary(message: &StoredMessage) -> String {
+    let count = message.attachments.len();
+    if count == 0 {
+        return "0".to_string();
+    }
+    let names: Vec<String> = message
+        .attachments
+        .iter()
+        .map(|attachment| {
+            let raw = attachment
+                .display_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&attachment.file_reference);
+            sanitize_cell(raw)
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        count.to_string()
+    } else {
+        format!("{count} ({})", names.join(", "))
+    }
+}
+
+fn format_message_detail(message: &StoredMessage, smime_hint: Option<&str>) -> String {
+    let to = if message.to_addrs.is_empty() {
+        "-".to_string()
+    } else {
+        sanitize_cell(&message.to_addrs.join(", "))
+    };
+    let cc = if message.cc_addrs.is_empty() {
+        "-".to_string()
+    } else {
+        sanitize_cell(&message.cc_addrs.join(", "))
+    };
+    let mut out = String::new();
+    out.push_str(&format!(
+        "ID: {} (ServerId: {})\n",
+        message.id,
+        sanitize_cell(&message.server_id)
+    ));
+    out.push_str(&format!(
+        "From: {}\n",
+        sanitize_cell(message.from_addr.as_deref().unwrap_or("-"))
+    ));
+    out.push_str(&format!("To: {to}\n"));
+    out.push_str(&format!("Cc: {cc}\n"));
+    out.push_str(&format!(
+        "Subject: {}\n",
+        sanitize_cell(message.subject.as_deref().unwrap_or("(no subject)"))
+    ));
+    out.push_str(&format!(
+        "Date: {}\n",
+        sanitize_cell(&format_received_local(
+            message.received_at.as_deref(),
+            "%Y-%m-%d %H:%M:%S %:z"
+        ))
+    ));
+    out.push_str(&format!(
+        "Attachments: {}\n",
+        format_attachment_summary(message)
+    ));
+    if let Some(hint) = smime_hint {
+        out.push_str(&format!("Note: {}\n", sanitize_cell(hint)));
+    }
+    out.push('\n');
+    match message.body_text.as_deref() {
+        Some(text) if !text.is_empty() => {
+            let text = sanitize_body_text(text);
+            out.push_str(&text);
+            if !text.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        _ => out.push_str("(empty body)\n"),
+    }
+    out
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -832,5 +1280,239 @@ mod tests {
         assert!(!path.exists());
         assert!(calls.borrow().is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn sample_stored_message(id: i64) -> StoredMessage {
+        StoredMessage {
+            id,
+            folder_id: 1,
+            server_id: format!("1:msg{id}"),
+            subject: Some(
+                "A very long subject line that should be truncated in the list table output"
+                    .to_string(),
+            ),
+            from_addr: Some("Alice Example <alice@example.com>".to_string()),
+            to_addrs: vec![
+                "bob@example.com".to_string(),
+                "carol@example.com".to_string(),
+            ],
+            cc_addrs: vec![],
+            received_at: Some("2026-12-20T10:00:00.000Z".to_string()),
+            read: false,
+            importance: 1,
+            message_class: Some("IPM.Note".to_string()),
+            body_text: Some("Hello body".to_string()),
+            body_state: "full".to_string(),
+            has_attachments: false,
+            smime: None,
+            attachments: vec![],
+        }
+    }
+
+    #[test]
+    fn truncation_and_width_helpers_handle_cjk() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("收件箱"), 6);
+        assert_eq!(truncate_to_width("abcdef", 4), "abc…");
+        assert_eq!(truncate_to_width("收件箱邮件", 5), "收件…");
+        assert_eq!(truncate_to_width("abc", 4), "abc");
+        assert_eq!(truncate_to_width("abc", 0), "");
+        assert_eq!(pad_to_width("收件", 5), "收件 ");
+        assert_eq!(sanitize_cell(" a\n b\t c "), "a b c");
+    }
+
+    #[test]
+    fn format_message_table_has_header_truncated_subject_and_read_column() {
+        let mut unread = sample_stored_message(1);
+        let mut read = sample_stored_message(2);
+        read.subject = Some("Short".to_string());
+        read.read = true;
+        read.received_at = Some("not-a-date".to_string());
+        let table = format_message_table(&[unread.clone(), read]);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("id"));
+        assert!(lines[0].contains("主题"));
+        assert!(lines[1].starts_with('1'));
+        assert!(lines[1].contains('…'));
+        assert!(lines[1].ends_with("未读"));
+        assert!(lines[2].starts_with('2'));
+        assert!(lines[2].contains("Short"));
+        assert!(lines[2].contains("not-a-date"));
+        assert!(lines[2].ends_with("已读"));
+        // 行内列位置对齐（按显示宽度）。
+        unread.read = true;
+        assert!(format_message_table(&[unread]).lines().count() == 2);
+        assert_eq!(format_message_table(&[]).lines().count(), 1);
+    }
+
+    #[test]
+    fn format_message_detail_prints_headers_date_attachments_and_body() {
+        let mut message = sample_stored_message(7);
+        message.received_at = Some("not-a-date".to_string());
+        message.attachments = vec![crate::store::StoredAttachment {
+            id: 1,
+            display_name: Some("smime.p7m".to_string()),
+            file_reference: "ref".to_string(),
+            size: None,
+            is_inline: false,
+            content_id: None,
+            local_path: None,
+        }];
+        message.body_text = None;
+        let hint = read_service::smime_hint(&message);
+        assert!(hint.is_some());
+        let detail = format_message_detail(&message, hint);
+        assert!(detail.contains("ID: 7 (ServerId: 1:msg7)"));
+        assert!(detail.contains("From: Alice Example <alice@example.com>"));
+        assert!(detail.contains("To: bob@example.com, carol@example.com"));
+        assert!(detail.contains("Cc: -"));
+        assert!(detail.contains("Subject: A very long subject"));
+        assert!(detail.contains("Date: not-a-date"));
+        assert!(detail.contains("Attachments: 1"));
+        assert!(detail.contains("Note: S/MIME encrypted"));
+        assert!(detail.contains("(empty body)"));
+
+        // RFC3339 UTC 会转换为本地时区显示。
+        message.received_at = Some("2026-12-20T10:00:00Z".to_string());
+        let local = format_received_local(message.received_at.as_deref(), "%Y-%m-%d %H:%M:%S %:z");
+        assert!(local.starts_with("2026-12-20 ") || local.starts_with("2026-12-21 "));
+        assert_eq!(format_received_local(None, "%Y"), "-");
+    }
+
+    #[test]
+    fn format_sync_outcome_prints_counts_key_and_max_pages_hint() {
+        let outcome = sync_service::SyncOutcome {
+            folders: vec![
+                sync_service::FolderSyncSummary {
+                    folder_id: 1,
+                    folder: "收件箱".to_string(),
+                    server_id: "1".to_string(),
+                    folder_type: 2,
+                    adds: 3,
+                    updates: 1,
+                    deletes: 2,
+                    pages: 4,
+                    final_sync_key: Some("12".to_string()),
+                    hit_max_pages: false,
+                    rebootstrapped: true,
+                },
+                sync_service::FolderSyncSummary {
+                    folder_id: 2,
+                    folder: "已发送".to_string(),
+                    server_id: "3".to_string(),
+                    folder_type: 5,
+                    adds: 0,
+                    updates: 0,
+                    deletes: 0,
+                    pages: 2,
+                    final_sync_key: None,
+                    hit_max_pages: true,
+                    rebootstrapped: false,
+                },
+            ],
+        };
+        let text = format_sync_outcome(&outcome);
+        assert!(text.contains(
+            "收件箱 (1): adds=3 updates=1 deletes=2 pages=4 sync_key=12 (re-bootstrapped)"
+        ));
+        assert!(text.contains("已发送 (3): adds=0 updates=0 deletes=0 pages=2 sync_key=-"));
+        assert!(text.contains("max_pages"));
+        assert_eq!(
+            format_sync_outcome(&sync_service::SyncOutcome { folders: vec![] }),
+            "no mail folders to sync\n"
+        );
+    }
+    #[test]
+    fn format_message_detail_sanitizes_control_chars_and_summarizes_attachments() {
+        let mut message = sample_stored_message(8);
+        message.subject = Some("Sub\x1b]0;evil\x07ject".to_string());
+        message.from_addr = Some("Alice\x1b[31m <alice@example.com>".to_string());
+        message.to_addrs = vec!["bob\x07@example.com".to_string()];
+        message.body_text = Some("line1\r\nline2\tindented\x1b[31mred\x1b[0m\nend".to_string());
+        message.attachments = vec![crate::store::StoredAttachment {
+            id: 1,
+            display_name: Some("a\x1b[31m.txt".to_string()),
+            file_reference: "ref".to_string(),
+            size: None,
+            is_inline: false,
+            content_id: None,
+            local_path: None,
+        }];
+        let detail = format_message_detail(&message, None);
+        assert!(!detail.contains('\x1b'), "ESC must be stripped: {detail:?}");
+        assert!(!detail.contains('\x07'), "BEL must be stripped: {detail:?}");
+        assert!(detail.contains("line1\nline2\tindented[31mred[0m\nend"));
+        assert!(detail.contains("Attachments: 1 (a [31m.txt)"));
+    }
+
+    #[test]
+    fn fetch_for_read_degrades_auth_failure_when_local_body_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-fetch-degrade",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+
+        let mut message = sample_stored_message(1);
+        message.body_state = "partial".to_string();
+        message.body_text = Some("locally cached body".to_string());
+        let calls = Cell::new(0);
+        let outcome = fetch_for_read(&store, &account, &mut message, false, &|_email| {
+            calls.set(calls.get() + 1);
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect("auth failure should degrade when local body exists");
+        assert!(!outcome.fetched);
+        assert!(!outcome.truncated);
+        let warning = outcome.warning.expect("degrade warning");
+        assert!(warning.contains("credentials"), "warning={warning}");
+        assert!(warning.contains("cached"), "warning={warning}");
+        assert_eq!(message.body_text.as_deref(), Some("locally cached body"));
+        assert_eq!(message.body_state, "partial");
+        assert_eq!(calls.get(), 1);
+
+        // 本地没有正文时 Auth 错误仍然返回错误。
+        let mut empty = sample_stored_message(2);
+        empty.body_state = "missing".to_string();
+        empty.body_text = None;
+        let err = fetch_for_read(&store, &account, &mut empty, false, &|_email| {
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect_err("missing local body should surface auth error");
+        assert!(matches!(err, Error::Auth(_)), "got {err:?}");
+
+        // 非 Auth 错误即使本地有正文也不降级。
+        let err = fetch_for_read(&store, &account, &mut message, false, &|_email| {
+            Err(Error::Config("config failure".to_string()))
+        })
+        .expect_err("non-auth error should propagate");
+        assert!(matches!(err, Error::Config(_)), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_output_json_includes_truncated_and_fetch_warning() {
+        let message = sample_stored_message(4);
+        let output = ReadOutput {
+            message: &message,
+            fetched: true,
+            truncated: true,
+            fetch_warning: Some("truncated body"),
+            smime_hint: None,
+        };
+        let json = to_json(&output).expect("serialize read output");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["fetched"], true);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["fetch_warning"], "truncated body");
+        assert_eq!(value["id"], 4);
     }
 }

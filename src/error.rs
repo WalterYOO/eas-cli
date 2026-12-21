@@ -25,13 +25,22 @@ pub enum Error {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("database error: {0}")]
+    Db(String),
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Db(err.to_string())
+    }
 }
 
 impl Error {
     /// 退出码：0 成功；1 一般错误；2 用法错误（clap）；3 认证失败；4 网络错误；5 协议错误。
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::NotImplemented(_) | Self::Config(_) | Self::Io(_) => 1,
+            Self::NotImplemented(_) | Self::Config(_) | Self::Io(_) | Self::Db(_) => 1,
             Self::Auth(_) => 3,
             Self::Network(_) => 4,
             Self::Protocol(_) | Self::Wbxml(_) => 5,

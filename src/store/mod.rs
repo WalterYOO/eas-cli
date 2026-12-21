@@ -1,4 +1,1850 @@
-//! 本地 SQLite 存储层（P3 实现）。
+//! 本地 SQLite 存储层（DESIGN.md §5.1）。
 #![allow(dead_code)]
+//!
+//! - 默认数据库 `~/Library/Application Support/eas-cli/eas.db`（[`default_db_path`]）；
+//!   测试必须显式传临时路径给 [`Store::open`]，不触碰真实 DB。
+//! - `message.to_addrs` / `message.cc_addrs` 以 JSON 字符串数组形式存储（`["a@b","c@d"]`），
+//!   读出时解析回 `Vec<String>`。
+//! - 时间统一存 ISO-8601 UTC 文本；`received_at` 保留服务器 `DateReceived` 原文。
+//! - 附件集合以最新同步为准：upsert message 时先删旧附件再插入（按 `file_reference` 去重，
+//!   并尽量保留已有 `local_path`）。
 
 pub mod schema;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use serde::Serialize;
+
+use crate::eas::models::{folder_type_name, Folder, PresentFields};
+use crate::error::{Error, Result};
+
+#[allow(unused_imports)]
+pub use schema::{
+    default_attachments_dir, default_data_dir, default_db_path, ATTACHMENTS_DIR_NAME,
+    DATA_DIR_NAME, DB_FILE_NAME, SCHEMA_VERSION,
+};
+
+/// `message.body_state` 取值。
+pub const BODY_STATE_MISSING: &str = "missing";
+pub const BODY_STATE_PARTIAL: &str = "partial";
+pub const BODY_STATE_FULL: &str = "full";
+
+/// 当前 UTC 时间，ISO-8601 秒精度（`2026-12-22T08:00:00Z`）。
+pub fn now_utc_iso() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Account {
+    pub id: i64,
+    pub email: String,
+    pub server: String,
+    pub device_id: String,
+    pub device_type: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredFolder {
+    pub id: i64,
+    pub account_id: i64,
+    pub server_id: String,
+    pub parent_id: String,
+    pub name: String,
+    pub folder_type: u8,
+    pub last_sync: Option<String>,
+}
+
+impl StoredFolder {
+    pub fn type_name(&self) -> String {
+        folder_type_name(self.folder_type)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredAttachment {
+    pub id: i64,
+    pub display_name: Option<String>,
+    pub file_reference: String,
+    pub size: Option<u32>,
+    pub is_inline: bool,
+    pub content_id: Option<String>,
+    pub local_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredMessage {
+    pub id: i64,
+    pub folder_id: i64,
+    pub server_id: String,
+    pub subject: Option<String>,
+    pub from_addr: Option<String>,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+    pub received_at: Option<String>,
+    pub read: bool,
+    pub importance: u8,
+    pub message_class: Option<String>,
+    pub body_text: Option<String>,
+    pub body_state: String,
+    pub has_attachments: bool,
+    pub smime: Option<String>,
+    pub attachments: Vec<StoredAttachment>,
+}
+
+/// [`Store::get_message_by_ref`] 的查找结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageLookup {
+    Found(Box<StoredMessage>),
+    NotFound,
+    /// ServerId 前缀匹配到多条消息。
+    Ambiguous(Vec<StoredMessage>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAttachment {
+    pub display_name: Option<String>,
+    pub file_reference: String,
+    pub size: Option<u32>,
+    pub is_inline: bool,
+    pub content_id: Option<String>,
+}
+
+/// 写入/更新一条消息的输入。
+///
+/// `present` 标记本次输入显式提供的字段：新行缺失字段使用结构体中的默认值；
+/// 已有行只更新 present 为 true 的字段，避免 Sync `Change` 的局部字段覆盖本地数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMessage {
+    pub server_id: String,
+    pub subject: Option<String>,
+    pub from_addr: Option<String>,
+    pub to_addrs: Vec<String>,
+    pub cc_addrs: Vec<String>,
+    pub received_at: Option<String>,
+    pub read: bool,
+    pub importance: u8,
+    pub message_class: Option<String>,
+    pub body_text: Option<String>,
+    pub body_state: String,
+    pub has_attachments: bool,
+    pub smime: Option<String>,
+    pub attachments: Vec<NewAttachment>,
+    pub present: PresentFields,
+}
+
+impl Default for NewMessage {
+    fn default() -> Self {
+        Self {
+            server_id: String::new(),
+            subject: None,
+            from_addr: None,
+            to_addrs: Vec::new(),
+            cc_addrs: Vec::new(),
+            received_at: None,
+            read: false,
+            importance: 1,
+            message_class: None,
+            body_text: None,
+            body_state: BODY_STATE_MISSING.to_string(),
+            has_attachments: false,
+            smime: None,
+            attachments: Vec::new(),
+            present: PresentFields::all(),
+        }
+    }
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// 打开（必要时创建父目录与 schema）指定路径的 SQLite 数据库。
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|err| {
+                Error::Db(format!(
+                    "failed to create database directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let conn = Connection::open(path)?;
+        schema::init(&conn)?;
+        Ok(Self { conn })
+    }
+
+    // ---- account ----
+
+    /// 按 email upsert 账号，返回本地 account id（保留已有 id 与 created_at）。
+    pub fn upsert_account(
+        &self,
+        email: &str,
+        server: &str,
+        device_id: &str,
+        device_type: &str,
+    ) -> Result<i64> {
+        let now = now_utc_iso();
+        self.conn.execute(
+            "INSERT INTO account (email, server, device_id, device_type, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(email) DO UPDATE SET
+                 server = excluded.server,
+                 device_id = excluded.device_id,
+                 device_type = excluded.device_type",
+            params![email.trim(), server.trim(), device_id, device_type, now],
+        )?;
+        let id: i64 = self.conn.query_row(
+            "SELECT id FROM account WHERE email = ?1",
+            params![email.trim()],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn account_by_email(&self, email: &str) -> Result<Option<Account>> {
+        let account = self
+            .conn
+            .query_row(
+                "SELECT id, email, server, device_id, device_type, created_at
+                 FROM account WHERE email = ?1",
+                params![email.trim()],
+                |row| {
+                    Ok(Account {
+                        id: row.get(0)?,
+                        email: row.get(1)?,
+                        server: row.get(2)?,
+                        device_id: row.get(3)?,
+                        device_type: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(account)
+    }
+
+    // ---- folder ----
+
+    /// 按 `(account_id, server_id)` upsert 文件夹（保留本地 id 与 last_sync），
+    /// 返回该账号当前全部文件夹。
+    pub fn upsert_folders(&self, account_id: i64, folders: &[Folder]) -> Result<Vec<StoredFolder>> {
+        let tx = self.conn.unchecked_transaction()?;
+        for folder in folders {
+            tx.execute(
+                "INSERT INTO folder (account_id, server_id, parent_id, name, type)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(account_id, server_id) DO UPDATE SET
+                     parent_id = excluded.parent_id,
+                     name = excluded.name,
+                     type = excluded.type",
+                params![
+                    account_id,
+                    folder.server_id,
+                    folder.parent_id,
+                    folder.display_name,
+                    folder.folder_type
+                ],
+            )?;
+        }
+        tx.commit()?;
+        self.list_folders(account_id)
+    }
+
+    pub fn list_folders(&self, account_id: i64) -> Result<Vec<StoredFolder>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account_id, server_id, parent_id, name, type, last_sync
+             FROM folder WHERE account_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![account_id], map_folder)?;
+        let mut folders = Vec::new();
+        for row in rows {
+            folders.push(row?);
+        }
+        Ok(folders)
+    }
+
+    pub fn folder_by_id(&self, folder_id: i64) -> Result<Option<StoredFolder>> {
+        let folder = self
+            .conn
+            .query_row(
+                "SELECT id, account_id, server_id, parent_id, name, type, last_sync
+                 FROM folder WHERE id = ?1",
+                params![folder_id],
+                map_folder,
+            )
+            .optional()?;
+        Ok(folder)
+    }
+
+    pub fn folder_by_server_id(
+        &self,
+        account_id: i64,
+        server_id: &str,
+    ) -> Result<Option<StoredFolder>> {
+        let folder = self
+            .conn
+            .query_row(
+                "SELECT id, account_id, server_id, parent_id, name, type, last_sync
+                 FROM folder WHERE account_id = ?1 AND server_id = ?2",
+                params![account_id, server_id],
+                map_folder,
+            )
+            .optional()?;
+        Ok(folder)
+    }
+
+    pub fn folder_by_type(&self, account_id: i64, folder_type: u8) -> Result<Option<StoredFolder>> {
+        let folder = self
+            .conn
+            .query_row(
+                "SELECT id, account_id, server_id, parent_id, name, type, last_sync
+                 FROM folder WHERE account_id = ?1 AND type = ?2 ORDER BY id ASC LIMIT 1",
+                params![account_id, folder_type],
+                map_folder,
+            )
+            .optional()?;
+        Ok(folder)
+    }
+
+    /// 按 server_id 或显示名（大小写不敏感）查找文件夹。优先精确 server_id。
+    pub fn find_folder_by_name_or_id(
+        &self,
+        account_id: i64,
+        query: &str,
+    ) -> Result<Option<StoredFolder>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let folders = self.list_folders(account_id)?;
+        if let Some(folder) = folders.iter().find(|f| f.server_id == query) {
+            return Ok(Some(folder.clone()));
+        }
+        let needle = query.to_lowercase();
+        if let Some(folder) = folders
+            .iter()
+            .find(|f| f.name.trim().to_lowercase() == needle)
+        {
+            return Ok(Some(folder.clone()));
+        }
+        if let Some(folder) = folders
+            .iter()
+            .find(|f| f.server_id.to_lowercase() == needle)
+        {
+            return Ok(Some(folder.clone()));
+        }
+        Ok(None)
+    }
+
+    pub fn update_folder_last_sync(&self, folder_id: i64, timestamp: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE folder SET last_sync = ?1 WHERE id = ?2",
+            params![timestamp, folder_id],
+        )?;
+        Ok(())
+    }
+
+    // ---- sync_state ----
+
+    pub fn get_sync_key(&self, folder_id: i64) -> Result<Option<String>> {
+        let key = self
+            .conn
+            .query_row(
+                "SELECT sync_key FROM sync_state WHERE folder_id = ?1",
+                params![folder_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(key)
+    }
+
+    pub fn save_sync_key(&self, folder_id: i64, sync_key: &str) -> Result<()> {
+        save_sync_key_on(&self.conn, folder_id, sync_key, &now_utc_iso())
+    }
+
+    pub fn clear_sync_key(&self, folder_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM sync_state WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        Ok(())
+    }
+
+    // ---- message ----
+
+    /// 按 `(folder_id, server_id)` upsert 消息（幂等），并替换附件集合。返回本地 message id。
+    pub fn upsert_message(&self, folder_id: i64, message: &NewMessage) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = upsert_message_on(&tx, folder_id, message)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// 在单个事务里应用一页 Sync：可选保存新 SyncKey → upsert adds/changes → delete → 更新 last_sync。
+    ///
+    /// 先写 SyncKey 与数据同事务提交，避免中断后状态不一致。
+    pub fn apply_sync_page(
+        &self,
+        folder_id: i64,
+        sync_key: Option<&str>,
+        adds: &[NewMessage],
+        changes: &[NewMessage],
+        deletes: &[String],
+        last_sync: &str,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(key) = sync_key {
+            save_sync_key_on(&tx, folder_id, key, last_sync)?;
+        }
+        for message in adds.iter().chain(changes.iter()) {
+            upsert_message_on(&tx, folder_id, message)?;
+        }
+        for server_id in deletes {
+            delete_message_on(&tx, folder_id, server_id)?;
+        }
+        tx.execute(
+            "UPDATE folder SET last_sync = ?1 WHERE id = ?2",
+            params![last_sync, folder_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 按 `(folder_id, server_id)` 删除消息（附件级联删除）。返回删除行数。
+    pub fn delete_message(&self, folder_id: i64, server_id: &str) -> Result<usize> {
+        delete_message_on(&self.conn, folder_id, server_id)
+    }
+
+    /// 更新消息正文并标记 `body_state='full'`。返回是否找到该消息。
+    pub fn update_message_body(&self, message_id: i64, body_text: &str) -> Result<bool> {
+        self.update_message_body_with_state(message_id, body_text, BODY_STATE_FULL)
+    }
+
+    /// 更新消息正文与状态（例如 Fetch 截断时保存部分正文，不标记 full）。
+    pub fn update_message_body_with_state(
+        &self,
+        message_id: i64,
+        body_text: &str,
+        body_state: &str,
+    ) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE message SET body_text = ?1, body_state = ?2 WHERE id = ?3",
+            params![body_text, body_state, message_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn get_message(&self, message_id: i64) -> Result<Option<StoredMessage>> {
+        let mut base = self
+            .conn
+            .query_row(
+                &format!("SELECT {MESSAGE_COLUMNS} FROM message WHERE id = ?1"),
+                params![message_id],
+                map_message_base,
+            )
+            .optional()?;
+        if let Some(message) = &mut base {
+            message.attachments = attachments_for(&self.conn, message.id)?;
+        }
+        Ok(base)
+    }
+
+    /// 按 `<id>` 查找消息：纯数字先按本地 message id（若存在），否则按 ServerId 唯一前缀。
+    pub fn get_message_by_ref(&self, id_or_server_id_prefix: &str) -> Result<MessageLookup> {
+        let query = id_or_server_id_prefix.trim();
+        if query.is_empty() {
+            return Ok(MessageLookup::NotFound);
+        }
+        if query.chars().all(|ch| ch.is_ascii_digit()) {
+            if let Ok(id) = query.parse::<i64>() {
+                if let Some(message) = self.get_message(id)? {
+                    return Ok(MessageLookup::Found(Box::new(message)));
+                }
+            }
+        }
+        let matches = self.find_messages_by_server_id_prefix(query, None)?;
+        match matches.len() {
+            0 => Ok(MessageLookup::NotFound),
+            1 => Ok(MessageLookup::Found(Box::new(
+                matches.into_iter().next().expect("one match"),
+            ))),
+            _ => Ok(MessageLookup::Ambiguous(matches)),
+        }
+    }
+
+    pub fn get_message_by_server_id(
+        &self,
+        folder_id: i64,
+        server_id: &str,
+    ) -> Result<Option<StoredMessage>> {
+        let mut base = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM message WHERE folder_id = ?1 AND server_id = ?2"
+                ),
+                params![folder_id, server_id],
+                map_message_base,
+            )
+            .optional()?;
+        if let Some(message) = &mut base {
+            message.attachments = attachments_for(&self.conn, message.id)?;
+        }
+        Ok(base)
+    }
+
+    /// ServerId 唯一前缀匹配（可选限定 folder）。精确、区分大小写。
+    pub fn find_messages_by_server_id_prefix(
+        &self,
+        prefix: &str,
+        folder_id: Option<i64>,
+    ) -> Result<Vec<StoredMessage>> {
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut messages = Vec::new();
+        match folder_id {
+            Some(folder_id) => {
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM message
+                     WHERE folder_id = ?1 AND substr(server_id, 1, length(?2)) = ?2
+                     ORDER BY id ASC"
+                ))?;
+                let rows = stmt.query_map(params![folder_id, prefix], map_message_base)?;
+                for row in rows {
+                    messages.push(row?);
+                }
+            }
+            None => {
+                let mut stmt = self.conn.prepare(&format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM message
+                     WHERE substr(server_id, 1, length(?1)) = ?1
+                     ORDER BY id ASC"
+                ))?;
+                let rows = stmt.query_map(params![prefix], map_message_base)?;
+                for row in rows {
+                    messages.push(row?);
+                }
+            }
+        }
+        for message in &mut messages {
+            message.attachments = attachments_for(&self.conn, message.id)?;
+        }
+        Ok(messages)
+    }
+
+    /// 列出文件夹内消息，按 `received_at DESC, id DESC` 排序。
+    ///
+    /// `search` 对 subject / from_addr / body_text 做大小写不敏感（ASCII）LIKE。
+    pub fn list_messages(
+        &self,
+        folder_id: i64,
+        unread_only: bool,
+        limit: Option<u32>,
+        search: Option<&str>,
+    ) -> Result<Vec<StoredMessage>> {
+        let mut sql = format!("SELECT {MESSAGE_COLUMNS} FROM message WHERE folder_id = ?1");
+        let mut params_vec: Vec<Value> = vec![Value::Integer(folder_id)];
+        if unread_only {
+            sql.push_str(" AND read = 0");
+        }
+        if let Some(term) = search.map(str::trim).filter(|term| !term.is_empty()) {
+            let pattern = format!("%{}%", escape_like(term));
+            sql.push_str(
+                " AND (subject LIKE ? ESCAPE '\\' OR from_addr LIKE ? ESCAPE '\\' \
+                 OR body_text LIKE ? ESCAPE '\\')",
+            );
+            for _ in 0..3 {
+                params_vec.push(Value::Text(pattern.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY received_at DESC, id DESC");
+        let limit_value: i64 = limit.map(i64::from).unwrap_or(-1);
+        sql.push_str(" LIMIT ?");
+        params_vec.push(Value::Integer(limit_value));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params_vec.iter()), map_message_base)?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row?);
+        }
+        for message in &mut messages {
+            message.attachments = attachments_for(&self.conn, message.id)?;
+        }
+        Ok(messages)
+    }
+}
+
+fn map_folder(row: &Row<'_>) -> rusqlite::Result<StoredFolder> {
+    let raw_type: i64 = row.get(5)?;
+    Ok(StoredFolder {
+        id: row.get(0)?,
+        account_id: row.get(1)?,
+        server_id: row.get(2)?,
+        parent_id: row.get(3)?,
+        name: row.get(4)?,
+        folder_type: u8::try_from(raw_type).unwrap_or(0),
+        last_sync: row.get(6)?,
+    })
+}
+
+const MESSAGE_COLUMNS: &str = "id, folder_id, server_id, subject, from_addr, to_addrs, cc_addrs, \
+     received_at, read, importance, message_class, body_text, body_state, has_attachments, smime";
+
+fn map_message_base(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
+    let to_addrs_json: Option<String> = row.get(5)?;
+    let cc_addrs_json: Option<String> = row.get(6)?;
+    let raw_read: i64 = row.get(8)?;
+    let raw_importance: i64 = row.get(9)?;
+    let raw_has_attachments: i64 = row.get(13)?;
+    Ok(StoredMessage {
+        id: row.get(0)?,
+        folder_id: row.get(1)?,
+        server_id: row.get(2)?,
+        subject: row.get(3)?,
+        from_addr: row.get(4)?,
+        to_addrs: decode_addr_list(to_addrs_json),
+        cc_addrs: decode_addr_list(cc_addrs_json),
+        received_at: row.get(7)?,
+        read: raw_read != 0,
+        importance: u8::try_from(raw_importance).unwrap_or(1),
+        message_class: row.get(10)?,
+        body_text: row.get(11)?,
+        body_state: row.get(12)?,
+        has_attachments: raw_has_attachments != 0,
+        smime: row.get(14)?,
+        attachments: Vec::new(),
+    })
+}
+
+fn encode_addr_list(addrs: &[String]) -> Result<String> {
+    serde_json::to_string(addrs).map_err(|err| Error::Db(format!("encode address list: {err}")))
+}
+
+fn decode_addr_list(raw: Option<String>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    match serde_json::from_str::<Vec<String>>(&raw) {
+        Ok(list) => list,
+        Err(_) => raw
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
+fn save_sync_key_on(
+    conn: &Connection,
+    folder_id: i64,
+    sync_key: &str,
+    updated_at: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sync_state (folder_id, sync_key, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(folder_id) DO UPDATE SET
+             sync_key = excluded.sync_key,
+             updated_at = excluded.updated_at",
+        params![folder_id, sync_key, updated_at],
+    )?;
+    Ok(())
+}
+
+fn upsert_message_on(conn: &Connection, folder_id: i64, message: &NewMessage) -> Result<i64> {
+    let existing = conn
+        .query_row(
+            &format!(
+                "SELECT {MESSAGE_COLUMNS} FROM message WHERE folder_id = ?1 AND server_id = ?2"
+            ),
+            params![folder_id, message.server_id],
+            map_message_base,
+        )
+        .optional()?;
+
+    let is_new = existing.is_none();
+    let message_id = match existing {
+        None => {
+            let to_addrs = encode_addr_list(&message.to_addrs)?;
+            let cc_addrs = encode_addr_list(&message.cc_addrs)?;
+            let received_at = normalize_received_at(message.received_at.as_deref());
+            conn.execute(
+                "INSERT INTO message (
+                     folder_id, server_id, subject, from_addr, to_addrs, cc_addrs, received_at,
+                     read, importance, message_class, body_text, body_state, has_attachments, smime
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    folder_id,
+                    message.server_id,
+                    message.subject,
+                    message.from_addr,
+                    to_addrs,
+                    cc_addrs,
+                    received_at,
+                    message.read,
+                    message.importance,
+                    message.message_class,
+                    message.body_text,
+                    message.body_state,
+                    message.has_attachments,
+                    message.smime,
+                ],
+            )?;
+            conn.query_row(
+                "SELECT id FROM message WHERE folder_id = ?1 AND server_id = ?2",
+                params![folder_id, message.server_id],
+                |row| row.get(0),
+            )?
+        }
+        Some(current) => {
+            let present = message.present;
+            let subject = if present.subject {
+                message.subject.clone()
+            } else {
+                current.subject
+            };
+            let from_addr = if present.from {
+                message.from_addr.clone()
+            } else {
+                current.from_addr
+            };
+            let to_addrs = if present.to {
+                message.to_addrs.clone()
+            } else {
+                current.to_addrs
+            };
+            let cc_addrs = if present.cc {
+                message.cc_addrs.clone()
+            } else {
+                current.cc_addrs
+            };
+            let received_at = if present.date_received {
+                normalize_received_at(message.received_at.as_deref()).map(str::to_string)
+            } else {
+                current.received_at
+            };
+            let read = if present.read {
+                message.read
+            } else {
+                current.read
+            };
+            let importance = if present.importance {
+                message.importance
+            } else {
+                current.importance
+            };
+            let message_class = if present.message_class {
+                message.message_class.clone()
+            } else {
+                current.message_class
+            };
+            let (body_text, body_state) = if present.body {
+                merge_body(
+                    &current.body_state,
+                    current.body_text.as_deref(),
+                    &message.body_state,
+                    message.body_text.as_deref(),
+                )
+            } else {
+                (current.body_text, current.body_state)
+            };
+            let has_attachments = if present.attachments {
+                message.has_attachments
+            } else {
+                current.has_attachments
+            };
+            let smime = message.smime.clone().or(current.smime);
+            let to_addrs = encode_addr_list(&to_addrs)?;
+            let cc_addrs = encode_addr_list(&cc_addrs)?;
+            conn.execute(
+                "UPDATE message SET
+                     subject = ?1,
+                     from_addr = ?2,
+                     to_addrs = ?3,
+                     cc_addrs = ?4,
+                     received_at = ?5,
+                     read = ?6,
+                     importance = ?7,
+                     message_class = ?8,
+                     body_text = ?9,
+                     body_state = ?10,
+                     has_attachments = ?11,
+                     smime = ?12
+                 WHERE id = ?13",
+                params![
+                    subject,
+                    from_addr,
+                    to_addrs,
+                    cc_addrs,
+                    received_at,
+                    read,
+                    importance,
+                    message_class,
+                    body_text,
+                    body_state,
+                    has_attachments,
+                    smime,
+                    current.id,
+                ],
+            )?;
+            current.id
+        }
+    };
+
+    // 仅当响应显式包含 Attachments（或新行）时替换附件集合；
+    // 保留之前已下载的 local_path（优先按 file_reference，其次按 display_name 匹配）。
+    let replace_attachments = is_new || message.present.attachments;
+    if replace_attachments {
+        let mut existing_by_ref: HashMap<String, Option<String>> = HashMap::new();
+        let mut existing_by_name: HashMap<String, Option<String>> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT file_reference, display_name, local_path FROM attachment WHERE message_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![message_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (file_reference, display_name, local_path) = row?;
+                existing_by_ref.insert(file_reference, local_path.clone());
+                if let Some(name) = display_name {
+                    existing_by_name.entry(name).or_insert(local_path);
+                }
+            }
+        }
+        conn.execute(
+            "DELETE FROM attachment WHERE message_id = ?1",
+            params![message_id],
+        )?;
+        let mut seen = HashSet::new();
+        for attachment in &message.attachments {
+            if attachment.file_reference.trim().is_empty() {
+                continue;
+            }
+            if !seen.insert(attachment.file_reference.clone()) {
+                continue;
+            }
+            let local_path = existing_by_ref
+                .get(&attachment.file_reference)
+                .cloned()
+                .flatten()
+                .or_else(|| {
+                    attachment
+                        .display_name
+                        .as_ref()
+                        .and_then(|name| existing_by_name.get(name).cloned().flatten())
+                });
+            conn.execute(
+                "INSERT INTO attachment (
+                     message_id, display_name, file_reference, size, is_inline, content_id, local_path
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    message_id,
+                    attachment.display_name,
+                    attachment.file_reference,
+                    attachment.size.map(i64::from),
+                    attachment.is_inline,
+                    attachment.content_id,
+                    local_path,
+                ],
+            )?;
+        }
+    }
+    Ok(message_id)
+}
+
+fn normalize_received_at(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// 合并正文状态：已有 full 永不降级为 partial/missing；partial/missing 可升级为 full。
+fn merge_body(
+    old_state: &str,
+    old_text: Option<&str>,
+    new_state: &str,
+    new_text: Option<&str>,
+) -> (Option<String>, String) {
+    if old_state == BODY_STATE_FULL && new_state != BODY_STATE_FULL {
+        return (old_text.map(str::to_string), BODY_STATE_FULL.to_string());
+    }
+    match new_state {
+        BODY_STATE_FULL => (new_text.map(str::to_string), BODY_STATE_FULL.to_string()),
+        BODY_STATE_PARTIAL => {
+            let text = new_text
+                .map(str::to_string)
+                .or_else(|| old_text.map(str::to_string));
+            (text, BODY_STATE_PARTIAL.to_string())
+        }
+        BODY_STATE_MISSING => {
+            if old_state == BODY_STATE_PARTIAL {
+                (old_text.map(str::to_string), BODY_STATE_PARTIAL.to_string())
+            } else {
+                (None, BODY_STATE_MISSING.to_string())
+            }
+        }
+        other => (new_text.map(str::to_string), other.to_string()),
+    }
+}
+
+fn delete_message_on(conn: &Connection, folder_id: i64, server_id: &str) -> Result<usize> {
+    let deleted = conn.execute(
+        "DELETE FROM message WHERE folder_id = ?1 AND server_id = ?2",
+        params![folder_id, server_id],
+    )?;
+    Ok(deleted)
+}
+
+fn attachments_for(conn: &Connection, message_id: i64) -> Result<Vec<StoredAttachment>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, display_name, file_reference, size, is_inline, content_id, local_path
+         FROM attachment WHERE message_id = ?1 ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![message_id], |row| {
+        let raw_size: Option<i64> = row.get(3)?;
+        let raw_inline: i64 = row.get(4)?;
+        Ok(StoredAttachment {
+            id: row.get(0)?,
+            display_name: row.get(1)?,
+            file_reference: row.get(2)?,
+            size: raw_size.and_then(|value| u32::try_from(value).ok()),
+            is_inline: raw_inline != 0,
+            content_id: row.get(5)?,
+            local_path: row.get(6)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn escape_like(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for ch in term.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDb {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new(name: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "eas-cli-store-test-{}-{}-{}",
+                std::process::id(),
+                id,
+                name
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let path = dir.join("nested").join("eas.db");
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn sample_folder(server_id: &str, name: &str, folder_type: u8) -> Folder {
+        Folder {
+            server_id: server_id.to_string(),
+            parent_id: "0".to_string(),
+            display_name: name.to_string(),
+            folder_type,
+        }
+    }
+
+    fn sample_message(server_id: &str) -> NewMessage {
+        NewMessage {
+            server_id: server_id.to_string(),
+            subject: Some("Hello".to_string()),
+            from_addr: Some("Alice <alice@example.com>".to_string()),
+            to_addrs: vec![
+                "bob@example.com".to_string(),
+                "carol@example.com".to_string(),
+            ],
+            cc_addrs: vec!["dave@example.com".to_string()],
+            received_at: Some("2026-12-20T10:00:00.000Z".to_string()),
+            read: false,
+            importance: 2,
+            message_class: Some("IPM.Note".to_string()),
+            body_text: Some("body text".to_string()),
+            body_state: BODY_STATE_FULL.to_string(),
+            has_attachments: false,
+            smime: None,
+            attachments: Vec::new(),
+            present: PresentFields::all(),
+        }
+    }
+
+    fn setup() -> (TempDb, Store, i64, i64) {
+        let db = TempDb::new("setup");
+        let store = Store::open(&db.path).expect("open store");
+        let account_id = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-12345678",
+                "eascli",
+            )
+            .expect("upsert account");
+        let folders = store
+            .upsert_folders(account_id, &[sample_folder("1", "收件箱", 2)])
+            .expect("upsert folders");
+        let folder_id = folders[0].id;
+        (db, store, account_id, folder_id)
+    }
+
+    #[test]
+    fn open_creates_schema_and_reopen_is_idempotent() {
+        let db = TempDb::new("schema");
+        assert!(!db.path.exists());
+        {
+            let store = Store::open(&db.path).expect("open");
+            let version: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+            let fk: i64 = store
+                .conn
+                .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(fk, 1);
+            for table in [
+                "account",
+                "folder",
+                "sync_state",
+                "message",
+                "attachment",
+                "cert_cache",
+            ] {
+                let count: i64 = store
+                    .conn
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                        params![table],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 1, "missing table {table}");
+            }
+            store
+                .upsert_account(
+                    "alice@example.com",
+                    "mail.example.com",
+                    "eascli-12345678",
+                    "eascli",
+                )
+                .unwrap();
+        }
+        assert!(db.path.is_file());
+        // 重开不丢数据。
+        let store = Store::open(&db.path).expect("reopen");
+        assert!(store
+            .account_by_email("alice@example.com")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn default_paths_end_with_expected_names() {
+        if let Some(path) = default_db_path() {
+            assert!(path.ends_with("eas-cli/eas.db"));
+        }
+        if let Some(path) = default_attachments_dir() {
+            assert!(path.ends_with("eas-cli/attachments"));
+        }
+    }
+
+    #[test]
+    fn upsert_account_is_idempotent_and_updates_fields() {
+        let db = TempDb::new("account");
+        let store = Store::open(&db.path).unwrap();
+        let first = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-aaaaaaaa",
+                "eascli",
+            )
+            .unwrap();
+        let created_at = store
+            .account_by_email("alice@example.com")
+            .unwrap()
+            .unwrap()
+            .created_at;
+        let second = store
+            .upsert_account(
+                "alice@example.com",
+                "new.example.com",
+                "eascli-bbbbbbbb",
+                "other",
+            )
+            .unwrap();
+        assert_eq!(first, second);
+        let account = store
+            .account_by_email("alice@example.com")
+            .unwrap()
+            .unwrap();
+        assert_eq!(account.id, first);
+        assert_eq!(account.server, "new.example.com");
+        assert_eq!(account.device_id, "eascli-bbbbbbbb");
+        assert_eq!(account.device_type, "other");
+        assert_eq!(account.created_at, created_at);
+        assert!(store
+            .account_by_email("nobody@example.com")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn upsert_folders_preserves_local_ids_and_lists() {
+        let db = TempDb::new("folders");
+        let store = Store::open(&db.path).unwrap();
+        let account_id = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-12345678",
+                "eascli",
+            )
+            .unwrap();
+        let first = store
+            .upsert_folders(
+                account_id,
+                &[
+                    sample_folder("1", "收件箱", 2),
+                    sample_folder("5", "垃圾邮件", 12),
+                ],
+            )
+            .unwrap();
+        assert_eq!(first.len(), 2);
+        let inbox_id = first[0].id;
+        let junk_id = first[1].id;
+
+        let second = store
+            .upsert_folders(
+                account_id,
+                &[
+                    sample_folder("1", "Inbox Renamed", 2),
+                    sample_folder("3", "已发送", 5),
+                ],
+            )
+            .unwrap();
+        assert_eq!(second.len(), 3);
+        let inbox = second.iter().find(|f| f.server_id == "1").unwrap();
+        assert_eq!(inbox.id, inbox_id);
+        assert_eq!(inbox.name, "Inbox Renamed");
+        assert_eq!(
+            second.iter().find(|f| f.server_id == "5").unwrap().id,
+            junk_id
+        );
+
+        assert_eq!(
+            store
+                .find_folder_by_name_or_id(account_id, "1")
+                .unwrap()
+                .unwrap()
+                .id,
+            inbox_id
+        );
+        assert_eq!(
+            store
+                .find_folder_by_name_or_id(account_id, "inbox renamed")
+                .unwrap()
+                .unwrap()
+                .id,
+            inbox_id
+        );
+        assert_eq!(
+            store.folder_by_type(account_id, 5).unwrap().unwrap().name,
+            "已发送"
+        );
+        assert!(store
+            .find_folder_by_name_or_id(account_id, "missing")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.folder_by_id(inbox_id).unwrap().unwrap().server_id,
+            "1"
+        );
+    }
+
+    #[test]
+    fn sync_key_save_get_clear() {
+        let (_db, store, _aid, folder_id) = setup();
+        assert_eq!(store.get_sync_key(folder_id).unwrap(), None);
+        store.save_sync_key(folder_id, "10").unwrap();
+        assert_eq!(
+            store.get_sync_key(folder_id).unwrap().as_deref(),
+            Some("10")
+        );
+        store.save_sync_key(folder_id, "11").unwrap();
+        assert_eq!(
+            store.get_sync_key(folder_id).unwrap().as_deref(),
+            Some("11")
+        );
+        store.clear_sync_key(folder_id).unwrap();
+        assert_eq!(store.get_sync_key(folder_id).unwrap(), None);
+        // 再次 clear 不报错。
+        store.clear_sync_key(folder_id).unwrap();
+    }
+
+    #[test]
+    fn upsert_message_is_idempotent_and_updates_fields() {
+        let (_db, store, _aid, folder_id) = setup();
+        let mut message = sample_message("server-1");
+        let id = store.upsert_message(folder_id, &message).unwrap();
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.server_id, "server-1");
+        assert_eq!(stored.subject.as_deref(), Some("Hello"));
+        assert_eq!(
+            stored.to_addrs,
+            vec!["bob@example.com", "carol@example.com"]
+        );
+        assert_eq!(stored.cc_addrs, vec!["dave@example.com"]);
+        assert!(!stored.read);
+        assert_eq!(stored.importance, 2);
+        assert_eq!(stored.body_state, BODY_STATE_FULL);
+
+        message.subject = Some("Updated".to_string());
+        message.read = true;
+        message.importance = 1;
+        message.body_text = Some("new body".to_string());
+        let id2 = store.upsert_message(folder_id, &message).unwrap();
+        assert_eq!(id, id2);
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.subject.as_deref(), Some("Updated"));
+        assert!(stored.read);
+        assert_eq!(stored.importance, 1);
+        assert_eq!(stored.body_text.as_deref(), Some("new body"));
+
+        // (folder_id, server_id) 唯一：同 server_id 不同 folder 是新消息。
+        let other_folder = store
+            .upsert_folders(
+                store
+                    .account_by_email("alice@example.com")
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                &[sample_folder("5", "垃圾邮件", 12)],
+            )
+            .unwrap()
+            .into_iter()
+            .find(|f| f.server_id == "5")
+            .unwrap();
+        let other_id = store.upsert_message(other_folder.id, &message).unwrap();
+        assert_ne!(id, other_id);
+    }
+
+    #[test]
+    fn upsert_message_replaces_attachments_and_preserves_local_path() {
+        let (_db, store, _aid, folder_id) = setup();
+        let mut message = sample_message("server-att");
+        message.attachments = vec![
+            NewAttachment {
+                display_name: Some("a.txt".to_string()),
+                file_reference: "ref-a".to_string(),
+                size: Some(10),
+                is_inline: false,
+                content_id: None,
+            },
+            NewAttachment {
+                display_name: Some("a-dup.txt".to_string()),
+                file_reference: "ref-a".to_string(),
+                size: Some(11),
+                is_inline: true,
+                content_id: Some("cid-1".to_string()),
+            },
+            NewAttachment {
+                display_name: Some("b.pdf".to_string()),
+                file_reference: "ref-b".to_string(),
+                size: None,
+                is_inline: true,
+                content_id: Some("cid-2".to_string()),
+            },
+        ];
+        message.has_attachments = true;
+        let id = store.upsert_message(folder_id, &message).unwrap();
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.attachments.len(), 2);
+        assert_eq!(stored.attachments[0].display_name.as_deref(), Some("a.txt"));
+        assert_eq!(stored.attachments[0].file_reference, "ref-a");
+        assert_eq!(stored.attachments[0].size, Some(10));
+        assert!(!stored.attachments[0].is_inline);
+        assert_eq!(stored.attachments[1].display_name.as_deref(), Some("b.pdf"));
+        assert_eq!(stored.attachments[1].content_id.as_deref(), Some("cid-2"));
+        assert!(stored.has_attachments);
+
+        // 模拟已下载的 local_path。
+        store
+            .conn
+            .execute(
+                "UPDATE attachment SET local_path = 'attachments/x/ref-a' WHERE file_reference = 'ref-a'",
+                [],
+            )
+            .unwrap();
+
+        // 重新同步：ref-a 保留 local_path，ref-b 消失，ref-c 新增。
+        message.attachments = vec![
+            NewAttachment {
+                display_name: Some("a.txt".to_string()),
+                file_reference: "ref-a".to_string(),
+                size: Some(12),
+                is_inline: false,
+                content_id: None,
+            },
+            NewAttachment {
+                display_name: Some("c.txt".to_string()),
+                file_reference: "ref-c".to_string(),
+                size: Some(3),
+                is_inline: false,
+                content_id: None,
+            },
+        ];
+        let id2 = store.upsert_message(folder_id, &message).unwrap();
+        assert_eq!(id, id2);
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.attachments.len(), 2);
+        let ref_a = stored
+            .attachments
+            .iter()
+            .find(|a| a.file_reference == "ref-a")
+            .unwrap();
+        assert_eq!(ref_a.local_path.as_deref(), Some("attachments/x/ref-a"));
+        assert_eq!(ref_a.size, Some(12));
+        assert!(stored
+            .attachments
+            .iter()
+            .any(|a| a.file_reference == "ref-c"));
+
+        // 空附件列表清空旧附件。
+        message.attachments.clear();
+        message.has_attachments = false;
+        store.upsert_message(folder_id, &message).unwrap();
+        assert!(store
+            .get_message(id)
+            .unwrap()
+            .unwrap()
+            .attachments
+            .is_empty());
+    }
+
+    #[test]
+    fn delete_message_cascades_attachments() {
+        let (_db, store, _aid, folder_id) = setup();
+        let mut message = sample_message("server-del");
+        message.attachments = vec![NewAttachment {
+            display_name: Some("a.txt".to_string()),
+            file_reference: "ref-a".to_string(),
+            size: Some(1),
+            is_inline: false,
+            content_id: None,
+        }];
+        let id = store.upsert_message(folder_id, &message).unwrap();
+
+        assert_eq!(store.delete_message(folder_id, "other").unwrap(), 0);
+        assert_eq!(store.delete_message(folder_id, "server-del").unwrap(), 1);
+        assert!(store.get_message(id).unwrap().is_none());
+        let attachment_count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM attachment", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(attachment_count, 0);
+        // 再次删除无副作用。
+        assert_eq!(store.delete_message(folder_id, "server-del").unwrap(), 0);
+    }
+
+    #[test]
+    fn update_message_body_marks_full() {
+        let (_db, store, _aid, folder_id) = setup();
+        let mut message = sample_message("server-body");
+        message.body_text = Some("part".to_string());
+        message.body_state = BODY_STATE_PARTIAL.to_string();
+        let id = store.upsert_message(folder_id, &message).unwrap();
+        assert!(store.update_message_body(id, "full body").unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some("full body"));
+        assert_eq!(stored.body_state, BODY_STATE_FULL);
+        assert!(!store.update_message_body(999_999, "x").unwrap());
+    }
+
+    #[test]
+    fn list_messages_filters_orders_and_searches() {
+        let (_db, store, _aid, folder_id) = setup();
+        let mut first = sample_message("m1");
+        first.subject = Some("Alpha report".to_string());
+        first.from_addr = Some("alice@example.com".to_string());
+        first.received_at = Some("2026-12-18T10:00:00.000Z".to_string());
+        first.read = false;
+        first.body_text = Some("quarterly numbers".to_string());
+        store.upsert_message(folder_id, &first).unwrap();
+
+        let mut second = sample_message("m2");
+        second.subject = Some("Beta 100%".to_string());
+        second.from_addr = Some("bob@example.com".to_string());
+        second.received_at = Some("2026-12-20T10:00:00.000Z".to_string());
+        second.read = true;
+        second.body_text = Some("hello world".to_string());
+        store.upsert_message(folder_id, &second).unwrap();
+
+        let mut third = sample_message("m3");
+        third.subject = Some("Gamma".to_string());
+        third.from_addr = Some("carol@example.com".to_string());
+        third.received_at = Some("2026-12-20T10:00:00.000Z".to_string());
+        third.read = false;
+        third.body_text = Some("secret body".to_string());
+        store.upsert_message(folder_id, &third).unwrap();
+
+        let all = store.list_messages(folder_id, false, None, None).unwrap();
+        assert_eq!(
+            all.iter().map(|m| m.server_id.as_str()).collect::<Vec<_>>(),
+            vec!["m3", "m2", "m1"]
+        );
+        let limited = store
+            .list_messages(folder_id, false, Some(2), None)
+            .unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].server_id, "m3");
+
+        let unread = store.list_messages(folder_id, true, None, None).unwrap();
+        assert_eq!(
+            unread
+                .iter()
+                .map(|m| m.server_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m3", "m1"]
+        );
+
+        let by_subject = store
+            .list_messages(folder_id, false, None, Some("report"))
+            .unwrap();
+        assert_eq!(by_subject.len(), 1);
+        assert_eq!(by_subject[0].server_id, "m1");
+
+        let by_from = store
+            .list_messages(folder_id, false, None, Some("BOB@"))
+            .unwrap();
+        assert_eq!(by_from.len(), 1);
+        assert_eq!(by_from[0].server_id, "m2");
+
+        let by_body = store
+            .list_messages(folder_id, false, None, Some("secret"))
+            .unwrap();
+        assert_eq!(by_body.len(), 1);
+        assert_eq!(by_body[0].server_id, "m3");
+
+        // LIKE 通配符按字面量处理。
+        let percent = store
+            .list_messages(folder_id, false, None, Some("100%"))
+            .unwrap();
+        assert_eq!(percent.len(), 1);
+        assert_eq!(percent[0].server_id, "m2");
+        assert!(
+            store
+                .list_messages(folder_id, false, None, Some("%"))
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert!(store
+            .list_messages(folder_id, false, None, Some("notthere"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .list_messages(folder_id, false, Some(0), None)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn server_id_prefix_lookup() {
+        let (_db, store, _aid, folder_id) = setup();
+        for sid in ["1:abc", "1:abd", "2:xyz"] {
+            store
+                .upsert_message(folder_id, &sample_message(sid))
+                .unwrap();
+        }
+        let unique = store.find_messages_by_server_id_prefix("2:", None).unwrap();
+        assert_eq!(unique.len(), 1);
+        assert_eq!(unique[0].server_id, "2:xyz");
+
+        let many = store
+            .find_messages_by_server_id_prefix("1:ab", None)
+            .unwrap();
+        assert_eq!(many.len(), 2);
+
+        assert!(store
+            .find_messages_by_server_id_prefix("", None)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .find_messages_by_server_id_prefix("nope", None)
+            .unwrap()
+            .is_empty());
+
+        // 大小写敏感前缀。
+        assert!(store
+            .find_messages_by_server_id_prefix("1:A", None)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn apply_sync_page_is_atomic_and_updates_key_and_last_sync() {
+        let (_db, store, _aid, folder_id) = setup();
+        let mut m1 = sample_message("a");
+        m1.attachments = vec![NewAttachment {
+            display_name: Some("x".to_string()),
+            file_reference: "ref-x".to_string(),
+            size: Some(1),
+            is_inline: false,
+            content_id: None,
+        }];
+        let m2 = sample_message("b");
+        store
+            .apply_sync_page(
+                folder_id,
+                Some("20"),
+                &[m1],
+                &[m2],
+                &[],
+                "2026-12-22T01:02:03Z",
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_sync_key(folder_id).unwrap().as_deref(),
+            Some("20")
+        );
+        assert_eq!(
+            store
+                .folder_by_id(folder_id)
+                .unwrap()
+                .unwrap()
+                .last_sync
+                .as_deref(),
+            Some("2026-12-22T01:02:03Z")
+        );
+        assert_eq!(
+            store
+                .list_messages(folder_id, false, None, None)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 删除与 key 更新同一事务。
+        store
+            .apply_sync_page(
+                folder_id,
+                Some("21"),
+                &[],
+                &[],
+                &["a".to_string(), "missing".to_string()],
+                "2026-12-22T01:03:00Z",
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_sync_key(folder_id).unwrap().as_deref(),
+            Some("21")
+        );
+        let remaining = store.list_messages(folder_id, false, None, None).unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|m| m.server_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b"]
+        );
+
+        // sync_key 为 None 时保留原 key。
+        store
+            .apply_sync_page(folder_id, None, &[], &[], &[], "2026-12-22T01:04:00Z")
+            .unwrap();
+        assert_eq!(
+            store.get_sync_key(folder_id).unwrap().as_deref(),
+            Some("21")
+        );
+    }
+    #[test]
+    fn partial_message_update_preserves_absent_fields_body_attachments_and_local_path() {
+        let (_db, store, _aid, folder_id) = setup();
+        let mut message = sample_message("server-partial");
+        message.subject = Some("Original subject".to_string());
+        message.body_text = Some("full original body".to_string());
+        message.body_state = BODY_STATE_FULL.to_string();
+        message.attachments = vec![NewAttachment {
+            display_name: Some("a.txt".to_string()),
+            file_reference: "ref-a".to_string(),
+            size: Some(10),
+            is_inline: false,
+            content_id: None,
+        }];
+        message.has_attachments = true;
+        let id = store.upsert_message(folder_id, &message).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE attachment SET local_path = 'attachments/x/ref-a' WHERE message_id = ?1",
+                params![id],
+            )
+            .unwrap();
+
+        // 只显式提供 Read=true 的局部更新：其余字段、正文、附件全部保持。
+        let read_only = NewMessage {
+            server_id: "server-partial".to_string(),
+            read: true,
+            present: PresentFields {
+                read: true,
+                ..PresentFields::none()
+            },
+            ..NewMessage::default()
+        };
+        assert_eq!(store.upsert_message(folder_id, &read_only).unwrap(), id);
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert!(stored.read);
+        assert_eq!(stored.subject.as_deref(), Some("Original subject"));
+        assert_eq!(
+            stored.from_addr.as_deref(),
+            Some("Alice <alice@example.com>")
+        );
+        assert_eq!(
+            stored.to_addrs,
+            vec![
+                "bob@example.com".to_string(),
+                "carol@example.com".to_string()
+            ]
+        );
+        assert_eq!(stored.cc_addrs, vec!["dave@example.com".to_string()]);
+        assert_eq!(stored.importance, 2);
+        assert_eq!(stored.message_class.as_deref(), Some("IPM.Note"));
+        assert_eq!(stored.body_text.as_deref(), Some("full original body"));
+        assert_eq!(stored.body_state, BODY_STATE_FULL);
+        assert!(stored.has_attachments);
+        assert_eq!(stored.attachments.len(), 1);
+        assert_eq!(
+            stored.attachments[0].local_path.as_deref(),
+            Some("attachments/x/ref-a")
+        );
+
+        // 局部 Body 为 partial/missing 不得把已有 full 降级。
+        for state in [BODY_STATE_PARTIAL, BODY_STATE_MISSING] {
+            let body_patch = NewMessage {
+                server_id: "server-partial".to_string(),
+                body_text: None,
+                body_state: state.to_string(),
+                present: PresentFields {
+                    body: true,
+                    ..PresentFields::none()
+                },
+                ..NewMessage::default()
+            };
+            store.upsert_message(folder_id, &body_patch).unwrap();
+            let stored = store.get_message(id).unwrap().unwrap();
+            assert_eq!(stored.body_state, BODY_STATE_FULL);
+            assert_eq!(stored.body_text.as_deref(), Some("full original body"));
+            assert_eq!(stored.attachments.len(), 1);
+        }
+
+        // 显式 Read=0 必须更新为未读。
+        let unread = NewMessage {
+            server_id: "server-partial".to_string(),
+            read: false,
+            present: PresentFields {
+                read: true,
+                ..PresentFields::none()
+            },
+            ..NewMessage::default()
+        };
+        store.upsert_message(folder_id, &unread).unwrap();
+        assert!(!store.get_message(id).unwrap().unwrap().read);
+
+        // 显式 Attachments 替换集合并按 display_name 保留 local_path（file_reference 变化）。
+        let attachments_patch = NewMessage {
+            server_id: "server-partial".to_string(),
+            has_attachments: true,
+            attachments: vec![NewAttachment {
+                display_name: Some("a.txt".to_string()),
+                file_reference: "ref-a-new".to_string(),
+                size: Some(11),
+                is_inline: false,
+                content_id: None,
+            }],
+            present: PresentFields {
+                attachments: true,
+                ..PresentFields::none()
+            },
+            ..NewMessage::default()
+        };
+        store.upsert_message(folder_id, &attachments_patch).unwrap();
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.attachments.len(), 1);
+        assert_eq!(stored.attachments[0].file_reference, "ref-a-new");
+        assert_eq!(
+            stored.attachments[0].local_path.as_deref(),
+            Some("attachments/x/ref-a")
+        );
+
+        // Body 完整升级/更新：full 显式提供新正文时更新。
+        let full_patch = NewMessage {
+            server_id: "server-partial".to_string(),
+            body_text: Some("full updated body".to_string()),
+            body_state: BODY_STATE_FULL.to_string(),
+            present: PresentFields {
+                body: true,
+                ..PresentFields::none()
+            },
+            ..NewMessage::default()
+        };
+        store.upsert_message(folder_id, &full_patch).unwrap();
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some("full updated body"));
+        assert_eq!(stored.body_state, BODY_STATE_FULL);
+    }
+
+    #[test]
+    fn partial_update_without_attachments_preserves_existing_attachments() {
+        let (_db, store, _aid, folder_id) = setup();
+        let mut message = sample_message("server-att-keep");
+        message.attachments = vec![NewAttachment {
+            display_name: Some("a.txt".to_string()),
+            file_reference: "ref-a".to_string(),
+            size: Some(10),
+            is_inline: false,
+            content_id: None,
+        }];
+        message.has_attachments = true;
+        let id = store.upsert_message(folder_id, &message).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE attachment SET local_path = 'attachments/x/ref-a' WHERE message_id = ?1",
+                params![id],
+            )
+            .unwrap();
+
+        let subject_only = NewMessage {
+            server_id: "server-att-keep".to_string(),
+            subject: Some("Changed".to_string()),
+            present: PresentFields {
+                subject: true,
+                ..PresentFields::none()
+            },
+            ..NewMessage::default()
+        };
+        store.upsert_message(folder_id, &subject_only).unwrap();
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.subject.as_deref(), Some("Changed"));
+        assert!(stored.has_attachments);
+        assert_eq!(stored.attachments.len(), 1);
+        assert_eq!(stored.attachments[0].file_reference, "ref-a");
+        assert_eq!(
+            stored.attachments[0].local_path.as_deref(),
+            Some("attachments/x/ref-a")
+        );
+    }
+
+    #[test]
+    fn apply_sync_page_rollback_leaves_key_messages_and_last_sync_unchanged() {
+        let (_db, store, _aid, folder_id) = setup();
+        let old = sample_message("old");
+        store
+            .apply_sync_page(
+                folder_id,
+                Some("10"),
+                &[old],
+                &[],
+                &[],
+                "2026-12-22T01:00:00Z",
+            )
+            .unwrap();
+
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER inject_failure BEFORE INSERT ON message
+                 WHEN NEW.server_id = 'boom'
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+
+        let good = sample_message("good");
+        let boom = sample_message("boom");
+        let err = store
+            .apply_sync_page(
+                folder_id,
+                Some("99"),
+                &[good, boom],
+                &[],
+                &["old".to_string()],
+                "2026-12-22T02:00:00Z",
+            )
+            .expect_err("injected write failure should fail page");
+        assert!(matches!(err, Error::Db(_)), "got {err:?}");
+
+        // 整页事务回滚：新 key、last_sync、旧消息与已写入的前一条新消息均保持原状。
+        assert_eq!(
+            store.get_sync_key(folder_id).unwrap().as_deref(),
+            Some("10")
+        );
+        assert_eq!(
+            store
+                .folder_by_id(folder_id)
+                .unwrap()
+                .unwrap()
+                .last_sync
+                .as_deref(),
+            Some("2026-12-22T01:00:00Z")
+        );
+        let messages = store.list_messages(folder_id, false, None, None).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m.server_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["old"]
+        );
+    }
+}

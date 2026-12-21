@@ -102,6 +102,15 @@ pub fn ensure_success(command: &str, code: u16) -> Result<()> {
     }
 }
 
+/// Sync 命令里表示 SyncKey 失效/非法、需要清 key 重新 bootstrap 的 Status 码。
+///
+/// 4（`SyncStateNotFound`）与 9（`InvalidSyncKey`）来自既有枚举；3 在一般命令里是
+/// InternalServerError，但 Sync 实测（2026-12-22 真实服务器，SyncKey=999）返回
+/// `Collection{SyncKey="0", Status="3"}`，因此 Sync 编排里也把它归入 key 失效类。
+pub fn is_sync_key_invalid(code: u16) -> bool {
+    matches!(code, 3 | 4 | 9)
+}
+
 /// 把非成功 Status 码转成 [`Error::Protocol`]（命令名 + 状态码 + 描述）。
 pub fn status_error(command: &str, code: u16) -> Error {
     let status = EasStatus::from_code(code);
@@ -161,6 +170,17 @@ mod tests {
         assert!(message.contains("FolderSync"));
         assert!(message.contains('9'));
         assert!(message.contains("InvalidSyncKey"));
+    }
+
+    #[test]
+    fn sync_key_invalid_status_class() {
+        assert!(is_sync_key_invalid(3));
+        assert!(is_sync_key_invalid(4));
+        assert!(is_sync_key_invalid(9));
+        assert!(!is_sync_key_invalid(1));
+        assert!(!is_sync_key_invalid(2));
+        assert!(!is_sync_key_invalid(165));
+        assert!(!is_sync_key_invalid(999));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! CLI 定义（clap derive）。
 //!
-//! P2 子命令：`login` / `whoami` / `folders`；全局 `--config PATH`、`--json`。
+//! 子命令：`login` / `whoami` / `folders`（P2）、`sync` / `list` / `read`（P3）；
+//! 全局 `--config PATH`、`--json`。
 
 use std::path::PathBuf;
 
@@ -47,6 +48,51 @@ pub enum Command {
 
     /// 列出文件夹（server_id / 名称 / 类型 / 未读数）
     Folders,
+
+    /// 同步邮件到本地 SQLite（默认收件箱）
+    Sync {
+        /// 指定文件夹（server_id 或显示名）；默认收件箱
+        #[arg(
+            short = 'f',
+            long = "folder",
+            value_name = "NAME",
+            conflicts_with = "all"
+        )]
+        folder: Option<String>,
+
+        /// 同步所有邮件类型文件夹（收件箱/草稿/已删除/已发送/垃圾邮件）
+        #[arg(long = "all")]
+        all: bool,
+    },
+
+    /// 列出本地缓存的邮件（默认按时间倒序）
+    List {
+        /// 指定文件夹（server_id 或显示名）；默认收件箱
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
+
+        /// 仅显示未读邮件
+        #[arg(long = "unread")]
+        unread: bool,
+
+        /// 最多显示条数
+        #[arg(short = 'n', long = "limit", value_name = "N", default_value_t = 20)]
+        limit: u32,
+
+        /// 本地搜索（subject / from / body）
+        #[arg(long = "search", value_name = "TEXT")]
+        search: Option<String>,
+    },
+
+    /// 读取邮件（本地 id 或 ServerId 唯一前缀）；正文不全时自动 Fetch 全文
+    Read {
+        /// 本地 message id 或 ServerId（唯一前缀）
+        id: String,
+
+        /// 强制重新通过 ItemOperations Fetch 取全文
+        #[arg(long = "fetch")]
+        fetch: bool,
+    },
 }
 
 #[cfg(test)]
@@ -127,6 +173,123 @@ mod tests {
     }
 
     #[test]
+    fn parses_sync_default_folder_and_all() {
+        let cli = parse(&["eas-cli", "sync"]).expect("parse sync");
+        assert_eq!(
+            cli.command,
+            Command::Sync {
+                folder: None,
+                all: false,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "sync", "-f", "收件箱"]).expect("parse sync -f");
+        assert_eq!(
+            cli.command,
+            Command::Sync {
+                folder: Some("收件箱".to_string()),
+                all: false,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "sync", "--folder", "5", "--json"]).expect("parse sync f");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Sync {
+                folder: Some("5".to_string()),
+                all: false,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "sync", "--all"]).expect("parse sync --all");
+        assert_eq!(
+            cli.command,
+            Command::Sync {
+                folder: None,
+                all: true,
+            }
+        );
+
+        // -f 与 --all 互斥。
+        assert!(parse(&["eas-cli", "sync", "-f", "1", "--all"]).is_err());
+    }
+
+    #[test]
+    fn parses_list_defaults_and_all_flags() {
+        let cli = parse(&["eas-cli", "list"]).expect("parse list");
+        assert_eq!(
+            cli.command,
+            Command::List {
+                folder: None,
+                unread: false,
+                limit: 20,
+                search: None,
+            }
+        );
+
+        let cli = parse(&[
+            "eas-cli",
+            "list",
+            "-f",
+            "垃圾邮件",
+            "--unread",
+            "-n",
+            "5",
+            "--search",
+            "report",
+            "--json",
+        ])
+        .expect("parse list flags");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::List {
+                folder: Some("垃圾邮件".to_string()),
+                unread: true,
+                limit: 5,
+                search: Some("report".to_string()),
+            }
+        );
+
+        let cli = parse(&["eas-cli", "list", "--limit", "100"]).expect("parse list --limit");
+        assert_eq!(
+            cli.command,
+            Command::List {
+                folder: None,
+                unread: false,
+                limit: 100,
+                search: None,
+            }
+        );
+        assert!(parse(&["eas-cli", "list", "-n", "not-a-number"]).is_err());
+    }
+
+    #[test]
+    fn parses_read_with_id_and_fetch() {
+        let cli = parse(&["eas-cli", "read", "42"]).expect("parse read");
+        assert_eq!(
+            cli.command,
+            Command::Read {
+                id: "42".to_string(),
+                fetch: false,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "read", "1:abc", "--fetch", "--json"]).expect("parse read");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Read {
+                id: "1:abc".to_string(),
+                fetch: true,
+            }
+        );
+
+        assert!(parse(&["eas-cli", "read"]).is_err());
+    }
+
+    #[test]
     fn login_requires_email_and_server() {
         assert!(parse(&["eas-cli", "login"]).is_err());
         assert!(parse(&["eas-cli", "login", "--email", "a@b.com"]).is_err());
@@ -141,6 +304,16 @@ mod tests {
 
     #[test]
     fn unknown_subcommand_is_error() {
-        assert!(parse(&["eas-cli", "sync"]).is_err());
+        assert!(parse(&["eas-cli", "frobnicate"]).is_err());
+    }
+    #[test]
+    fn list_search_help_matches_searchable_fields() {
+        let err = parse(&["eas-cli", "list", "--help"]).expect_err("help exits");
+        let help = err.to_string();
+        assert!(help.contains("subject / from / body"), "help={help}");
+        assert!(
+            !help.contains("subject / from / body / to"),
+            "help must not mention to_addrs search: {help}"
+        );
     }
 }

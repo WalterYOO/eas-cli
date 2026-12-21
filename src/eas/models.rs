@@ -55,6 +55,54 @@ pub struct Attachment {
     pub content_id: Option<String>,
 }
 
+/// 同步响应中显式出现的字段集合（用于区分「字段缺失」与「显式空值/0/false」）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PresentFields {
+    pub subject: bool,
+    pub from: bool,
+    pub to: bool,
+    pub cc: bool,
+    pub date_received: bool,
+    pub read: bool,
+    pub importance: bool,
+    pub message_class: bool,
+    pub body: bool,
+    pub attachments: bool,
+}
+
+impl PresentFields {
+    /// 所有字段都视为显式提供（用于整条写入/替换语义）。
+    pub const fn all() -> Self {
+        Self {
+            subject: true,
+            from: true,
+            to: true,
+            cc: true,
+            date_received: true,
+            read: true,
+            importance: true,
+            message_class: true,
+            body: true,
+            attachments: true,
+        }
+    }
+
+    pub const fn none() -> Self {
+        Self {
+            subject: false,
+            from: false,
+            to: false,
+            cc: false,
+            date_received: false,
+            read: false,
+            importance: false,
+            message_class: false,
+            body: false,
+            attachments: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MailHeader {
     pub server_id: String,
@@ -68,6 +116,8 @@ pub struct MailHeader {
     pub message_class: Option<String>,
     pub body: Option<Body>,
     pub attachments: Vec<Attachment>,
+    /// 响应里实际出现过的字段；缺失字段在 upsert 已有消息时不得覆盖旧值。
+    pub present: PresentFields,
 }
 
 #[cfg(test)]

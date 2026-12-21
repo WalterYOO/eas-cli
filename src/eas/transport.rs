@@ -19,6 +19,18 @@ use crate::error::{Error, Result};
 
 pub const EAS_URI_PATH: &str = "/Microsoft-Server-ActiveSync";
 pub const PROTOCOL_VERSION: &str = "12.0";
+
+/// EAS 命令传输抽象：service 层只依赖此 trait，便于离线 mock 测试。
+pub trait CommandTransport {
+    /// POST 一个 EAS 命令；`idempotent == false` 时不得自动重试。
+    fn post(&self, cmd: &str, body: &[u8], idempotent: bool) -> Result<Vec<u8>>;
+}
+
+impl CommandTransport for Transport {
+    fn post(&self, cmd: &str, body: &[u8], idempotent: bool) -> Result<Vec<u8>> {
+        Transport::post(self, cmd, body, idempotent)
+    }
+}
 pub const WBXML_CONTENT_TYPE: &str = "application/vnd.ms-sync.wbxml";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
