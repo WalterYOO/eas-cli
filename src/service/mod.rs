@@ -1,0 +1,7 @@
+//! 业务编排层（P3+ 实现）。
+#![allow(dead_code)]
+
+pub mod certs;
+pub mod read;
+pub mod send;
+pub mod sync;
