@@ -96,6 +96,22 @@ pub struct StoredMessage {
     pub attachments: Vec<StoredAttachment>,
 }
 
+/// 单个文件夹的本地消息计数（`folders` 子命令与统计使用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct FolderStats {
+    pub total: u32,
+    pub unread: u32,
+}
+
+/// 本地搜索结果：消息字段与 `list` 一致，额外附带所在文件夹信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchResult {
+    #[serde(flatten)]
+    pub message: StoredMessage,
+    pub folder_server_id: String,
+    pub folder_name: String,
+}
+
 /// [`Store::get_message_by_ref`] 的查找结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageLookup {
@@ -362,6 +378,41 @@ impl Store {
         Ok(())
     }
 
+    /// 按 `folder.server_id` 统计该账号下每个文件夹的本地消息总数与未读数（`read=0`）。
+    ///
+    /// 没有消息的文件夹也返回 `total=0, unread=0`；账号无文件夹时返回空 map。
+    pub fn folder_stats_by_server_id(
+        &self,
+        account_id: i64,
+    ) -> Result<HashMap<String, FolderStats>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.server_id, COUNT(m.id),
+                    COALESCE(SUM(CASE WHEN m.read = 0 THEN 1 ELSE 0 END), 0)
+             FROM folder f
+             LEFT JOIN message m ON m.folder_id = f.id
+             WHERE f.account_id = ?1
+             GROUP BY f.server_id",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| {
+            let server_id: String = row.get(0)?;
+            let total: i64 = row.get(1)?;
+            let unread: i64 = row.get(2)?;
+            Ok((
+                server_id,
+                FolderStats {
+                    total: u32::try_from(total.max(0)).unwrap_or(u32::MAX),
+                    unread: u32::try_from(unread.max(0)).unwrap_or(u32::MAX),
+                },
+            ))
+        })?;
+        let mut stats = HashMap::new();
+        for row in rows {
+            let (server_id, value) = row?;
+            stats.insert(server_id, value);
+        }
+        Ok(stats)
+    }
+
     // ---- sync_state ----
 
     pub fn get_sync_key(&self, folder_id: i64) -> Result<Option<String>> {
@@ -609,6 +660,73 @@ impl Store {
         Ok(messages)
     }
 
+    /// 本地搜索：对 subject / from_addr / body_text 做大小写不敏感（ASCII）LIKE，
+    /// `%` / `_` / `\` 按字面匹配（与 [`Store::list_messages`] 的 `--search` 语义一致）。
+    ///
+    /// - `account_id`：限定该账号下的文件夹（默认跨全部本地文件夹）；
+    /// - `folder_id`：给出时只搜索该文件夹；
+    /// - `query` 为空（或纯空白）返回 [`Error::InvalidInput`]；
+    /// - 排序 `received_at DESC, id DESC`，`limit` 省略时不限制。
+    pub fn search_messages(
+        &self,
+        account_id: i64,
+        folder_id: Option<i64>,
+        unread_only: bool,
+        limit: Option<u32>,
+        query: &str,
+    ) -> Result<Vec<SearchResult>> {
+        let term = query.trim();
+        if term.is_empty() {
+            return Err(Error::InvalidInput(
+                "search query must not be empty".to_string(),
+            ));
+        }
+        let mut sql = format!(
+            "SELECT {SEARCH_MESSAGE_COLUMNS}, f.server_id, f.name \
+             FROM message m JOIN folder f ON f.id = m.folder_id \
+             WHERE f.account_id = ?"
+        );
+        let mut params_vec: Vec<Value> = vec![Value::Integer(account_id)];
+        if let Some(folder_id) = folder_id {
+            sql.push_str(" AND m.folder_id = ?");
+            params_vec.push(Value::Integer(folder_id));
+        }
+        if unread_only {
+            sql.push_str(" AND m.read = 0");
+        }
+        let pattern = format!("%{}%", escape_like(term));
+        sql.push_str(
+            " AND (m.subject LIKE ? ESCAPE '\\' OR m.from_addr LIKE ? ESCAPE '\\' \
+             OR m.body_text LIKE ? ESCAPE '\\')",
+        );
+        for _ in 0..3 {
+            params_vec.push(Value::Text(pattern.clone()));
+        }
+        sql.push_str(" ORDER BY m.received_at DESC, m.id DESC LIMIT ?");
+        let limit_value: i64 = limit.map(i64::from).unwrap_or(-1);
+        params_vec.push(Value::Integer(limit_value));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params_vec.iter()), |row| {
+            let message = map_message_base(row)?;
+            let folder_server_id: String = row.get(15)?;
+            let folder_name: String = row.get(16)?;
+            Ok(SearchResult {
+                message,
+                folder_server_id,
+                folder_name,
+            })
+        })?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        for result in &mut results {
+            result.message.attachments = attachments_for(&self.conn, result.message.id)?;
+        }
+        Ok(results)
+    }
+
     // ---- 状态变更（P6） ----
 
     /// 更新消息已读状态。返回是否找到并更新该消息（0 行视为未找到）。
@@ -714,6 +832,11 @@ fn map_folder(row: &Row<'_>) -> rusqlite::Result<StoredFolder> {
 
 const MESSAGE_COLUMNS: &str = "id, folder_id, server_id, subject, from_addr, to_addrs, cc_addrs, \
      received_at, read, importance, message_class, body_text, body_state, has_attachments, smime";
+
+/// 与 [`MESSAGE_COLUMNS`] 顺序一致，但带 `m.` 表别名供 join 查询使用。
+const SEARCH_MESSAGE_COLUMNS: &str = "m.id, m.folder_id, m.server_id, m.subject, m.from_addr, \
+     m.to_addrs, m.cc_addrs, m.received_at, m.read, m.importance, m.message_class, m.body_text, \
+     m.body_state, m.has_attachments, m.smime";
 
 fn map_message_base(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
     let to_addrs_json: Option<String> = row.get(5)?;
@@ -1963,6 +2086,231 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["old"]
         );
+    }
+
+    #[test]
+    fn folder_stats_counts_total_and_unread_per_folder_and_account() {
+        let (_db, store, account_id, inbox_id) = setup();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[
+                    sample_folder("5", "垃圾邮件", 12),
+                    sample_folder("3", "已发送", 5),
+                ],
+            )
+            .unwrap();
+        let junk_id = folders.iter().find(|f| f.server_id == "5").unwrap().id;
+        let mut unread = sample_message("inbox-unread");
+        unread.read = false;
+        store.upsert_message(inbox_id, &unread).unwrap();
+        let mut read = sample_message("inbox-read");
+        read.read = true;
+        store.upsert_message(inbox_id, &read).unwrap();
+        let mut junk = sample_message("junk-unread");
+        junk.read = false;
+        store.upsert_message(junk_id, &junk).unwrap();
+
+        // 另一个账号的数据不能混入。
+        let other_account = store
+            .upsert_account(
+                "bob@example.com",
+                "mail.example.com",
+                "eascli-87654321",
+                "eascli",
+            )
+            .unwrap();
+        let other_folders = store
+            .upsert_folders(other_account, &[sample_folder("1", "收件箱", 2)])
+            .unwrap();
+        let mut other_msg = sample_message("other-inbox");
+        other_msg.read = false;
+        store
+            .upsert_message(other_folders[0].id, &other_msg)
+            .unwrap();
+
+        let stats = store.folder_stats_by_server_id(account_id).unwrap();
+        assert_eq!(
+            stats.get("1"),
+            Some(&FolderStats {
+                total: 2,
+                unread: 1
+            })
+        );
+        assert_eq!(
+            stats.get("5"),
+            Some(&FolderStats {
+                total: 1,
+                unread: 1
+            })
+        );
+        assert_eq!(
+            stats.get("3"),
+            Some(&FolderStats {
+                total: 0,
+                unread: 0
+            })
+        );
+
+        let other_stats = store.folder_stats_by_server_id(other_account).unwrap();
+        assert_eq!(other_stats.len(), 1);
+        assert_eq!(
+            other_stats.get("1"),
+            Some(&FolderStats {
+                total: 1,
+                unread: 1
+            })
+        );
+
+        // 不存在的账号返回空统计。
+        assert!(store.folder_stats_by_server_id(999_999).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_messages_cross_folder_filters_and_literal_wildcards() {
+        let (_db, store, account_id, inbox_id) = setup();
+        let folders = store
+            .upsert_folders(account_id, &[sample_folder("5", "垃圾邮件", 12)])
+            .unwrap();
+        let junk_id = folders.iter().find(|f| f.server_id == "5").unwrap().id;
+
+        let mut inbox_report = sample_message("1:report");
+        inbox_report.subject = Some("Quarterly REPORT draft".to_string());
+        inbox_report.from_addr = Some("Alice <alice@example.com>".to_string());
+        inbox_report.body_text = Some("plain body".to_string());
+        inbox_report.received_at = Some("2026-12-20T10:00:00.000Z".to_string());
+        inbox_report.read = true;
+        let inbox_report_id = store.upsert_message(inbox_id, &inbox_report).unwrap();
+
+        let mut inbox_chinese = sample_message("1:chinese");
+        inbox_chinese.subject = Some("中文通知".to_string());
+        inbox_chinese.from_addr = Some("bob@example.com".to_string());
+        inbox_chinese.body_text = Some("会议纪要 100% 完成".to_string());
+        inbox_chinese.received_at = Some("2026-12-21T10:00:00.000Z".to_string());
+        inbox_chinese.read = false;
+        inbox_chinese.has_attachments = true;
+        inbox_chinese.attachments = vec![NewAttachment {
+            display_name: Some("纪要.txt".to_string()),
+            file_reference: "1:chinese:1".to_string(),
+            size: Some(12),
+            is_inline: false,
+            content_id: None,
+        }];
+        let inbox_chinese_id = store.upsert_message(inbox_id, &inbox_chinese).unwrap();
+
+        let mut junk_report = sample_message("5:spam");
+        junk_report.subject = Some("report spam".to_string());
+        junk_report.from_addr = Some("spam@example.com".to_string());
+        junk_report.body_text = Some("Buy _now_ today".to_string());
+        junk_report.received_at = Some("2026-12-22T10:00:00.000Z".to_string());
+        junk_report.read = false;
+        let junk_report_id = store.upsert_message(junk_id, &junk_report).unwrap();
+
+        // 另一个账号的匹配消息不得出现在结果中。
+        let other_account = store
+            .upsert_account(
+                "bob@example.com",
+                "mail.example.com",
+                "eascli-87654321",
+                "eascli",
+            )
+            .unwrap();
+        let other_folders = store
+            .upsert_folders(other_account, &[sample_folder("1", "收件箱", 2)])
+            .unwrap();
+        let mut other = sample_message("other:report");
+        other.subject = Some("report other account".to_string());
+        store.upsert_message(other_folders[0].id, &other).unwrap();
+
+        // 跨文件夹、大小写不敏感、按 received_at DESC 排序。
+        let hits = store
+            .search_messages(account_id, None, false, None, "RePoRt")
+            .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.message.server_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["5:spam", "1:report"]
+        );
+        assert_eq!(hits[0].folder_server_id, "5");
+        assert_eq!(hits[0].folder_name, "垃圾邮件");
+        assert_eq!(hits[1].folder_server_id, "1");
+        assert_eq!(hits[1].folder_name, "收件箱");
+
+        // 限定文件夹：只命中垃圾邮件。
+        let hits = store
+            .search_messages(account_id, Some(junk_id), false, None, "report")
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.id, junk_report_id);
+
+        // 未读过滤：inbox_report 已读，仅剩垃圾邮件（以及未读中文若匹配）。
+        let hits = store
+            .search_messages(account_id, None, true, None, "report")
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.id, junk_report_id);
+
+        // limit 限制最少的一个。
+        let hits = store
+            .search_messages(account_id, None, false, Some(1), "report")
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.id, junk_report_id);
+
+        // 中文关键词 + 附件随结果返回。
+        let hits = store
+            .search_messages(account_id, None, false, None, "会议")
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.id, inbox_chinese_id);
+        assert_eq!(hits[0].message.attachments.len(), 1);
+        assert_eq!(hits[0].message.attachments[0].file_reference, "1:chinese:1");
+
+        // from_addr 匹配。
+        let hits = store
+            .search_messages(account_id, None, false, None, "ALICE@EXAMPLE")
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message.id, inbox_report_id);
+
+        // `%` / `_` 按字面匹配，不作通配符。
+        let percent = store
+            .search_messages(account_id, None, false, None, "100%")
+            .unwrap();
+        assert_eq!(percent.len(), 1);
+        assert_eq!(percent[0].message.id, inbox_chinese_id);
+        let only_percent = store
+            .search_messages(account_id, None, false, None, "%")
+            .unwrap();
+        assert_eq!(only_percent.len(), 1);
+        assert_eq!(only_percent[0].message.id, inbox_chinese_id);
+        let underscore = store
+            .search_messages(account_id, None, false, None, "_now_")
+            .unwrap();
+        assert_eq!(underscore.len(), 1);
+        assert_eq!(underscore[0].message.id, junk_report_id);
+
+        // 无结果与空 query。
+        assert!(store
+            .search_messages(account_id, None, false, None, "no-such-term")
+            .unwrap()
+            .is_empty());
+        for bad in ["", "   "] {
+            let err = store
+                .search_messages(account_id, None, false, None, bad)
+                .expect_err("empty query must fail");
+            assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        }
+
+        // JSON schema：消息字段与 list 一致，并带文件夹信息。
+        let value = serde_json::to_value(&only_percent[0]).unwrap();
+        assert_eq!(value["id"], inbox_chinese_id);
+        assert_eq!(value["subject"], "中文通知");
+        assert_eq!(value["read"], false);
+        assert_eq!(value["folder_server_id"], "1");
+        assert_eq!(value["folder_name"], "收件箱");
+        assert!(value.get("folders_extra").is_none());
     }
 }
 

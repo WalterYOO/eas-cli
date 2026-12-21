@@ -1,8 +1,8 @@
 //! CLI 定义（clap derive）。
 //!
 //! 子命令：`login` / `whoami` / `folders`（P2）、`sync` / `list` / `read`（P3）、
-//! `attachments` / `download`（P4）、`send`（P5）、`mark` / `move` / `delete`（P6）；
-//! 全局 `--config PATH`、`--json`。
+//! `attachments` / `download`（P4）、`send`（P5）、`mark` / `move` / `delete`（P6）、
+//! `search`（P7）；全局 `--config PATH`、`--json`、`--quiet`。
 
 use std::path::PathBuf;
 
@@ -22,6 +22,10 @@ pub struct Cli {
     /// 以 JSON 输出
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// 静默模式：`sync` 抑制 stderr 进度与 stdout 汇总（与 --json 同用时仍输出 JSON；错误仍写 stderr）
+    #[arg(short = 'q', long = "quiet", global = true)]
+    pub quiet: bool,
 
     #[command(subcommand)]
     pub command: Command,
@@ -83,6 +87,25 @@ pub enum Command {
         /// 本地搜索（subject / from / body）
         #[arg(long = "search", value_name = "TEXT")]
         search: Option<String>,
+    },
+
+    /// 本地搜索邮件（subject / from / body，大小写不敏感；默认跨全部本地文件夹）
+    Search {
+        /// 搜索关键词（非空；subject / from / body 子串匹配）
+        #[arg(value_name = "QUERY", value_parser = parse_non_empty_query)]
+        query: String,
+
+        /// 限定单个文件夹（server_id 或显示名）；省略时搜索全部本地文件夹
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
+
+        /// 仅显示未读邮件
+        #[arg(long = "unread")]
+        unread: bool,
+
+        /// 最多显示条数
+        #[arg(short = 'n', long = "limit", value_name = "N", default_value_t = 20)]
+        limit: u32,
     },
 
     /// 读取邮件（本地 id 或 ServerId 唯一前缀）；正文不全时自动 Fetch 全文
@@ -199,6 +222,15 @@ pub enum Command {
         #[arg(long = "permanent")]
         permanent: bool,
     },
+}
+
+/// 空（或纯空白）搜索关键词在 clap 解析阶段拒绝，返回用法错误（退出码 2）。
+fn parse_non_empty_query(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        Err("search query must not be empty".to_string())
+    } else {
+        Ok(raw.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -667,5 +699,92 @@ mod tests {
             }
         );
         assert!(parse(&["eas-cli", "delete"]).is_err());
+    }
+
+    #[test]
+    fn parses_search_defaults_and_flags() {
+        let cli = parse(&["eas-cli", "search", "report"]).expect("parse search");
+        assert!(!cli.json);
+        assert!(!cli.quiet);
+        assert_eq!(
+            cli.command,
+            Command::Search {
+                query: "report".to_string(),
+                folder: None,
+                unread: false,
+                limit: 20,
+            }
+        );
+
+        let cli = parse(&[
+            "eas-cli",
+            "--json",
+            "search",
+            "年度总结",
+            "-f",
+            "垃圾邮件",
+            "--unread",
+            "-n",
+            "5",
+        ])
+        .expect("parse search flags");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Search {
+                query: "年度总结".to_string(),
+                folder: Some("垃圾邮件".to_string()),
+                unread: true,
+                limit: 5,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "search", "x", "--limit", "1", "--folder", "1"])
+            .expect("parse search long flags");
+        match cli.command {
+            Command::Search { limit, folder, .. } => {
+                assert_eq!(limit, 1);
+                assert_eq!(folder.as_deref(), Some("1"));
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        assert!(parse(&["eas-cli", "search"]).is_err());
+        assert!(parse(&["eas-cli", "search", ""]).is_err());
+        assert!(parse(&["eas-cli", "search", "   "]).is_err());
+        assert!(parse(&["eas-cli", "search", "x", "-n", "nope"]).is_err());
+    }
+
+    #[test]
+    fn parses_global_quiet_and_sync_flags() {
+        let cli = parse(&["eas-cli", "--quiet", "sync"]).expect("parse --quiet");
+        assert!(cli.quiet);
+        assert!(!cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Sync {
+                folder: None,
+                all: false,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "sync", "--all", "--json", "-q"]).expect("parse -q");
+        assert!(cli.quiet);
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Sync {
+                folder: None,
+                all: true,
+            }
+        );
+
+        // -q 不与其它短选项冲突，可放在子命令后。
+        let cli = parse(&["eas-cli", "list", "-q", "-n", "3"]).expect("parse list -q");
+        assert!(cli.quiet);
+        match cli.command {
+            Command::List { limit, .. } => assert_eq!(limit, 3),
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 }

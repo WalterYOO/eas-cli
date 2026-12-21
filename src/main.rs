@@ -14,6 +14,7 @@ mod smime;
 mod store;
 mod wbxml;
 
+use std::collections::HashMap;
 use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ use crate::service::mutate as mutate_service;
 use crate::service::read as read_service;
 use crate::service::send as send_service;
 use crate::service::sync as sync_service;
-use crate::store::{Store, StoredAttachment, StoredMessage};
+use crate::store::{FolderStats, SearchResult, Store, StoredAttachment, StoredMessage};
 
 fn main() {
     let cli = Cli::parse();
@@ -54,7 +55,9 @@ fn run(cli: Cli) -> Result<()> {
         } => run_login(&config_path, &email, &server, password_stdin, cli.json),
         Command::Whoami => run_whoami(&config_path, cli.json),
         Command::Folders => run_folders(&config_path, cli.json),
-        Command::Sync { folder, all } => run_sync(&config_path, folder.as_deref(), all, cli.json),
+        Command::Sync { folder, all } => {
+            run_sync(&config_path, folder.as_deref(), all, cli.json, cli.quiet)
+        }
         Command::List {
             folder,
             unread,
@@ -66,6 +69,19 @@ fn run(cli: Cli) -> Result<()> {
             unread,
             limit,
             search.as_deref(),
+            cli.json,
+        ),
+        Command::Search {
+            query,
+            folder,
+            unread,
+            limit,
+        } => run_search(
+            &config_path,
+            &query,
+            folder.as_deref(),
+            unread,
+            limit,
             cli.json,
         ),
         Command::Read { id, fetch } => run_read(&config_path, &id, fetch, cli.json),
@@ -216,11 +232,12 @@ fn run_folders(config_path: &Path, json: bool) -> Result<()> {
     let request = folder_sync::build_request("0")?;
     let response_bytes = transport.post("FolderSync", &request, true)?;
     let response = folder_sync::parse_response(&response_bytes)?;
+    let stats = load_folder_stats_optional(store::default_db_path().as_deref(), &account.email);
 
     if json {
-        println!("{}", to_json(&folder_rows(&response.folders))?);
+        println!("{}", to_json(&folder_rows(&response.folders, &stats))?);
     } else {
-        print!("{}", format_folder_rows(&response.folders));
+        print!("{}", format_folder_rows(&response.folders, &stats));
     }
     Ok(())
 }
@@ -232,6 +249,28 @@ fn open_store() -> Result<Store> {
     Store::open(&path)
 }
 
+/// 尽力读取本地 DB 的文件夹统计：DB 不存在、打不开、或当前账号无本地数据时返回空 map
+/// （调用方按 total=0 / unread=0 处理，不因缺少本地库报错）。
+fn load_folder_stats_optional(db_path: Option<&Path>, email: &str) -> HashMap<String, FolderStats> {
+    let Some(path) = db_path else {
+        return HashMap::new();
+    };
+    if !path.is_file() {
+        return HashMap::new();
+    }
+    let Ok(store) = Store::open(path) else {
+        return HashMap::new();
+    };
+    local_folder_stats(&store, email).unwrap_or_default()
+}
+
+fn local_folder_stats(store: &Store, email: &str) -> Result<HashMap<String, FolderStats>> {
+    match store.account_by_email(email)? {
+        Some(account) => store.folder_stats_by_server_id(account.id),
+        None => Ok(HashMap::new()),
+    }
+}
+
 fn local_account(store: &Store, account: &AccountConfig) -> Result<store::Account> {
     store.account_by_email(&account.email)?.ok_or_else(|| {
         Error::Config(format!(
@@ -241,7 +280,13 @@ fn local_account(store: &Store, account: &AccountConfig) -> Result<store::Accoun
     })
 }
 
-fn run_sync(config_path: &Path, folder: Option<&str>, all: bool, json: bool) -> Result<()> {
+fn run_sync(
+    config_path: &Path,
+    folder: Option<&str>,
+    all: bool,
+    json: bool,
+    quiet: bool,
+) -> Result<()> {
     let config = config::load(config_path)?;
     let account = config.require_account()?;
     let (_source, password) = keychain::resolve_password(&account.email)?;
@@ -251,14 +296,43 @@ fn run_sync(config_path: &Path, folder: Option<&str>, all: bool, json: bool) -> 
     let mut options = sync_service::SyncOptions::from_sync_config(&config.sync);
     options.folder = folder.map(str::to_string);
     options.all = all;
-    let outcome = sync_service::sync_folders(&store, &transport, account, &options)?;
+    let show_progress = sync_progress_enabled(json, quiet);
+    let outcome = sync_service::sync_folders_with_progress(
+        &store,
+        &transport,
+        account,
+        &options,
+        &mut |message| {
+            if show_progress {
+                eprintln!("{}", sanitize_cell(message));
+            }
+        },
+    )?;
 
-    if json {
-        println!("{}", to_json(&outcome)?);
-    } else {
-        print!("{}", format_sync_outcome(&outcome));
+    if let Some(text) = sync_output_text(&outcome, json, quiet)? {
+        print!("{text}");
     }
     Ok(())
+}
+
+/// 进度（stderr）只在非 `--json` 且非 `--quiet` 时输出，stdout 只保留结果。
+fn sync_progress_enabled(json: bool, quiet: bool) -> bool {
+    !json && !quiet
+}
+
+/// `--json` 始终输出 JSON（即使同时给 `--quiet`）；human 汇总在 `--quiet` 时抑制。
+fn sync_output_text(
+    outcome: &sync_service::SyncOutcome,
+    json: bool,
+    quiet: bool,
+) -> Result<Option<String>> {
+    if json {
+        Ok(Some(format!("{}\n", to_json(outcome)?)))
+    } else if quiet {
+        Ok(None)
+    } else {
+        Ok(Some(format_sync_outcome(outcome)))
+    }
 }
 
 fn run_list(
@@ -282,6 +356,47 @@ fn run_list(
         print!("{}", format_message_table(&messages));
     }
     Ok(())
+}
+
+fn run_search(
+    config_path: &Path,
+    query: &str,
+    folder: Option<&str>,
+    unread: bool,
+    limit: u32,
+    json: bool,
+) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    print!(
+        "{}",
+        search_output(&store, account, query, folder, unread, limit, json)?
+    );
+    Ok(())
+}
+
+/// 可测试的搜索输出生成：默认跨账号下全部本地文件夹；`folder` 给定时复用仓库解析规则。
+fn search_output(
+    store: &Store,
+    account: &AccountConfig,
+    query: &str,
+    folder: Option<&str>,
+    unread: bool,
+    limit: u32,
+    json: bool,
+) -> Result<String> {
+    let local = local_account(store, account)?;
+    let folder_id = match folder {
+        Some(name) => Some(sync_service::resolve_folder(store, local.id, Some(name))?.id),
+        None => None,
+    };
+    let results = store.search_messages(local.id, folder_id, unread, Some(limit), query)?;
+    if json {
+        Ok(format!("{}\n", to_json(&results)?))
+    } else {
+        Ok(format_search_table(&results))
+    }
 }
 
 fn run_read(config_path: &Path, id: &str, force_fetch: bool, json: bool) -> Result<()> {
@@ -865,7 +980,7 @@ fn format_sync_outcome(outcome: &sync_service::SyncOutcome) -> String {
         if folder.rebootstrapped {
             out.push_str(" (re-bootstrapped)");
         }
-        out.push('\n');
+        out.push_str(&format!(" ({} ms)\n", outcome.elapsed_ms));
         if folder.hit_max_pages {
             out.push_str(
                 "warning: reached max_pages with MoreAvailable still set; run `eas-cli sync` again to continue\n",
@@ -971,6 +1086,75 @@ fn pad_to_width(text: &str, width: usize) -> String {
     let mut out = text.to_string();
     if current < width {
         out.push_str(&" ".repeat(width - current));
+    }
+    out
+}
+
+/// 搜索结果的 human 表格：`id / 文件夹 / 日期 / 发件人 / 主题 / 已读`。
+fn format_search_table(results: &[SearchResult]) -> String {
+    if results.is_empty() {
+        return "no messages found\n".to_string();
+    }
+    const FOLDER_MAX_WIDTH: usize = 16;
+    const FROM_MAX_WIDTH: usize = 28;
+    const SUBJECT_MAX_WIDTH: usize = 40;
+    let headers = ["id", "文件夹", "日期", "发件人", "主题", "已读"];
+    let rows: Vec<[String; 6]> = results
+        .iter()
+        .map(|result| {
+            let message = &result.message;
+            let folder = sanitize_cell(&result.folder_name);
+            let from = sanitize_cell(message.from_addr.as_deref().unwrap_or("-"));
+            let subject = sanitize_cell(message.subject.as_deref().unwrap_or("(no subject)"));
+            [
+                message.id.to_string(),
+                truncate_to_width(&folder, FOLDER_MAX_WIDTH),
+                format_received_local(message.received_at.as_deref(), "%Y-%m-%d %H:%M"),
+                truncate_to_width(&from, FROM_MAX_WIDTH),
+                truncate_to_width(&subject, SUBJECT_MAX_WIDTH),
+                if message.read { "已读" } else { "未读" }.to_string(),
+            ]
+        })
+        .collect();
+
+    let mut widths = [0usize; 6];
+    for (index, header) in headers.iter().enumerate() {
+        widths[index] = display_width(header);
+    }
+    for row in &rows {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(display_width(cell));
+        }
+    }
+
+    let mut out = String::new();
+    let header_cells: Vec<String> = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| {
+            if index + 1 == headers.len() {
+                header.to_string()
+            } else {
+                pad_to_width(header, widths[index])
+            }
+        })
+        .collect();
+    out.push_str(&header_cells.join("  "));
+    out.push('\n');
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| {
+                if index + 1 == row.len() {
+                    cell.clone()
+                } else {
+                    pad_to_width(cell, widths[index])
+                }
+            })
+            .collect();
+        out.push_str(&cells.join("  "));
+        out.push('\n');
     }
     out
 }
@@ -1235,35 +1419,43 @@ struct FolderRow {
     #[serde(rename = "type")]
     folder_type: u8,
     type_name: String,
-    /// P2 尚未同步邮件，未读数占位为 null（人类输出显示 `-`）。
-    unread: Option<u32>,
+    /// 本地 DB 中该文件夹的消息总数；无本地数据时为 0。
+    total: u32,
+    /// 本地 DB 中该文件夹的未读消息数（`read=0`）；无本地数据时回退为服务器值/0
+    /// （当前服务器 FolderSync 响应不含未读数，因此为 0）。
+    unread: u32,
 }
 
-fn folder_rows(folders: &[Folder]) -> Vec<FolderRow> {
+fn folder_rows(folders: &[Folder], stats: &HashMap<String, FolderStats>) -> Vec<FolderRow> {
     folders
         .iter()
-        .map(|folder| FolderRow {
-            server_id: folder.server_id.clone(),
-            parent_id: folder.parent_id.clone(),
-            display_name: folder.display_name.clone(),
-            folder_type: folder.folder_type,
-            type_name: folder.type_name(),
-            unread: None,
+        .map(|folder| {
+            let counts = stats.get(&folder.server_id).copied().unwrap_or_default();
+            FolderRow {
+                server_id: folder.server_id.clone(),
+                parent_id: folder.parent_id.clone(),
+                display_name: folder.display_name.clone(),
+                folder_type: folder.folder_type,
+                type_name: folder.type_name(),
+                total: counts.total,
+                unread: counts.unread,
+            }
         })
         .collect()
 }
 
-/// 人类输出：每行 `server_id<TAB>名称<TAB>类型名<TAB>未读数`（P2 未读为 `-`）。
-fn format_folder_rows(folders: &[Folder]) -> String {
+/// 人类输出：每行 `server_id<TAB>名称<TAB>类型名<TAB>总数<TAB>未读数`
+/// （沿用原有 tab 分隔风格；文本列清洗控制字符）。
+fn format_folder_rows(folders: &[Folder], stats: &HashMap<String, FolderStats>) -> String {
     let mut out = String::new();
-    for row in folder_rows(folders) {
-        let unread = row
-            .unread
-            .map(|count| count.to_string())
-            .unwrap_or_else(|| "-".to_string());
+    for row in folder_rows(folders, stats) {
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\n",
-            row.server_id, row.display_name, row.type_name, unread
+            "{}\t{}\t{}\t{}\t{}\n",
+            sanitize_cell(&row.server_id),
+            sanitize_cell(&row.display_name),
+            sanitize_cell(&row.type_name),
+            row.total,
+            row.unread
         ));
     }
     out
@@ -1515,17 +1707,48 @@ mod tests {
     }
 
     #[test]
-    fn format_folder_rows_prints_four_tab_separated_columns() {
-        let text = format_folder_rows(&sample_folders());
+    fn format_folder_rows_prints_five_tab_separated_columns_with_counts() {
+        let mut stats = HashMap::new();
+        stats.insert(
+            "1".to_string(),
+            FolderStats {
+                total: 12,
+                unread: 3,
+            },
+        );
+        let text = format_folder_rows(&sample_folders(), &stats);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "1\t收件箱\t收件箱\t-");
-        assert_eq!(lines[1], "99\tCustom\tType(99)\t-");
+        assert_eq!(lines[0], "1\t收件箱\t收件箱\t12\t3");
+        assert_eq!(lines[1], "99\tCustom\tType(99)\t0\t0");
+    }
+
+    #[test]
+    fn folder_rows_sanitize_control_chars_in_human_output() {
+        let folders = vec![Folder {
+            server_id: "1\u{7}".to_string(),
+            parent_id: "0".to_string(),
+            display_name: "收件\n箱\u{1b}[31m".to_string(),
+            folder_type: 2,
+        }];
+        let text = format_folder_rows(&folders, &HashMap::new());
+        assert_eq!(text.lines().count(), 1);
+        assert!(!text.contains('\u{7}'));
+        assert!(!text.contains('\u{1b}'));
+        assert_eq!(text, "1\t收件 箱 [31m\t收件箱\t0\t0\n");
     }
 
     #[test]
     fn folder_rows_serialize_as_json_array() {
-        let rows = folder_rows(&sample_folders());
+        let mut stats = HashMap::new();
+        stats.insert(
+            "1".to_string(),
+            FolderStats {
+                total: 5,
+                unread: 2,
+            },
+        );
+        let rows = folder_rows(&sample_folders(), &stats);
         let json = to_json(&rows).expect("json");
         let value: serde_json::Value = serde_json::from_str(&json).expect("parse json");
         let array = value.as_array().expect("JSON array");
@@ -1535,8 +1758,86 @@ mod tests {
         assert_eq!(array[0]["display_name"], "收件箱");
         assert_eq!(array[0]["type"], 2);
         assert_eq!(array[0]["type_name"], "收件箱");
-        assert!(array[0]["unread"].is_null());
+        assert_eq!(array[0]["total"], 5);
+        assert_eq!(array[0]["unread"], 2);
         assert_eq!(array[1]["type_name"], "Type(99)");
+        assert_eq!(array[1]["total"], 0);
+        assert_eq!(array[1]["unread"], 0);
+    }
+
+    #[test]
+    fn folder_stats_handle_local_data_missing_account_and_missing_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-folder-stats",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("eas.db");
+        let store = Store::open(&db_path).unwrap();
+        let account_id = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-12345678",
+                "eascli",
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        let folder_id = folders[0].id;
+        store
+            .upsert_message(
+                folder_id,
+                &crate::store::NewMessage {
+                    server_id: "1:a".to_string(),
+                    read: false,
+                    ..crate::store::NewMessage::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                folder_id,
+                &crate::store::NewMessage {
+                    server_id: "1:b".to_string(),
+                    read: true,
+                    ..crate::store::NewMessage::default()
+                },
+            )
+            .unwrap();
+
+        let stats = local_folder_stats(&store, "alice@example.com").unwrap();
+        assert_eq!(
+            stats.get("1"),
+            Some(&FolderStats {
+                total: 2,
+                unread: 1
+            })
+        );
+        // 无该账号数据 → 空统计（展示时 total/unread 为 0）。
+        assert!(local_folder_stats(&store, "bob@example.com")
+            .unwrap()
+            .is_empty());
+        assert!(load_folder_stats_optional(Some(&db_path), "alice@example.com").contains_key("1"));
+        assert!(load_folder_stats_optional(Some(&db_path), "bob@example.com").is_empty());
+
+        // DB 不存在 / 路径不存在 / 未给出路径都不报错，返回空统计。
+        let missing = dir.join("missing.db");
+        assert!(load_folder_stats_optional(Some(&missing), "alice@example.com").is_empty());
+        assert!(load_folder_stats_optional(Some(&dir), "alice@example.com").is_empty());
+        assert!(load_folder_stats_optional(None, "alice@example.com").is_empty());
+        assert!(!missing.exists(), "stats loading must not create a DB");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2021,17 +2322,59 @@ mod tests {
                     rebootstrapped: false,
                 },
             ],
+            elapsed_ms: 250,
         };
         let text = format_sync_outcome(&outcome);
         assert!(text.contains(
             "收件箱 (1): adds=3 updates=1 deletes=2 pages=4 sync_key=12 (re-bootstrapped)"
         ));
         assert!(text.contains("已发送 (3): adds=0 updates=0 deletes=0 pages=2 sync_key=-"));
+        assert!(text.contains("(250 ms)"));
         assert!(text.contains("max_pages"));
         assert_eq!(
-            format_sync_outcome(&sync_service::SyncOutcome { folders: vec![] }),
+            format_sync_outcome(&sync_service::SyncOutcome {
+                folders: vec![],
+                elapsed_ms: 0,
+            }),
             "no mail folders to sync\n"
         );
+
+        // JSON schema 含非负整数 elapsed_ms。
+        let json = to_json(&outcome).expect("sync json");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["elapsed_ms"], 250);
+        assert!(value["elapsed_ms"].is_u64());
+    }
+
+    #[test]
+    fn sync_quiet_and_json_output_modes() {
+        let outcome = sync_service::SyncOutcome {
+            folders: vec![],
+            elapsed_ms: 7,
+        };
+        // --quiet 抑制进度与 human 汇总。
+        assert!(!sync_progress_enabled(false, true));
+        assert!(!sync_progress_enabled(true, true));
+        assert!(!sync_progress_enabled(true, false));
+        assert!(sync_progress_enabled(false, false));
+
+        assert!(sync_output_text(&outcome, false, true)
+            .expect("render")
+            .is_none());
+        let human = sync_output_text(&outcome, false, false)
+            .expect("render")
+            .expect("human output");
+        assert!(human.contains("no mail folders to sync"));
+        // --json 与 --quiet 同用仍输出 JSON。
+        let json = sync_output_text(&outcome, true, true)
+            .expect("render")
+            .expect("json output");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(value["elapsed_ms"], 7);
+        let json = sync_output_text(&outcome, true, false)
+            .expect("render")
+            .expect("json output");
+        assert!(json.contains("\"elapsed_ms\": 7"));
     }
     #[test]
     fn format_message_detail_sanitizes_control_chars_and_summarizes_attachments() {
@@ -2722,5 +3065,180 @@ mod tests {
         assert_eq!(requests[0].0, "Sync");
         assert!(!requests[0].2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_output_formats_tables_bytes_and_filters() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-search-output",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let account_id = store
+            .upsert_account(
+                &account.email,
+                &account.server,
+                &account.device_id,
+                &account.device_type,
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[
+                    Folder {
+                        server_id: "1".to_string(),
+                        parent_id: "0".to_string(),
+                        display_name: "收件箱".to_string(),
+                        folder_type: 2,
+                    },
+                    Folder {
+                        server_id: "5".to_string(),
+                        parent_id: "0".to_string(),
+                        display_name: "垃圾邮件".to_string(),
+                        folder_type: 12,
+                    },
+                ],
+            )
+            .unwrap();
+        let inbox_id = folders.iter().find(|f| f.server_id == "1").unwrap().id;
+        let junk_id = folders.iter().find(|f| f.server_id == "5").unwrap().id;
+        store
+            .upsert_message(
+                inbox_id,
+                &crate::store::NewMessage {
+                    server_id: "1:report".to_string(),
+                    subject: Some("Report 中文".to_string()),
+                    from_addr: Some("Alice <alice@example.com>".to_string()),
+                    received_at: Some("2026-12-20T10:00:00.000Z".to_string()),
+                    read: true,
+                    body_text: Some("body".to_string()),
+                    ..crate::store::NewMessage::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                junk_id,
+                &crate::store::NewMessage {
+                    server_id: "5:report".to_string(),
+                    subject: Some("Report junk".to_string()),
+                    from_addr: Some("spam@example.com".to_string()),
+                    received_at: Some("2026-12-22T10:00:00.000Z".to_string()),
+                    read: false,
+                    body_text: Some("body".to_string()),
+                    ..crate::store::NewMessage::default()
+                },
+            )
+            .unwrap();
+
+        // human：跨文件夹、按时间倒序、含文件夹列。
+        let text = search_output(&store, &account, "report", None, false, 20, false).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("文件夹"));
+        assert!(lines[1].contains("垃圾邮件"));
+        assert!(lines[1].ends_with("未读"));
+        assert!(lines[2].contains("收件箱"));
+        assert!(lines[2].contains("Report 中文"));
+        assert!(lines[2].ends_with("已读"));
+
+        // folder 限定 + unread + limit。
+        let text =
+            search_output(&store, &account, "report", Some("垃圾邮件"), true, 1, false).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains("Report junk"));
+        assert!(!text.contains("Report 中文"));
+
+        // 无结果提示为空。
+        assert_eq!(
+            search_output(&store, &account, "nothing-matches", None, false, 20, false).unwrap(),
+            "no messages found\n"
+        );
+
+        // JSON 数组：消息字段 + folder_server_id/folder_name。
+        let json = search_output(&store, &account, "report", None, false, 20, true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).expect("search json");
+        let array = value.as_array().expect("array");
+        assert_eq!(array.len(), 2);
+        assert_eq!(array[0]["server_id"], "5:report");
+        assert_eq!(array[0]["folder_server_id"], "5");
+        assert_eq!(array[0]["folder_name"], "垃圾邮件");
+        assert_eq!(array[1]["folder_server_id"], "1");
+        assert_eq!(array[1]["folder_name"], "收件箱");
+        assert!(array[0]["id"].is_i64());
+        assert!(array[0]["attachments"].is_array());
+
+        let empty_json =
+            search_output(&store, &account, "nothing-matches", None, false, 20, true).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&empty_json).unwrap(),
+            serde_json::json!([])
+        );
+
+        // 未知文件夹可读错误。
+        let err = search_output(&store, &account, "report", Some("不存在"), false, 20, false)
+            .expect_err("unknown folder");
+        assert!(err.to_string().contains("不存在"));
+
+        // 空 query（绕过 clap 直接调用 service 层）报输入错误。
+        let err = search_output(&store, &account, "   ", None, false, 20, false)
+            .expect_err("empty query");
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_search_table_sanitizes_and_truncates_columns() {
+        let mut message = sample_stored_message(9);
+        message.subject = Some(format!("bad\x1b[31m\nsubject {}", "x".repeat(60)));
+        message.from_addr = Some("Alice\nBob".to_string());
+        let result = SearchResult {
+            message,
+            folder_server_id: "1".to_string(),
+            folder_name: format!("长文件夹名\x07{}", "名".repeat(20)),
+        };
+        let table = format_search_table(&[result]);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(!table.contains('\x1b'));
+        assert!(!table.contains('\x07'));
+        assert!(lines[0].contains("文件夹"));
+        assert!(lines[1].contains("…"));
+        assert!(lines[1].ends_with("未读"));
+        assert_eq!(format_search_table(&[]), "no messages found\n");
+    }
+
+    #[test]
+    fn error_output_never_contains_credentials_or_auth_header() {
+        let marker = "SENSITIVE_MARKER_987654321";
+        let leaked_body = format!("password={marker}&Authorization=Basic {marker}&token={marker}");
+        let server = MockServer::start(vec![MockResponse::status(401, leaked_body)]);
+        let path = temp_config_path("auth_leak_audit");
+        let (calls, store) = fake_keychain_store();
+        let factory = http_factory(&server.host());
+        let err = login_with(
+            &path,
+            "alice@example.com",
+            &server.host(),
+            marker,
+            &factory,
+            &store,
+        )
+        .expect_err("401 should fail");
+        let rendered = format!("{err} | {err:?}");
+        assert!(!rendered.contains(marker), "leaked: {rendered}");
+        assert!(matches!(err, Error::Auth(_)), "got {err:?}");
+        assert!(calls.borrow().is_empty());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

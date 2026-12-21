@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 use serde::Serialize;
+use std::time::Instant;
 
 use crate::config::{AccountConfig, SyncConfig};
 use crate::eas::folder_sync;
@@ -75,6 +76,8 @@ pub struct FolderSyncSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SyncOutcome {
     pub folders: Vec<FolderSyncSummary>,
+    /// 整个同步流程耗时（毫秒，非负整数）。
+    pub elapsed_ms: u64,
 }
 
 /// 执行同步：FolderSync 确保本地文件夹，然后同步选中的文件夹。
@@ -84,6 +87,19 @@ pub fn sync_folders(
     account: &AccountConfig,
     options: &SyncOptions,
 ) -> Result<SyncOutcome> {
+    sync_folders_with_progress(store, transport, account, options, &mut |_| {})
+}
+
+/// 与 [`sync_folders`] 相同，但向 `on_progress` 报告简洁进度（每个文件夹一次 +
+/// 需要翻页时每后续页一次）。进度文本不含任何凭据。
+pub fn sync_folders_with_progress(
+    store: &Store,
+    transport: &dyn CommandTransport,
+    account: &AccountConfig,
+    options: &SyncOptions,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<SyncOutcome> {
+    let started = Instant::now();
     let account_id = store.upsert_account(
         &account.email,
         &account.server,
@@ -116,9 +132,23 @@ pub fn sync_folders(
 
     let mut summaries = Vec::with_capacity(targets.len());
     for folder in &targets {
-        summaries.push(sync_one_folder(store, transport, folder, options)?);
+        on_progress(&format!(
+            "syncing {} ({})...",
+            folder.name, folder.server_id
+        ));
+        summaries.push(sync_one_folder(
+            store,
+            transport,
+            folder,
+            options,
+            on_progress,
+        )?);
     }
-    Ok(SyncOutcome { folders: summaries })
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(SyncOutcome {
+        folders: summaries,
+        elapsed_ms,
+    })
 }
 
 /// 解析目标文件夹：指定 server_id / 显示名（大小写不敏感）/ 类型名；默认收件箱（type=2）。
@@ -185,6 +215,7 @@ fn sync_one_folder(
     transport: &dyn CommandTransport,
     folder: &StoredFolder,
     options: &SyncOptions,
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<FolderSyncSummary> {
     let mut key = store
         .get_sync_key(folder.id)?
@@ -274,6 +305,12 @@ fn sync_one_folder(
                     hit_max_pages = true;
                     break;
                 }
+                on_progress(&format!(
+                    "syncing {} ({}) page {}...",
+                    folder.name,
+                    folder.server_id,
+                    data_pages + 1
+                ));
                 continue;
             }
             break;
@@ -1588,5 +1625,163 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert!(messages.iter().any(|m| m.server_id == "1:a"));
         assert!(messages.iter().any(|m| m.server_id == "1:b"));
+    }
+
+    #[test]
+    fn incremental_delete_existing_missing_and_repeated_is_idempotent() {
+        let db = TempDb::new("incremental_delete");
+        let store = Store::open(&db.path).unwrap();
+        let folder_id = seed_folder_key(&store, "10");
+        let keep_id = seed_full_message(&store, folder_id, "1:keep");
+        let gone_id = seed_full_message(&store, folder_id, "1:gone");
+
+        let transport = MockTransport::new(vec![
+            ok(foldersync_response(&[("1", "收件箱", 2)])),
+            ok(sync_response(
+                "1",
+                "1",
+                "11",
+                false,
+                vec![
+                    change_node(
+                        "1:keep",
+                        partial_app(vec![WbxmlNode::text(PAGE_EMAIL, "Read", "1")]),
+                    ),
+                    delete_node("1:gone"),
+                    // 本地不存在 / 已移动导致重复 Delete：不得报错。
+                    delete_node("1:not-in-this-folder"),
+                ],
+            )),
+        ]);
+        let outcome =
+            sync_folders(&store, &transport, &test_account(), &default_options()).unwrap();
+        assert_eq!(outcome.folders[0].updates, 1);
+        assert_eq!(outcome.folders[0].deletes, 2);
+
+        let keep = store.get_message(keep_id).unwrap().unwrap();
+        assert!(keep.read);
+        assert_eq!(keep.subject.as_deref(), Some("Keep subject"));
+        assert_eq!(keep.body_text.as_deref(), Some("Keep body"));
+        assert_eq!(keep.attachments.len(), 1);
+        assert!(store.get_message(gone_id).unwrap().is_none());
+
+        // 下一轮再次返回同一 Delete（例如上次响应已应用但客户端重放）仍幂等。
+        let transport2 = MockTransport::new(vec![
+            ok(foldersync_response(&[("1", "收件箱", 2)])),
+            ok(sync_response(
+                "1",
+                "1",
+                "12",
+                false,
+                vec![delete_node("1:gone")],
+            )),
+        ]);
+        let outcome2 =
+            sync_folders(&store, &transport2, &test_account(), &default_options()).unwrap();
+        assert_eq!(outcome2.folders[0].deletes, 1);
+        assert_eq!(outcome2.folders[0].final_sync_key.as_deref(), Some("12"));
+        assert!(store.get_message(gone_id).unwrap().is_none());
+        assert!(store.get_message(keep_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn all_sync_applies_incremental_adds_to_each_mail_folder() {
+        let db = TempDb::new("sync_all_data");
+        let store = Store::open(&db.path).unwrap();
+        let transport = MockTransport::new(vec![
+            ok(foldersync_response(&[
+                ("1", "收件箱", 2),
+                ("5", "垃圾邮件", 12),
+                ("Contact:DEFAULT", "CONTACTS", 9),
+            ])),
+            ok(sync_response(
+                "1",
+                "1",
+                "11",
+                false,
+                vec![add_node("1:new", app_data("Inbox new", None, vec![]))],
+            )),
+            ok(sync_response(
+                "5",
+                "1",
+                "21",
+                false,
+                vec![add_node("5:junk", app_data("Junk new", None, vec![]))],
+            )),
+        ]);
+        let mut options = default_options();
+        options.all = true;
+        let outcome = sync_folders(&store, &transport, &test_account(), &options).unwrap();
+        assert_eq!(outcome.folders.len(), 2);
+        assert_eq!(outcome.folders[0].server_id, "1");
+        assert_eq!(outcome.folders[0].adds, 1);
+        assert_eq!(outcome.folders[1].server_id, "5");
+        assert_eq!(outcome.folders[1].adds, 1);
+        assert_eq!(transport.sync_collection_ids(), vec!["1", "5"]);
+
+        let account_id = store
+            .account_by_email("alice@example.com")
+            .unwrap()
+            .unwrap()
+            .id;
+        let inbox = store.folder_by_server_id(account_id, "1").unwrap().unwrap();
+        let junk = store.folder_by_server_id(account_id, "5").unwrap().unwrap();
+        assert!(store
+            .get_message_by_server_id(inbox.id, "1:new")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_message_by_server_id(junk.id, "5:junk")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_message_by_server_id(inbox.id, "5:junk")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn progress_reports_folder_and_extra_pages_and_elapsed_ms_is_serialized() {
+        let db = TempDb::new("progress");
+        let store = Store::open(&db.path).unwrap();
+        seed_folder_key(&store, "10");
+        let transport = MockTransport::new(vec![
+            ok(foldersync_response(&[("1", "收件箱", 2)])),
+            ok(sync_response(
+                "1",
+                "1",
+                "11",
+                true,
+                vec![add_node("1:a", app_data("A", None, vec![]))],
+            )),
+            ok(sync_response(
+                "1",
+                "1",
+                "12",
+                false,
+                vec![add_node("1:b", app_data("B", None, vec![]))],
+            )),
+        ]);
+        let mut events = Vec::new();
+        let outcome = sync_folders_with_progress(
+            &store,
+            &transport,
+            &test_account(),
+            &default_options(),
+            &mut |message| events.push(message.to_string()),
+        )
+        .expect("sync with progress");
+        assert_eq!(
+            events,
+            vec![
+                "syncing 收件箱 (1)...".to_string(),
+                "syncing 收件箱 (1) page 2...".to_string(),
+            ]
+        );
+        assert_eq!(outcome.folders[0].adds, 2);
+        assert_eq!(outcome.folders[0].pages, 2);
+        let value = serde_json::to_value(&outcome).unwrap();
+        assert!(value["elapsed_ms"].is_u64());
+        assert!(value["elapsed_ms"].is_number());
     }
 }
