@@ -1,0 +1,12 @@
+/target/
+.DS_Store
+*.swp
+.env*
+*.pfx
+*.p12
+*.pem
+*.key
+*.der
+*.p7m
+*.p7s
+eas.db

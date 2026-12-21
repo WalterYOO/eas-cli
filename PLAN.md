@@ -1,0 +1,265 @@
+# eas-cli 开发计划
+
+- 状态：草案 v0.1（2026-12-22）
+- 设计依据：[DESIGN.md](DESIGN.md)
+- 原则：**先解锁后续、先做不确定性最大的、先做验证成本最低的**；每个阶段都有可执行的验收命令，没过验收不算完成。
+
+---
+
+## 总览
+
+| 阶段 | 目标 | 状态 | 验收（一句话） |
+|---|---|---|---|
+| P0 | 协议 spike（Python） | ✅ 已完成 2026-12-21 | FolderSync / Sync / ItemOperations / SendMail 全部通 |
+| P1 | 工程骨架 + WBXML codec | 待开始 | `cargo test` 用 spike 夹具解码通过 + 编码字节比对 |
+| P2 | HTTP transport + FolderSync | 待开始 | `eas-cli folders` 列出 7 个文件夹 |
+| P3 | Sync + 本地库 + `list`/`read` | 待开始 | `sync` 同步 Inbox 200 封左右；`list` / `read` 正常显示 |
+| P4 | 附件（列表 + 下载） | 待开始 | 下载附件字节数与服务器一致、PKCS7 魔数正确 |
+| P5 | 发信（raw MIME + 附件） | 待开始 | `send` 给自己发信，Inbox 同步可见 |
+| P6 | 邮件状态变更（已读/移动/删除） | 待开始 | 三种操作后服务器侧同步回读验证 |
+| P7 | 增量同步完善 + 本地搜索 + 杂项 | 待开始 | 二次 `sync` 只拉变化；`search` 有结果 |
+| P8 | S/MIME 解密/验签 | 待开始 | 用钥匙串身份解密 smime.p7m 并打印正文 |
+| P9 | 凭据/配置收尾 + 发布 | 待开始 | `login` 存 Keychain；README/帮助完整 |
+
+> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9。P4/P5 可并行。
+
+---
+
+## P0 · 协议验证 spike（已完成）
+
+结论回顾（详见 DESIGN.md §2）：
+
+- [x] OPTIONS：`MS-ASProtocolVersions: 2.0,2.1,2.5,12.0`，`MS-Server-ActiveSync: 8.1`
+- [x] Basic 认证 + 专用密码；**无需 Provision**
+- [x] FolderSync（SyncKey=0）→ 7 个文件夹（收件箱 id=1 等）
+- [x] Sync bootstrap（key=0 → key=1）→ 取邮件（WindowSize 5/25/50 分页）；3 个月过滤（FilterType=6）共 171 封
+- [x] 正文 `AirSyncBase.Body`（Truncated 标记）；ItemOperations Fetch 取全文
+- [x] 附件 FileReference；ItemOperations Fetch 返回 base64 → 2665 字节 PKCS7
+- [x] SendMail 12.0（raw message/rfc822 + `SaveInSentItems=1`）→ 200 空 body；Inbox 同步确认收到测试信
+- [x] Search 返回 Status=3（不可用，改本地搜索）
+- [x] 钥匙串有 2 个 S/MIME 身份（待 P8 验证解密）
+- [x] `ResolveRecipients` + `CertificateRetrieval` 可从 GAL 取收件人证书（3 位同事各 1 张、EXAMPLE-CA 签发、含 E-mail Protection + Key Encipherment；外部地址无 Response；必须每个收件人一个 `<To>` 元素）→ `spike6.py`
+
+产物：`~/scratch/2026-12-21-eas-spike/`（`spike.py`~`spike5.py`、`responses/`、`ref/pyactivesync`）
+
+---
+
+## P1 · 工程骨架 + WBXML codec
+
+**目标**：`cargo new` 出项目；WBXML 编解码独立可测；不碰网络。
+
+任务：
+- [ ] `Cargo.toml` 依赖：clap, ureq, rusqlite(bundled), serde, serde_json, toml, chrono, mail-builder, base64, keyring(or security CLI), thiserror, anyhow, dirs；dev-deps 视需要
+- [ ] 模块骨架：`main.rs / cli.rs / config.rs / error.rs / wbxml/* / eas/* / store/* / service/* / mime.rs`
+- [ ] `wbxml/tokens.rs`：抄录 MS-ASWBXML 全量 token 表（至少 AirSync、Email、FolderHierarchy、AirSyncBase、ItemOperations、Provision、Move、Ping、Settings、ComposeMail；Search/GAL 可略）
+- [ ] `wbxml/writer.rs`：`WbxmlNode` 树 → bytes（SWITCH_PAGE/STR_I/OPAQUE/END、mb_uint、0x40 内容位）
+- [ ] `wbxml/reader.rs`：bytes → 通用 DOM（未知 token 不崩）
+- [ ] 测试夹具：从 `~/scratch/2026-12-21-eas-spike/responses/` 拷贝**干净样本**（去掉真实邮件内容，或本地 dev-only fixture）到 `tests/fixtures/`
+- [ ] 单测：
+  - [ ] 解码 `foldersync_raw.wbxml` → 7 个文件夹、各字段正确
+  - [ ] 解码 `sync_items.wbxml` / `sync_page2.wbxml` → SyncKey、MoreAvailable、Add 数量、Subject/DateReceived/Body/Attachment 字段
+  - [ ] 解码 `itemops_fetch_body.wbxml` / `itemops_fetch_attachment.wbxml`
+  - [ ] 编码回环：同构 Node 树编码 → 解码等值；手写 FolderSync 请求编码与 spike 发送字节比对
+  - [ ] mb_uint 边界（0、127、128、16384…）
+
+**验收**：`cargo test` 全绿；`cargo build` 无警告（或已清理）。
+
+**风险**：token 表抄错 → 用 spike 夹具直接验证解码字段；编码用实测请求字节核对。
+
+---
+
+## P2 · HTTP transport + FolderSync
+
+**目标**：CLI 能跑通「配置 → OPTIONS → FolderSync → 打印文件夹」。
+
+任务：
+- [ ] `config.rs`：读写 `~/.config/eas-cli/config.toml`（email/server/device_id/device_type/sync 参数）；首次生成 device_id
+- [ ] `keychain.rs`：读密码（`EAS_PASSWORD` env → Keychain）；`login` 时写入 Keychain（密码输入不回显，或 `--password-stdin`）
+- [ ] `eas/transport.rs`：POST（query 参数、headers、Basic auth、超时、幂等重试）；OPTIONS
+- [ ] `eas/status.rs`：Status 码枚举 + 可读错误（先覆盖 1 与常见错误，未知原样打印）
+- [ ] `eas/folder_sync.rs`：编码请求 + 解析响应 → `Vec<Folder>`
+- [ ] `cli.rs`：`login` / `whoami` / `folders` 子命令（含 `--json`）
+- [ ] 错误信息脱敏（不打印 Authorization）
+
+**验收**：
+```
+eas-cli login --email alice@example.com --server mail.example.com
+eas-cli folders          # 7 行：收件箱(1)/草稿箱(2)/已发送(3)/已删除(4)/垃圾邮件(5)/CONTACTS/CALENDAR
+eas-cli folders --json   # JSON 可 jq 解析
+```
+（密码从 Keychain / EAS_PASSWORD 读取，不在命令行出现）
+
+**风险**：ureq TLS 根证书（公司网关证书链）→ 用系统证书或 rustls-platform-verifier；失败时先 `curl` 对照。
+
+---
+
+## P3 · Sync + 本地库 + `list` / `read`
+
+**目标**：把邮箱同步到本地 SQLite 并浏览、读正文。
+
+任务：
+- [ ] `store/schema.rs`：按 DESIGN.md §5.1 建表；打开/迁移
+- [ ] `eas/sync.rs`：编码 Sync 请求（SyncKey / CollectionId / WindowSize / Options: FilterType, MIMESupport, BodyPreference）；解析响应（SyncKey、MoreAvailable、Commands.Add/Change/Delete、ApplicationData 字段、AirSyncBase.Body/Attachments）
+- [ ] `service/sync.rs`：bootstrap（key=0 → 新 key）→ 循环翻页（上限 `max_pages`）→ upsert message/attachment → 每页先存 SyncKey；处理 key 失效重 bootstrap
+- [ ] `service/read.rs`：`read <id>` → 若 `body_state != full` 且截断 → ItemOperations Fetch 全文（TruncationSize 50000）→ 更新 DB → 输出
+- [ ] `store` 查询：`list`（folder、unread、limit、search LIKE、排序 received_at DESC）
+- [ ] `cli.rs`：`sync`（`-f`/`--all`）、`list`、`read`
+- [ ] 测试：sync 请求编码字节比对（对 spike 请求）；store upsert 幂等单测
+
+**验收**：
+```
+eas-cli folders | grep 收件箱
+eas-cli sync                 # 页码范围应 >= 150 封（3 个月窗口）；打印新增数/SyncKey
+eas-cli list -n 20           # 表格：id/日期/发件人/主题/已读
+eas-cli list --unread -n 10
+eas-cli read <id>            # 打印 From/To/Subject/Date + 正文；截断的能自动取全文
+```
+- 连续两次 `sync`：第二次 `adds` 应为 0 或极少（增量）
+- 校验：随机挑 3 封，与网页/手机端内容一致（只看标题和正文开头）
+
+**风险**：HTML-only 邮件正文为空（Spike 中空正文均为 S/MIME 加密，普通 HTML 邮件尚未专测）→ 本阶段专门挑一封 HTML 邮件验证，必要时加 `Type=2`(HTML) 或 `MIMESupport` 回退。
+
+---
+
+## P4 · 附件
+
+任务：
+- [ ] `eas/item_ops.rs`：Fetch by FileReference（AirSyncBase 页）→ base64 解码 → bytes
+- [ ] `service`：`attachments <id>` 列表（display_name/size/file_reference）；`download <id> <attach-id> [-o PATH]`
+- [ ] 落盘：`~/Library/Application Support/eas-cli/attachments/<server_id_safe>/<display_name>`，更新 `attachment.local_path`；重名处理
+- [ ] 输出安全：文件名 sanitize（禁止 `/`、`..`）
+
+**验收**：
+```
+eas-cli attachments <msg-id>        # 列出 smime.p7s / smime.p7m 等
+eas-cli download <msg-id> <att-id>  # 输出保存路径与字节数
+```
+- 取 spike 里的 `smime.p7s`（2665 字节）对比：`file` 识别为 DER/PKCS7，大小一致
+- 取一个正常附件（若有）解压/打开验证
+
+---
+
+## P5 · 发信
+
+任务：
+- [ ] `mime.rs`：用 `mail-builder` 构造纯文本/HTML/带附件 MIME（CRLF、Message-ID、Date、UTF-8 subject）
+- [ ] `eas/send.rs`：`Cmd=SendMail&SaveInSentItems=1`，`Content-Type: message/rfc822`，raw body POST；200 视为成功
+- [ ] `service/send.rs` + `cli.rs`：`send --to --cc --bcc --subject (--body|--body-file) [--html] [--attach]...`
+- [ ] `--dry-run` 打印将发送的 MIME 头部（不真的发）
+- [ ] 失败不自动重试
+
+**验收**：
+```
+eas-cli send --to alice@example.com --subject "eas-cli 测试" --body "hello from rust"
+eas-cli sync && eas-cli list -n 3     # 能看到自己发的测试信
+```
+- 带一个附件 + 中文主题再测一次
+- 检查 `SaveInSentItems` 是否生效（`sync -f 已发送` 找到副本）；若不生效记录到 DESIGN.md §10
+
+---
+
+## P6 · 邮件状态变更（已读/移动/删除）
+
+任务：
+- [ ] `eas/sync.rs` 扩展：`Sync` 请求带 `Commands.Change`（`ApplicationData` 里 `Email.Read`）与 `Commands.Delete`（`DeletesAsMoves`）
+- [ ] `eas/move.rs`：`MoveItems`（page 5）`Move{SrcMsgId, SrcFldId, DstFldId}` + 响应 Status
+- [ ] CLI：`mark <id> --read|--unread`、`move <id> <folder>`、`delete <id> [--permanent]`
+- [ ] 本地 DB 同步更新
+
+**验收**（每项都要服务器回读确认）：
+```
+eas-cli mark <id> --read   &&  eas-cli sync && eas-cli list --json | grep <id>   # read=true
+eas-cli move <id> 垃圾邮件 &&  eas-cli sync -f 垃圾邮件 && eas-cli list -f 垃圾邮件 | grep <id>
+eas-cli delete <id> && eas-cli sync && 确认从 Inbox 消失
+```
+- 注意：Sync 变更请求用当前 SyncKey，成功后必须更新本地 SyncKey
+
+---
+
+## P7 · 增量同步完善 + 本地搜索 + 杂项
+
+任务：
+- [ ] 增量同步：每天/多次 `sync` 只拉变化；正确应用 Change/Delete；冲突/失效 key 自动 re-bootstrap
+- [ ] `sync --all`：遍历所有邮件类型文件夹（2,3,4,5,12 等）
+- [ ] 未读数统计（`folders` 显示总数/未读）
+- [ ] `search <query>`：subject/from/body LIKE（可选 FTS5）
+- [ ] 同步进度/耗时提示；`--quiet` 静默供 cron
+- [ ] 日志脱敏检查
+
+**验收**：新邮件到达后（发一封测试信）`sync` 增量只返回新 1 封；`search` 命中；`--json` schema 稳定。
+
+---
+
+## P8 · S/MIME：收信解密/验签 + 发信签名/加密
+
+### 8a 收信：解密 / 验签
+
+任务：
+- [ ] 检测：Sync 到的附件含 `smime.p7m`（加密）/`smime.p7s`（签名）→ `message.smime` 标记
+- [ ] `smime.rs`：对加密消息：下载 p7m → 调 `security cms -D -i <file>`（读取 keychain 身份）→ 解出的 MIME 解析正文显示
+  - 若 `security cms` 不可行/想用原生 API → 评估 `security-framework` / `objc2-security` CMSDecoder
+- [ ] `read <id>` 遇到 S/MIME 时自动解密展示（失败则显示原附件 + 提示）
+- [ ] 处理钥匙串授权弹窗（首次访问身份可能需要用户点允许 / 输入密码）→ 文档说明
+
+**验收**：
+```
+eas-cli sync && eas-cli list | head
+eas-cli read <smime-encrypted-msg-id>   # 打印解密后的正文
+```
+- 对 spike 里的 `1:1:1tbiEXAMPLEID`（smime.p7m 39498B）实测
+- 签名邮件（p7s）显示验签结果
+
+### 8b 发信：签名 + 加密
+
+任务：
+- [ ] `eas/resolve.rs`：`ResolveRecipients` 请求/响应（**每个收件人一个 `<To>` 元素**；`Options{CertificateRetrieval=1, MaxCertificates}`；解析 `Recipient/Certificates/Certificate` base64 DER）
+- [ ] `service/certs.rs`：收件人证书查找/校验/缓存（`cert_cache` 表）
+  - 流程：cache → 未命中查 GAL → 写入 cache → 仍缺则**报错并列出缺证书地址**（不静默明文）
+  - 校验：有效期、EKU `emailProtection`、KeyUsage `keyEncipherment`/`keyAgreement`、证书 email 与地址匹配、多张取最新有效
+  - 兜底来源：从已收到的签名邮件提取证书（`signed_mail`）；手动导入（`manual`）；自己证书取钥匙串身份
+  - 收件人集合 = To + Cc + Bcc + **自己**
+- [ ] `smime.rs` 发信组装（sign-then-encrypt）：
+  - 签名（私钥来源二选一）：
+    - PKCS#12/PEM（推荐，非交互、不弹钥匙串）：解出 signer.pem + key.pem（0600）+ 链，`openssl cms -sign -binary -nodetach -md sha256 -signer ... -inkey ... [-certfile chain] -outform DER`。本机样例 `~/path/to/identity.pfx`（SHA-1 `XXXX...` = 钥匙串身份 `<keychain-identity>`）
+    - 钥匙串身份：`security cms -S -N "<identity>" -G -P -H SHA256`（每次弹 Keychain 授权框，锁屏/无人值守会挂起）
+  - 加密：`openssl cms -encrypt -binary -outform DER -aes128 -recip cert1.pem -recip cert2.pem`（公开证书 PEM）
+  - 外层：`application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"`（base64）；Bcc 不进 MIME 头
+- [ ] CLI：`send --sign --encrypt`（`--sign-only` 可选），`certs <email>...` 查询/刷新证书；config `[smime]` 默认（含 pfx 路径/密码来源）
+- [x] 链路验证（2026-12-22，spike7b.py）：发给 alice + bob@example.com；SendMail HTTP 200；Inbox 同步到 `1:1:1tbiEXAMPLEID`（smime.p7m 5049B 附件、正文空）；ItemOperations 取回 = 发出的 p7m；解密 = signedData；`openssl cms -verify`（-noverify 及 -CAfile EXAMPLE-CA 链）均通过
+- [ ] 端到端验证：用 Apple Mail（钥匙串身份）/对方客户端实际打开，确认验签通过 + 解密正文
+
+**验收**：
+```
+eas-cli certs bob@example.com        # 打印 subject/issuer/有效期
+eas-cli send --to bob@example.com --subject ... --body ... --sign --encrypt
+# Apple Mail 打开：验签通过、正文可读；slack/tests 里用 openssl cms -verify/-decrypt 自测
+eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地址
+```
+
+**风险**：`security cms` 行为、钥匙串授权、多身份选择；`openssl cms -encrypt` 与 Exchange/Apple Mail 的互操作（算法 AES-128-CBC、编码格式）→ 先手工命令行验证，再写进代码。
+
+---
+
+## P9 · 收尾与发布
+
+任务：
+- [ ] `login` 流程打磨（检查已有配置、domain 支持、错误提示）
+- [ ] `--help` / README（安装、登录、命令示例）
+- [ ] 退出码规范、错误信息友好化
+- [ ] `cargo clippy`、`cargo fmt`、单元/集成测试清理
+- [ ] 可选：`brew` 安装说明 / release build
+- [ ] 可选：Ping 长轮询（`watch` 命令）
+- [ ] 可选：HTML 正文渲染（存 `body_html`，`read --html` 或转文本）
+
+**验收**：新机器上照 README 三步能跑通 `login → folders → sync → list → read → send`。
+
+---
+
+## 不确定点 / 需要验证的清单（按优先级）
+
+1. **HTML-only 邮件正文**（P3）——决定读信是否残废，最优先确认
+2. **SaveInSentItems 是否生效**（P5）——决定已发送副本
+3. **Sync Change/Delete 语义**（P6）——移动/删除/已读是否走 Sync 还是 MoveItems
+4. **S/MIME `security cms` 解密**（P8）——钥匙串身份是否可用
+5. ~~**发信签名+加密的互操作**（P8b）~~ 已用 openssl cms sign+encrypt 经 EAS 12.0 实测往返通过（2026-12-22，见 DESIGN §8.2 实测结果）；待对方客户端实际打开确认
+6. 以上每项验证完，结果补进 `DESIGN.md` §2 或 `docs/eas-notes.md`

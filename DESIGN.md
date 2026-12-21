@@ -1,0 +1,666 @@
+# eas-cli 设计文档
+
+- 状态：草案 v0.1（2026-12-22）
+- 配套文档：[PLAN.md](PLAN.md)（开发计划）
+- 协议验证依据：`~/scratch/2026-12-21-eas-spike/`（spike 脚本与抓包响应，2026-12-21 实测）
+
+---
+
+## 1. 背景与目标
+
+### 1.1 背景
+
+示例邮箱（`alice@example.com`）的 Exchange 网关（`mail.example.com`，`gateway`）只支持 **EAS 12.0**：
+
+```
+OPTIONS → 200
+MS-Server-ActiveSync: 8.1
+MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
+```
+
+网易邮箱大师要求更新的 EAS 版本（日志：`Exchange server support version is too low`），macOS 自带 Mail 走 EWS 而服务器 `/EWS/Exchange.asmx` 为 404，IMAP/POP/SMTP 主机（`imap.example.com` 等）只在公司内网 DNS 可见。**EAS 12.0 是这台 Mac 在外网环境下唯一可用的协议**。
+
+2026-12-21 的 spike 已用 Python 最小实现验证：`FolderSync`、`Sync`（含分页 / 3 个月过滤 / 正文 / 附件元数据）、`ItemOperations Fetch`（正文全文 + 附件二进制）、`SendMail`（raw MIME）全部可用，且**不需要 Provision**。
+
+### 1.2 目标
+
+用 Rust 写一个 macOS 命令行邮件客户端 `eas-cli`，通过 EAS 12.0 访问示例邮箱：
+
+- 收信：文件夹列表、增量同步、列表查看、读全文、下附件
+- 发信：纯文本 / HTML、带附件
+- 本地缓存：SQLite，离线可看已同步内容，本地全文搜索
+- 邮件状态：已读/未读、移动、删除（归档）
+- S/MIME（P8）：收信解密/验签、发信签名+加密（钥匙串里已有 2 个有效 S/MIME 身份，另有可导出的 .pfx）
+
+### 1.3 非目标
+
+- 不做 GUI / TUI 界面（纯 CLI，可选 `--json` 供脚本消费）
+- 不做日历、联系人同步（即使 FolderSync 里能看到 `CONTACT` / `CALENDAR` 文件夹）
+- 不做 OAuth / NTLM / EWS / IMAP（只做 EAS 12.0）
+- 不做通用 Exchange 客户端（针对这台服务器实测，但协议层保持通用，便于换服务器）
+- 不追求 EAS 14.0+ 的功能（ComposeMail WBXML、Find、OOF 等）
+
+---
+
+## 2. 已验证的环境事实（spike 结论）
+
+| 项目 | 值 / 结论 |
+|---|---|
+| 服务器 | `mail.example.com`（公网可达，经 `cdn-gateway`） |
+| 端点 | `https://mail.example.com/Microsoft-Server-ActiveSync` |
+| 认证 | HTTP Basic；用户名 `alice@example.com`；密码为 Obsidian 里的「专用密码」（macOS 16 位） |
+| 协议版本 | `MS-ASProtocolVersion: 12.0` |
+| Provision | **不需要**。FolderSync/Sync/ItemOperations/SendMail 直接 Status=1 |
+| 命令集 | Provision, FolderUpdate, MoveItems, FolderDelete, SendMail, GetAttachment, SmartReply, FolderCreate, ResolveRecipients, SmartForward, Ping, Search, ItemOperations, MeetingResponse, GetItemEstimate, Sync, Settings, FolderSync |
+| FolderSync | SyncKey=0 返回 7 个文件夹：收件箱(id=1, type=2)、草稿箱(2, type=3)、已发送(3, type=5)、已删除(4, type=4)、垃圾邮件(5, type=12)、CONTACTS(9)、CALENDAR(8) |
+| Sync | SyncKey=0 先返回新 key（无邮件）；带 key 再请求返回 Add/Change/Delete；`WindowSize` 分页；`MoreAvailable` 标记未完 |
+| 过滤 | `FilterType=6`（3 个月）生效：Inbox 171 封（2026-09-24 ～ 2026-12-21），`WindowSize=50` 4 页走完 |
+| 正文 | `ApplicationData → AirSyncBase.Body { Type, EstimatedDataSize, Truncated, Data }`；截断后可用 `ItemOperations Fetch` + `TruncationSize` 取全文 |
+| 附件 | `AirSyncBase.Attachments.Attachment { DisplayName, FileReference, EstimatedDataSize, IsInline, Method }`；`ItemOperations Fetch` 带 `FileReference` 返回 base64 `Data`（实测解出 2665 字节 PKCS7） |
+| SendMail | 12.0 形态：`Cmd=SendMail&SaveInSentItems=1`，`Content-Type: message/rfc822`，body 为 raw MIME（CRLF）；成功 = HTTP 200 **空 body**；实测投递成功（Inbox Sync 里出现测试信） |
+| Search | 服务器对 `Search(Store=Mailbox)` 返回 `Status=3`，**不依赖它**；搜索走本地 SQLite |
+| S/MIME | 部分邮件正文为空（`EstimatedDataSize=0`）+ 附件 `smime.p7m`（加密）；`security find-identity -v -p smime` 有 2 个有效身份 |
+| 收件人证书 | `ResolveRecipients` + `CertificateRetrieval` 可从公司 GAL 取到 DER 证书：实测 `alice@example.com`、`bob@example.com`、`carol@example.com` 各返回 1 张（EXAMPLE-CA 签发、EKU 含 E-mail Protection、KeyUsage 含 Key Encipherment，有效期 2030/2031）；外部地址 `test@example.com` 无 Response 项。**每个收件人必须是一个单独的 `<To>` 元素**（把多个地址拼进一个 `<To>` 字符串时服务器只回 `Status=1`、没有 Response） |
+| 其它观察 | 部分邮件正文是 HTML-only（text body 为空的情况需处理，见 §10 风险）；`DateReceived` 为 ISO-8601 UTC 字符串 |
+
+> 抓包与最小实现：`~/scratch/2026-12-21-eas-spike/spike.py` ~ `spike5.py`，响应样本在 `responses/*.wbxml` / `*.json`。这些文件含真实邮件内容，仅作本地参考，不进 git。
+
+---
+
+## 3. 总体架构
+
+```
+┌──────────────────────────── CLI (clap) ─────────────────────────────┐
+│  login / folders / sync / list / read / search / attach / send ...  │
+└───────────────┬─────────────────────────────────────────────────────┘
+                │
+        ┌───────▼────────┐        ┌──────────────────────────┐
+        │  service 层     │───────▶│  store (SQLite: rusqlite) │
+        │  sync engine    │        │  sync_state / message /   │
+        │  send / read    │        │  attachment / folder      │
+        └───────┬────────┘        └──────────────────────────┘
+                │
+        ┌───────▼────────────────────────────────────────────┐
+        │  eas 协议层                                         │
+        │   commands: foldersync / sync / itemops / sendmail  │
+        │   models: Folder, SyncItem, Body, Attachment        │
+        └───────┬────────────────────────────────────────────┘
+                │
+        ┌───────▼────────────┐        ┌──────────────────────┐
+        │  wbxml codec       │        │  http transport      │
+        │  tokens/writer/    │        │  ureq + Basic auth   │
+        │  reader            │        │  query/headers/retry │
+        └────────────────────┘        └──────────────────────┘
+                │
+        ┌───────▼────────┐   ┌───────────────┐   ┌──────────────┐
+        │  mime (发信)    │   │  keychain 凭据 │   │  smime (P8) │
+        └────────────────┘   └───────────────┘   └──────────────┘
+```
+
+### 3.1 代码目录规划
+
+```
+eas-cli/
+├── Cargo.toml
+├── README.md
+├── DESIGN.md
+├── PLAN.md
+├── docs/
+│   └── eas-notes.md          # 协议实测笔记（新发现随时记）
+├── tests/
+│   └── fixtures/             # 从 spike 拷来的干净 WBXML 夹具（脱敏，不含真实邮件）
+└── src/
+    ├── main.rs               # 入口：解析 CLI → 调 service → 渲染输出
+    ├── cli.rs                # clap 定义、子命令、参数校验
+    ├── config.rs             # config.toml、device_id、路径
+    ├── keychain.rs           # 取/存密码（Keychain 或 EAS_PASSWORD 环境变量）
+    ├── error.rs              # thiserror 错误类型 + 退出码
+    ├── wbxml/
+    │   ├── mod.rs
+    │   ├── tokens.rs         # 各 codepage token 表（MS-ASWBXML）
+    │   ├── writer.rs         # WBXMLWriter
+    │   └── reader.rs         # WBXMLReader → 通用 DOM
+    ├── eas/
+    │   ├── mod.rs
+    │   ├── transport.rs      # POST/OPTIONS、headers、重试、状态码
+    │   ├── folder_sync.rs
+    │   ├── sync.rs
+    │   ├── item_ops.rs
+    │   ├── send.rs
+    │   ├── resolve.rs        # （P8）ResolveRecipients：GAL 查收件人证书
+    │   ├── status.rs         # EAS Status 码 → 可读错误
+    │   └── models.rs         # Folder / MailHeader / Body / Attachment
+    ├── store/
+    │   ├── mod.rs
+    │   └── schema.rs         # 建表 / 迁移
+    ├── service/
+    │   ├── mod.rs
+    │   ├── sync.rs           # 同步编排（bootstrap / 翻页 / 去重 / 存库）
+    │   ├── read.rs           # 读信（lazy fetch 全文）
+    │   ├── send.rs           # 发信编排（含签名/加密）
+    │   └── certs.rs          # （P8）收件人证书查找/校验/缓存
+    ├── mime.rs               # 用 mail-builder 构建 MIME
+    └── smime.rs              # （P8）S/MIME 检测、解密/验签、签名、加密
+```
+
+### 3.2 依赖选型
+
+| 用途 | crate | 说明 |
+|---|---|---|
+| CLI | `clap`（derive） | 子命令 + 帮助信息 |
+| HTTP | `ureq` | 阻塞式、体积小；用系统证书/rustls；单命令一次请求，无需 async |
+| 数据库 | `rusqlite`（`bundled` feature） | 免系统 sqlite 依赖 |
+| JSON/配置 | `serde`、`serde_json`、`toml` | `--json` 输出、config |
+| 时间 | `chrono`（serde） | 解析 `DateReceived` 的 ISO-8601，本地时区显示 |
+| MIME 构建 | `mail-builder` | 组装发信 MIME（multipart、附件、UTF-8 header 编码） |
+| MIME 解析 | `mail-parser`（按需） | 解析/提取正文片段（如 HTML→text 兜底） |
+| 凭据 | `keyring` 或直接调 `security` CLI | macOS login keychain 的通用密码项 |
+| Base64 | `base64` | 附件 Data 解码 |
+| 错误 | `thiserror`（库层）+ `anyhow`（main） | |
+| 路径 | `dirs` | 配置/数据目录 |
+
+> 不引入 tokio/reqwest：串行 CLI 用不上 async，`ureq` 足够且编译快。
+
+---
+
+## 4. 协议层设计
+
+### 4.1 HTTP 传输（`eas::transport`）
+
+**通用请求**（所有 WBXML 命令）：
+
+```
+POST https://{server}/Microsoft-Server-ActiveSync
+     ?Cmd={Command}&User={urlencode(email)}&DeviceId={device_id}&DeviceType={device_type}
+Headers:
+  Authorization: Basic base64("{email}:{password}")
+  Content-Type: application/vnd.ms-sync.wbxml
+  MS-ASProtocolVersion: 12.0
+Body: WBXML 字节流
+```
+
+**SendMail（12.0 特例）**：
+
+```
+POST ...?Cmd=SendMail&User=...&DeviceId=...&DeviceType=...&SaveInSentItems=1
+Headers:
+  Content-Type: message/rfc822
+  MS-ASProtocolVersion: 12.0
+Body: 完整 raw MIME（CRLF 换行）
+成功：HTTP 200，空 body
+```
+
+**DeviceID / DeviceType**：首次 `login` 时生成并写入 config（如 `eas-cli-<8位hex>`，≤32 字符字母数字；DeviceType 固定 `eascli`）。同一设备重装/重建要保留 device_id，否则同步状态作废。
+
+**重试策略**：
+- 仅对**幂等**命令自动重试：`FolderSync`、`Sync`、`ItemOperations Fetch`、`OPTIONS`（5xx / 网络超时 → 指数退避，最多 3 次）
+- `SendMail`、以及 P6 的 `Change/Delete/MoveItems` **不自动重试**，失败直接把错误返回给用户
+- 超时默认 30s（`Ping` 若做则单独配置）
+
+**HTTP 错误映射**：
+- 401/403 → 认证失败（提示重新 `login` 或检查专用密码）
+- 200 + 空 body → 对 SendMail 是成功；对其它命令视为异常/空响应（Sync 某些空集合情况可视为无变化，需逐命令判断）
+- 5xx → 服务器临时错误；4xx → 协议/参数错误，打印响应 body 便于排查
+
+### 4.2 WBXML 编解码（`wbxml`）
+
+MS-ASWBXML 子集：EAS 用 WBXML 1.3，无字符串表，字符串用 `STR_I` 内联。
+
+**文档头（4 字节）**：`03 01 6A 00`
+= version 1.3、public id 0（单字节）、charset 0x6A (UTF-8)、string table 长度 0。
+
+**全局 token**：
+
+| 字节 | 含义 |
+|---|---|
+| `0x00` | SWITCH_PAGE，后跟 1 字节 codepage |
+| `0x01` | END |
+| `0x03` | STR_I（UTF-8 字符串，NUL 结尾） |
+| `0xC3` | OPAQUE（后跟 mb_uint 长度 + 原始字节，用于 MIME 等二进制） |
+
+**元素 token**：`token | 0x40` 表示有内容（子元素或文本），无内容则不带 0x40。写端维护当前 codepage，切换时输出 `00 <page>`；初始页按 0（AirSync）处理，不额外发 switch。
+
+**多字节长度（mb_uint）**：大端 7-bit 分组，除最后一个字节外最高位置 1（例：128 → `81 00`）。
+
+**Writer 设计**：类似 `spike.py` 的树式 builder——
+```rust
+let mut w = WbxmlWriter::new();
+w.tag(Page::AirSync, "Sync", &[], |w| {
+    w.tag(Page::AirSync, "Collections", &[], |w| { ... });
+});
+```
+或等价的 `Node` 树结构 + `encode(&Node) -> Vec<u8>`（推荐：先构造 `WbxmlNode` 树，方便测试与复用）。
+
+**Reader 设计**：解析成通用 DOM：
+```rust
+enum WbxmlValue { Text(String), Opaque(Vec<u8>), None }
+struct WbxmlNode { page: u8, token: u8, name: Option<&'static str>, value: WbxmlValue, children: Vec<WbxmlNode> }
+```
+上层按「页面 + 名字」取字段（`find("AirSync.SyncKey")`），未知 token 保留数字、不崩溃。
+
+**需要的 codepage / token 表**（MD-ASWBXML 真实值）：
+
+| page | 名称 | 用途 | 本期是否必需 |
+|---|---|---|---|
+| 0 | AirSync | Sync 请求/响应、Options、Status | ✅ |
+| 2 | Email | 邮件头字段（Subject/From/To/Cc/DateReceived/Read/Importance 等） | ✅ |
+| 7 | FolderHierarchy | FolderSync / 文件夹元数据 | ✅ |
+| 17 | AirSyncBase | BodyPreference、Body、Data、Attachments、FileReference 等 | ✅ |
+| 20 | ItemOperations | Fetch 正文/附件 | ✅ |
+| 21 | ComposeMail | SendMail（14.0+ 才用 WBXML 包装；12.0 用 raw MIME，表可留作扩展） | 备用 |
+| 5 | Move | MoveItems（P6：移动邮件） | P6 |
+| 13 | Ping | 长连接（可选，P9） | P9 |
+| 14 | Provision | 该服务器不需要；保留以减少换服务器时的改动 | 备用 |
+| 15 | Search | 服务器返回 Status=3，不用 | ❌ |
+
+完整 token 表从 MS-ASWBXML 规范抄录（参考实现：`pyactivesync` 的 `_codepages.py`，已核对）。
+
+**测试**：用 spike 抓到的 `responses/*.wbxml` 做 golden fixture——解码→关键字段断言；以及 writer 编码字节级单测（拿实测请求字节比对）。
+
+### 4.3 命令设计
+
+#### FolderSync（文件夹列表）
+
+请求（SyncKey=0 拿全量）：
+```xml
+<FolderSync xmlns="FolderHierarchy"><SyncKey>0</SyncKey></FolderSync>
+```
+响应解析：`FolderHierarchy.Status`、`SyncKey`、`Changes.Add{ServerId, ParentId, Type, DisplayName}`。
+
+文件夹 Type：2=Inbox、3=Drafts、4=Deleted、5=Sent、12=Junk、8=Calendar、9=Contacts。
+
+> 增量 FolderSync（带上次 SyncKey）本期不做，`sync --folders` 直接用 key=0 覆盖本地文件夹表。
+
+#### Sync（邮件同步，核心）
+
+**两段式**：
+1. `SyncKey=0` → 响应只回一个新 SyncKey（或直接给数据，视服务器），存下 key
+2. 用该 key 再请求 → 返回 `SyncKey` + `Collections/Collection{ SyncKey, CollectionId, Status, Commands }`
+
+请求体（带选项）：
+```xml
+<Sync xmlns="AirSync">
+  <Collections>
+    <Collection>
+      <SyncKey>{sync_key}</SyncKey>
+      <CollectionId>{folder_server_id}</CollectionId>
+      <WindowSize>25</WindowSize>
+      <Options>
+        <FilterType>6</FilterType>            <!-- 3 个月 -->
+        <MIMESupport>0</MIMESupport>
+        <BodyPreference xmlns="AirSyncBase">
+          <Type>1</Type>                      <!-- 1 = plain text -->
+          <TruncationSize>8000</TruncationSize>
+          <AllOrNone>0</AllOrNone>
+        </BodyPreference>
+      </Options>
+    </Collection>
+  </Collections>
+</Sync>
+```
+
+响应解析：
+- `SyncKey`（每响应新 key，必须持久化）
+- `MoreAvailable` 存在 → 继续用新 key 循环请求，直到消失（或用户 `--limit-pages` 限制）
+- `Commands.Add` / `Commands.Change`：`ServerId` + `ApplicationData`（Email 页面字段 + `AirSyncBase.Body` + `AirSyncBase.Attachments`）
+- `Commands.Delete`：`ServerId`（从本地删/标记）
+
+**错误处理**：`Status != 1` 时，把 Status 转可读错误；若是 sync key 失效类错误 → 清掉该文件夹 sync_state 并重新 bootstrap（一次），仍失败则报错。
+
+**字段映射（Email 页）**：`Subject`(0x14)、`From`(0x18)、`To`(0x16)、`Cc`(0x17)、`DateReceived`(0x0F)、`Read`(0x15)、`Importance`(0x12)、`MessageClass`(0x13)、`DisplayTo`(0x11) 等。
+
+**正文（AirSyncBase）**：`Body.Type`（1=纯文本）、`Body.EstimatedDataSize`、`Body.Truncated`、`Body.Data`。`Truncated=1` 或 `Data` 缺失且 `EstimatedDataSize>0` → 标记 `body_state=partial`，`read` 时再 `ItemOperations Fetch` 取全文。
+
+**附件（AirSyncBase）**：`Attachments.Attachment` 的 `DisplayName`、`FileReference`、`EstimatedDataSize`、`IsInline`、`Method`、`ContentId`。
+
+#### ItemOperations Fetch
+
+取正文全文：
+```xml
+<ItemOperations xmlns="ItemOperations">
+  <Fetch>
+    <Store>Mailbox</Store>
+    <CollectionId xmlns="AirSync">{folder_id}</CollectionId>
+    <ServerId xmlns="AirSync">{server_id}</ServerId>
+    <Options>
+      <BodyPreference xmlns="AirSyncBase">
+        <Type>1</Type>
+        <TruncationSize>50000</TruncationSize>
+        <AllOrNone>0</AllOrNone>
+      </BodyPreference>
+    </Options>
+  </Fetch>
+</ItemOperations>
+```
+取附件（用 Sync 给的 FileReference）：
+```xml
+<ItemOperations xmlns="ItemOperations">
+  <Fetch>
+    <Store>Mailbox</Store>
+    <FileReference xmlns="AirSyncBase">{file_reference}</FileReference>
+  </Fetch>
+</ItemOperations>
+```
+响应：`ItemOperations.Status`、`Response.Fetch.Status`、`Properties` 里的 `Body.Data`（或附件 `ItemOperations.Data` base64）。注意 `CollectionId`/`ServerId` 在 AirSync 页，`FileReference` 在 AirSyncBase 页。
+
+#### SendMail（12.0）
+
+- 组装 RFC 5322 MIME（`From`/`To`/`Subject`/`Date`/`Message-ID`/`MIME-Version`/`Content-Type`/`Content-Transfer-Encoding`），CRLF 行尾
+- 附件用 `multipart/mixed`；正文 UTF-8；中文 subject 用 RFC 2047 编码（`mail-builder` 自动处理）
+- 以 raw `message/rfc822` POST，查询串带 `SaveInSentItems=1`
+- 成功判据：HTTP 200（空 body）
+
+#### 后续命令（P6 / P9；这里先记录格式）
+
+- **标记已读/未读（P6）**：`Sync` 里发 `Commands.Change{ ServerId, ApplicationData{ Email.Read=0/1 } }`
+- **删除（P6）**：`Sync` 里发 `Commands.Delete{ ServerId }`（配 `DeletesAsMoves=1` 进已删除，或 `0` 永久删）
+- **移动（P6）**：`MoveItems`（page 5）：`MoveItems.Move{ SrcMsgId, SrcFldId, DstFldId }`
+- **Ping（P9 可选）**：长轮询新邮件
+- **Draft**：向草稿箱（id=2）Sync Add（未排期，暂缓）
+
+### 4.4 同步状态机
+
+```
+sync(folder):
+  key = store.get_sync_key(folder)          # 没有则 "0"
+  loop (max_retries=3):
+    resp = POST Sync(SyncKey=key, WindowSize, Options)
+    match resp.Status:
+      1:
+        store.upsert_folders(...)
+        store.upsert_messages(Adds/Changes)   # 以 (folder_id, server_id) 去重
+        store.apply_deletes(Deletes)
+        key = resp.SyncKey; store.save_sync_key(folder, key)
+        if resp.MoreAvailable: continue      # 翻页
+        break
+      invalid_sync_key:
+        store.clear_sync_key(folder); key = "0"; continue   # 重新 bootstrap 一次
+      else: return error(status)
+  store.update_folder_last_sync(folder, now)
+```
+
+要点：
+- SyncKey 每次响应都会变；**先落库 key 再处理数据**（或同事务提交），避免中断后状态不一致
+- `MoreAvailable` 翻页循环要设上限（防死循环），默认最多 40 页
+- 新建文件夹不在本地 → 忽略或记警告（FolderSync 覆盖会补上）
+- 正文保存策略：只存纯文本（`body_text`）；HTML 版先不存（P9 可选做 HTML 渲染时再存 `body_html`）
+- `read` 命令发现 `body_state=partial`/`missing` → 现场 `ItemOperations Fetch` 更新并落库
+
+---
+
+## 5. 本地数据与配置
+
+### 5.1 SQLite schema
+
+数据库：`~/Library/Application Support/eas-cli/eas.db`
+
+```sql
+CREATE TABLE IF NOT EXISTS account (
+    id          INTEGER PRIMARY KEY,
+    email       TEXT NOT NULL UNIQUE,
+    server      TEXT NOT NULL,
+    device_id   TEXT NOT NULL,
+    device_type TEXT NOT NULL DEFAULT 'eascli',
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS folder (
+    id          INTEGER PRIMARY KEY,
+    account_id  INTEGER NOT NULL REFERENCES account(id),
+    server_id   TEXT NOT NULL,
+    parent_id   TEXT NOT NULL DEFAULT '0',
+    name        TEXT NOT NULL,
+    type        INTEGER NOT NULL DEFAULT 0,
+    last_sync   TEXT,
+    UNIQUE(account_id, server_id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    folder_id   INTEGER PRIMARY KEY REFERENCES folder(id),
+    sync_key    TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS message (
+    id              INTEGER PRIMARY KEY,
+    folder_id       INTEGER NOT NULL REFERENCES folder(id),
+    server_id       TEXT NOT NULL,
+    subject         TEXT,
+    from_addr       TEXT,
+    to_addrs        TEXT,
+    cc_addrs        TEXT,
+    received_at     TEXT,            -- ISO-8601 UTC
+    read            INTEGER NOT NULL DEFAULT 0,
+    importance      INTEGER NOT NULL DEFAULT 1,
+    message_class   TEXT,
+    body_text       TEXT,
+    body_state      TEXT NOT NULL DEFAULT 'missing',  -- missing | partial | full
+    has_attachments INTEGER NOT NULL DEFAULT 0,
+    smime           TEXT,            -- NULL | 'encrypted' | 'signed'
+    UNIQUE(folder_id, server_id)
+);
+
+CREATE TABLE IF NOT EXISTS attachment (
+    id            INTEGER PRIMARY KEY,
+    message_id    INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE,
+    display_name  TEXT,
+    file_reference TEXT NOT NULL,
+    size          INTEGER,
+    is_inline     INTEGER NOT NULL DEFAULT 0,
+    content_id    TEXT,
+    local_path    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_folder_date ON message(folder_id, received_at DESC);
+
+-- 收件人 S/MIME 证书缓存（ResolveRecipients 结果 + 从签名邮件里提取的）
+CREATE TABLE IF NOT EXISTS cert_cache (
+    id          INTEGER PRIMARY KEY,
+    email       TEXT NOT NULL,          -- 小写
+    cert_der    BLOB NOT NULL,          -- X.509 DER
+    not_before  TEXT,
+    not_after   TEXT,
+    subject     TEXT,
+    issuer      TEXT,
+    source      TEXT NOT NULL,          -- 'gal' | 'signed_mail' | 'manual'
+    fetched_at  TEXT NOT NULL,
+    UNIQUE(email, cert_der)
+);
+```
+
+搜索：MVP（P7）用 `LIKE`（`--search`）即可；需要 FTS5 时再加 `message_fts` 虚表（rusqlite bundled 支持 FTS5）。
+
+附件本地存储：`~/Library/Application Support/eas-cli/attachments/<server_id_safe>/<display_name>`，下载时写入并在 `attachment.local_path` 记录。
+
+### 5.2 配置文件
+
+`~/.config/eas-cli/config.toml`：
+
+```toml
+[account]
+email       = "alice@example.com"
+server      = "mail.example.com"
+device_id   = "eascli-3f9a2c1d"
+device_type = "eascli"
+
+[sync]
+filter_type  = 6        # 3 个月
+window_size  = 25
+max_pages    = 40
+```
+
+### 5.3 凭据
+
+- 密码只放 macOS Keychain（通用密码项：service=`eas-cli`，account=`{email}`），用 `keyring` crate 或 `security add-generic-password` 存取
+- `eas-cli login` 交互输入（不回显）→ 写 Keychain；`--password-stdin` 供自动化
+- 环境变量 `EAS_PASSWORD` 可覆盖（测试/脚本用，文档中注明不安全）
+- 密码永不写入 config/db/日志；错误输出里对 Authorization 与密码做脱敏
+- 密码来源（一次性引导）：Obsidian 笔记 `个人/账号/邮箱.md` 里的「Mac 专用密码」；客户端运行时不依赖 Obsidian
+
+---
+
+## 6. CLI 设计
+
+```
+eas-cli [--config PATH] [--json] <command> [args]
+
+认证/配置
+  login                      交互配置账号 + 把密码存入 Keychain
+  whoami                     显示当前账号 / 服务器 / device_id
+
+同步与查看
+  folders                    列出文件夹（server_id / 名称 / 类型 / 未读数）
+  sync [-f|--folder NAME]    同步指定文件夹（默认 inbox）；--all 同步全部邮件文件夹
+  list [-f inbox] [--unread] [-n 20] [--search TEXT] [--json]
+                             列出本地缓存的邮件（默认按时间倒序）
+  read <id> [--fetch] [--html]
+                             读邮件正文；正文不全时自动 ItemOperations 取全文
+  search <query>             本地搜索（subject/from/body）
+  attachments <id>           列附件（display_name / size / file_reference）
+  download <id> <attach-id> [-o PATH]
+                             下载附件（默认存到 attachments 目录）
+
+发信
+  send --to A,B [--cc ...] [--bcc ...] --subject S
+       [--body TEXT | --body-file F] [--html] [--attach F]...
+                             通过 EAS 12.0 SendMail 发送（raw MIME）
+
+状态变更（P6）
+  mark <id> --read|--unread
+  move <id> <folder>
+  delete <id> [--permanent]
+
+S/MIME（P8）
+  smime show <id>            解密/验签后显示（钥匙串身份或 pfx）
+```
+
+设计约定：
+- `<id>` 用 `ServerId`（允许唯一前缀匹配）或本地自增 id？——**用 ServerId 前缀**；`list` 输出带序号仅作展示。简化：`list` 每行显示 local id（短数字）更方便输入，命令接受 `ServerId` 或本地 id。最终以 `ServerId` 为准，本地 id 作为别名。
+- 默认 `human` 输出（对齐表格），`--json` 输出结构化字段
+- 退出码：0 成功；1 一般错误；2 用法错误；3 认证失败；4 网络错误；5 协议/服务器 Status 错误
+- 不打印任何密码
+
+---
+
+## 7. MIME 构建（发信）
+
+- 用 `mail-builder`：
+  - headers：From = 账号邮箱；To/Cc/Bcc 逗号分隔；Subject（库做 RFC 2047 编码）；Date（RFC 2822）；Message-ID（`<uuid@domain>`）；MIME-Version
+  - body：`text/plain; charset=utf-8` 或 `text/html`；`--html` 时 content-type 换 html
+  - 附件：`multipart/mixed`，每段 `Content-Disposition: attachment; filename=...`，base64
+  - 统一 CRLF
+- 12.0 SendMail 不需要 WBXML 包装（spike 已验证 raw message/rfc822 200）
+- 发送后本地不做 opimistic 插入；等下次 `sync` 在 Inbox/已发送里看到
+
+## 8. S/MIME（P8）
+
+### 8.1 收信：检测与解密 / 验签
+
+- **检测**：Sync 到的附件里有 `smime.p7m`（enveloped-data，加密）或 `smime.p7s`（签名的 detached signature），且 `Body.EstimatedDataSize=0` → 记 `smime='encrypted'/'signed'`
+- **解密路径**：macOS 自带 `security cms -D -i <file>` 可对 PKCS7 做解密/验签（自动使用登录钥匙串里的 S/MIME 身份，可能弹一次钥匙串访问授权）
+  - 实现先用子进程调 `security cms -D -i`（零新依赖），解析输出 MIME，再把解出的正文覆盖显示
+  - 如需更可控，再换 `Security.framework`（`objc2-security` / `security-framework` CMSDecoder）
+- **验证样例**：spike 里 `sync_items` 的 `1:1:1tbiEXAMPLEID`（Subject 业务创新部…）附件 `smime.p7m`（FileReference `1:1tbiEXAMPLEID:1`，39498 bytes）
+- **钥匙串**：`security find-identity -v -p smime` 已有 2 个有效身份
+
+### 8.2 发信：签名 + 加密 —— 收件人公钥从哪来
+
+**主路径（已实测，spike6.py）：EAS `ResolveRecipients` + `CertificateRetrieval`**，直接从公司 GAL 取每个收件人的 X.509 证书。
+
+请求（ResolveRecipients codepage = 10）：
+```xml
+<ResolveRecipients xmlns="ResolveRecipients">
+  <To>user@example.com</To>          <!-- 每个收件人一个独立的 To 元素！ -->
+  <To>user@example.com</To>
+  <Options>
+    <CertificateRetrieval>1</CertificateRetrieval>   <!-- 1 或 2 实测返回相同 -->
+    <MaxCertificates>5</MaxCertificates>
+  </Options>
+</ResolveRecipients>
+```
+响应：
+```
+ResolveRecipients.Status = 1
+Response.To / Response.Status
+  Recipient { Type, DisplayName, EmailAddress,
+              Certificates { Status, CertificateCount,
+                             Certificate (Base64 DER，可能多张) } }
+```
+
+实测结果（2026-12-22）：
+- `alice@example.com` → 1 张，约 1.96 KB DER，`CN=张三, emailAddress=alice@example.com`，issuer `EXAMPLE-CA`，2025-04-30 ~ 2030-04-29
+- `bob@example.com`、`carol@example.com` → 各 1 张，2026-10 ~ 2031
+- 三张证书都带 **EKU: E-mail Protection**、**KeyUsage: Digital Signature, Key Encipherment**（可直接用于 S/MIME 加密）
+- 外部地址 `test@example.com` → Response 里**没有它的条目**（视为「无证书」）
+- **坑**：把多个地址塞进同一个 `<To>` 字符串时服务器只返回 `Status=1` 而没有任何 Response；必须每个地址一个 `<To>` 元素
+
+**证书查找与校验流程（发信时）**：
+1. 归一化全部收件人：To + Cc + Bcc，**外加发件人自己**（否则已发送副本解不开）
+2. 查本地 `cert_cache`（§5.1）→ 命中且有效直接使用
+3. 未命中 → 一次 `ResolveRecipients`（所有未知地址各一个 `<To>`，`CertificateRetrieval=1`、`MaxCertificates=5`）→ 写入 `cert_cache`（`source='gal'`）
+4. 仍缺证书的地址 → **报错并列出缺证书的收件人**，由用户决定（换人 / 去掉 / 显式明文发），**不静默降级明文**
+5. 校验每张证书：有效期内（notBefore ≤ now < notAfter）、EKU 含 `emailProtection`、KeyUsage 允许加密（RSA: `keyEncipherment`；ECDH: `keyAgreement`）、证书里的 email（subject emailAddress 或 SAN rfc822Name）与地址一致；同一地址多张取最合适/最新的
+6. 兜底来源（缓存/手动）：
+   - 从已收到的 S/MIME **签名**邮件（`smime.p7s` / `multipart/signed`）的 PKCS7 里提取签名者证书 → `cert_cache(source='signed_mail')`
+   - 手动导入 `.cer`/`.pem`（`cert_cache(source='manual')`）
+   - 自己的证书：从钥匙串 S/MIME 身份取（`security find-identity -v -p smime`）
+
+**签名 + 加密的组装（sign-then-encrypt）**：
+1. 按 §7 构造 MIME（正文/附件）
+2. 签名（二选一，取决于私钥来源）：
+   - **PKCS#12 / PEM 私钥（推荐，非交互、不弹钥匙串）**：`openssl cms -sign -binary -nodetach -md sha256 -in content.eml -signer signer.pem -inkey key.pem [-certfile ca.pem] -outform DER -out signed.p7s`
+     - 本机可用文件：`~/path/to/identity.pfx`（含证书链 + 私钥，SHA-1 `XXXX...` = 钥匙串身份 `<keychain-identity>`，`CN=张三, emailAddress=alice@example.com`，2025-04-30~2030-04-29）。用 `openssl pkcs12 -passin env:<VAR>` 提取到 0600 临时文件。
+   - **钥匙串身份**：`security cms -S -N "<identity>" -G -P -H SHA256 -i content.eml -o signed`（`-N` 传邮箱地址可匹配；每次访问私钥会弹 Keychain 授权框，锁屏/无人时卡住——自动化不适合）
+3. 加密：`openssl cms -encrypt -binary -outform DER -aes128 -in signed.p7s -out msg.p7m -recip cert1.pem -recip cert2.pem`（每个收件人一个 `-recip`，只需公开证书，不碰私钥）。算法用 AES-128-CBC（RFC 5751 必选，兼容老客户端；可配 AES-256）
+   - 备注：`security cms -E -r <id>` 只按钥匙串里的证书/昵称找收件人，所以加密这步用 openssl + PEM 更顺手
+4. 外层 MIME：`Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"` + `Content-Transfer-Encoding: base64`（+ `Content-Disposition: attachment; filename="smime.p7m"`）
+5. 作为 SendMail 的 raw MIME body 发出（与普通发信完全相同）
+6. Bcc：不写进 MIME 头（To/Cc 照写），但作为 CMS recipient 参与加密
+7. 只签名不加密时：`multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256`（或 opaque-signed `application/pkcs7-mime; smime-type=signed-data`）
+
+实测结果（2026-12-22，`~/scratch/2026-12-21-eas-spike/spike7b.py`）：
+- 发给 `alice@example.com` + `bob@example.com`，两位收件人证书均从 GAL 拿到（后者为 2026-11-28~2031-11-27 新证书，OU 示例公司）
+- SendMail → HTTP 200 空响应；Inbox 3 个月窗口同步翻到该信（serverId `1:1:1tbiEXAMPLEID`），表现为 `smime.p7m` 附件（EstimatedDataSize 5049B）、`Body.EstimatedDataSize=0`（与线上收到的加密邮件一致）
+- `ItemOperations` 按 FileReference 取回附件 = 发送的 `msg.p7m` 逐字节相同；用自备私钥 `openssl cms -decrypt` → 解出的 signedData 与签名产物逐字节相同
+- `openssl cms -verify -noverify` 通过且内容 = 原始 MIME；`openssl cms -verify -CAfile chain.pem -purpose smimesign` 也通过（pfx 里带 EXAMPLE-CA 链）
+- CMS 两收件人 serial 与两张 GAL 证书一致；`security cms -S` 因锁屏无法点 Keychain 授权框而挂起，故用 pfx 私钥走 openssl
+- 待确认：bob 那端用其客户端实际解密打开（本地无其新证书对应私钥——钥匙串里的 XXXX... 是 2023 老证书）
+
+**CLI（后续）**：
+```
+eas-cli send ... --sign --encrypt       # 默认读 config [smime] default_mode
+eas-cli certs <email>...                # 查/刷新收件人证书（打印 subject/issuer/有效期）
+```
+
+---
+
+## 9. 安全与运维
+
+- 日志：默认只写 stderr；`RUST_LOG=debug` 可开调试，但**所有请求头（Authorization）与密码字段脱敏**
+- 本地 DB 与附件目录权限 0600/0700；不加密（用户目录内）
+- 网络：只访问配置的 server；不验证 SSL 跳过（`--insecure` 不提供）
+- 频率：同步串行请求，服务器响应 ~0.2s；翻页时 每页之间无额外 sleep（必要时 50–100ms）
+- 凭据：见 §5.3
+
+## 10. 风险与未验证项
+
+| 风险/未知 | 影响 | 应对 |
+|---|---|---|
+| HTML-only 邮件：`BodyPreference Type=1` 可能返回空正文（实测有空正文的都是 S/MIME 加密的，但普通 HTML-only 尚未专门验证） | 读信显示空白 | 做一次专门测试；若无 text 则用 `Type=2`(HTML) 或 `MIMESupport=2/Type=4(MIME)`，再 HTML→text |
+| `SaveInSentItems=1`（12.0 查询参数）是否真的把信存进已发送 | 已发件箱缺副本 | 验证 Sent 文件夹；不生效则说明文档里注明，或改用其他方式 |
+| Sync 状态机在中断/网络抖动下的幂等性 | 重复/丢信 | 先落库 key；按 ServerId upsert；重跑安全 |
+| Sync `Status` 错误码具体含义 | 错误提示不精确 | 对照 MS-ASCMD 文档整理映射表（`eas/status.rs`） |
+| 服务器 `Search` 不可用（Status=3） | 无法服务端搜索 | 本地 SQLite 搜索，够用 |
+| S/MIME 解密在子进程 `security cms` 下的行为（钥匙串弹窗/无身份处理） | 解密失败 | 单独验证用例；失败时降级显示「加密邮件」提示。另：钥匙串私钥访问会弹 GUI 授权框，锁屏/无人时挂起；支持 `--pfx` + 密码（openssl cms）绕过 |
+| 收件人没有 GAL 证书（外部地址/未配置证书的同事） | 无法加密 | 发信时报错并列出缺证书地址，由用户决定；可从签名邮件提取证书兜底 |
+| 证书过期/轮换 | 加密失败或收件人解不开 | cert_cache 存 notAfter；过期自动重查 GAL；GAL 返回多张时选最新有效 |
+| `security cms -S` / `openssl cms -encrypt` 组合的互操作性（算法、编码） | 对方客户端解不开 | 已实测（2026-12-22）：openssl cms sign（pfx 私钥）+ encrypt 经 EAS SendMail 发出，回取附件解密+验签（含 EXAMPLE-CA 链）通过；待对方客户端实际打开确认 |
+| EAS 12.0 是 2007 年代协议，某些服务器行为不标准（例如 `MoreAvailable`、空响应） | 兼容性 | spike 抓包作回归夹具；改动前后跑 decode 测试 |
+| 文件夹 server_id 可能变化（如服务器重建） | 本地 folder 映射错 | `sync --folders` 刷新；按 name 可查 |
+
+## 11. 参考资料
+
+- MS-ASWBXML（WBXML 编码/token 表）：`https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-aswbxml/`
+- MS-ASCMD（EAS 命令）、MS-ASHTTP（HTTP 头/认证）、MS-ASAIRS（AirSyncBase）、MS-ASEMAIL
+- 参考实现：`pyactivesync`（PyPI 0.17.0，含完整 WBXML token 表与 16.1 客户端实现；已下载于 `~/scratch/2026-12-21-eas-spike/ref/`）
+- spike 脚本与样本：`~/scratch/2026-12-21-eas-spike/{spike.py,spike2.py,spike3.py,spike4.py,spike5.py,responses/}`
