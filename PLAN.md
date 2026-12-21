@@ -15,7 +15,7 @@
 | P2 | HTTP transport + FolderSync | ✅ 已完成 2026-12-22 | `eas-cli folders` 列出 7 个文件夹 |
 | P3 | Sync + 本地库 + `list`/`read` | ✅ 已完成 2026-12-22 | `sync` 同步 Inbox 200 封左右；`list` / `read` 正常显示 |
 | P4 | 附件（列表 + 下载） | ✅ 已完成 2026-12-22 | 下载附件字节数与服务器一致、PKCS7 魔数正确 |
-| P5 | 发信（raw MIME + 附件） | 待开始 | `send` 给自己发信，Inbox 同步可见 |
+| P5 | 发信（raw MIME + 附件） | ✅ 已完成 2026-12-22 | `send` 给自己发信，Inbox 同步可见 |
 | P6 | 邮件状态变更（已读/移动/删除） | 待开始 | 三种操作后服务器侧同步回读验证 |
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | 待开始 | 二次 `sync` 只拉变化；`search` 有结果 |
 | P8 | S/MIME 解密/验签 | 待开始 | 用钥匙串身份解密 smime.p7m 并打印正文 |
@@ -148,11 +148,11 @@ eas-cli download <msg-id> <att-id>  # 输出保存路径与字节数
 ## P5 · 发信
 
 任务：
-- [ ] `mime.rs`：用 `mail-builder` 构造纯文本/HTML/带附件 MIME（CRLF、Message-ID、Date、UTF-8 subject）
-- [ ] `eas/send.rs`：`Cmd=SendMail&SaveInSentItems=1`，`Content-Type: message/rfc822`，raw body POST；200 视为成功
-- [ ] `service/send.rs` + `cli.rs`：`send --to --cc --bcc --subject (--body|--body-file) [--html] [--attach]...`
-- [ ] `--dry-run` 打印将发送的 MIME 头部（不真的发）
-- [ ] 失败不自动重试
+- [x] `mime.rs`：用 `mail-builder` 构造纯文本/HTML/带附件 MIME（CRLF、Message-ID、Date、UTF-8 subject）
+- [x] `eas/send.rs`：`Cmd=SendMail&SaveInSentItems=1`，`Content-Type: message/rfc822`，raw body POST；200 视为成功
+- [x] `service/send.rs` + `cli.rs`：`send --to --cc --bcc --subject (--body|--body-file) [--html] [--attach]...`
+- [x] `--dry-run` 打印将发送的 MIME 头部（不真的发）
+- [x] 失败不自动重试
 
 **验收**：
 ```
@@ -161,6 +161,8 @@ eas-cli sync && eas-cli list -n 3     # 能看到自己发的测试信
 ```
 - 带一个附件 + 中文主题再测一次
 - 检查 `SaveInSentItems` 是否生效（`sync -f 已发送` 找到副本）；若不生效记录到 DESIGN.md §10
+
+**验收记录（2026-12-22，主控实测，隔离 HOME + 独立 DB）**：`send` 给自己（纯文本中文主题、带中文文件名附件、仅 `--bcc` 自己）均 HTTP 200 成功；`sync` 后 Inbox 新增 3 封（含仅 Bcc 的邮件，证明 Bcc 写入 raw MIME 头后服务器可路由）；附件回读 29 字节内容一致；`--dry-run` 输出含 From/To/Subject/Date/Message-ID/MIME 头且不含 Bcc 地址。**`SaveInSentItems=1` 在本服务器不生效**：`sync -f 已发送` 看不到发送的测试信；额外探测 query 参数位置在尾/首、值 `1`/`true` 均无效，已记录 DESIGN.md §10。独立审查一轮（无 blocker/should-fix，3 条 nit；Bcc 裁定：raw MIME 必须带 Bcc 头以投递，但用户可见输出不泄露地址）。
 
 ---
 

@@ -547,7 +547,8 @@ S/MIME（P8）
 - 用 `mail-builder`：
   - headers：From = 账号邮箱；To/Cc/Bcc 逗号分隔；Subject（库做 RFC 2047 编码）；Date（RFC 2822）；Message-ID（`<uuid@domain>`）；MIME-Version
   - body：`text/plain; charset=utf-8` 或 `text/html`；`--html` 时 content-type 换 html
-  - 附件：`multipart/mixed`，每段 `Content-Disposition: attachment; filename=...`，base64
+  - Bcc：EAS raw SendMail 没有独立信封参数，`Bcc` 头必须写入提交给服务器的 raw MIME（否则服务器无法路由 Bcc 收件人）；CLI 的 dry-run/JSON/human 输出不展示 Bcc 地址（只显示数量），避免本地泄露
+- 附件：`multipart/mixed`，每段 `Content-Disposition: attachment; filename=...`，base64
   - 统一 CRLF
 - 12.0 SendMail 不需要 WBXML 包装（spike 已验证 raw message/rfc822 200）
 - 发送后本地不做 opimistic 插入；等下次 `sync` 在 Inbox/已发送里看到
@@ -615,7 +616,7 @@ Response.To / Response.Status
    - 备注：`security cms -E -r <id>` 只按钥匙串里的证书/昵称找收件人，所以加密这步用 openssl + PEM 更顺手
 4. 外层 MIME：`Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"` + `Content-Transfer-Encoding: base64`（+ `Content-Disposition: attachment; filename="smime.p7m"`）
 5. 作为 SendMail 的 raw MIME body 发出（与普通发信完全相同）
-6. Bcc：不写进 MIME 头（To/Cc 照写），但作为 CMS recipient 参与加密
+6. Bcc：作为 CMS recipient 参与加密；EAS raw SendMail 无信封参数，因此外层提交给服务器的 MIME 仍需带 `Bcc` 头供服务器路由（服务器投递时按常规剥离）；CLI 输出不展示 Bcc 地址
 7. 只签名不加密时：`multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256`（或 opaque-signed `application/pkcs7-mime; smime-type=signed-data`）
 
 实测结果（2026-12-22，`~/scratch/2026-12-21-eas-spike/spike7b.py`）：
@@ -647,7 +648,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | 风险/未知 | 影响 | 应对 |
 |---|---|---|
 | HTML-only 邮件：`BodyPreference Type=1` 可能返回空正文（实测有空正文的都是 S/MIME 加密的，但普通 HTML-only 尚未专门验证） | 读信显示空白 | 做一次专门测试；若无 text 则用 `Type=2`(HTML) 或 `MIMESupport=2/Type=4(MIME)`，再 HTML→text |
-| `SaveInSentItems=1`（12.0 查询参数）是否真的把信存进已发送 | 已发件箱缺副本 | 验证 Sent 文件夹；不生效则说明文档里注明，或改用其他方式 |
+| `SaveInSentItems=1`（12.0 查询参数）是否真的把信存进已发送 | 已发件箱缺副本 | **已验证：2026-12-22 实测不生效**（query 参数在尾/首、值 `1`/`true` 均无效，`sync -f 已发送` 看不到发出的信）；发信仍带该参数以兼容其它服务器，文档注明本服务器上已发送副本缺失 |
 | Sync 状态机在中断/网络抖动下的幂等性 | 重复/丢信 | 先落库 key；按 ServerId upsert；重跑安全 |
 | Sync `Status` 错误码具体含义 | 错误提示不精确 | 对照 MS-ASCMD 文档整理映射表（`eas/status.rs`） |
 | 服务器 `Search` 不可用（Status=3） | 无法服务端搜索 | 本地 SQLite 搜索，够用 |

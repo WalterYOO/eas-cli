@@ -25,3 +25,10 @@
 - **附件 Fetch**：ItemOperations Fetch by `AirSyncBase:FileReference` 返回 `ItemOperations.Data`（base64）；`smime.p7s` 2665 字节为 DER PKCS7 signedData；中文名 `.docx` 21729 字节可正常打开。
 - **元数据大小差异**：Sync 里附件 `EstimatedDataSize` 与 Fetch 实际字节数可能不一致（实测 `smime.p7s` 2673 vs 2665，docx 21762 vs 21729）。下载成功以实际解码字节数为准，差异仅给 warning，不失败。
 - **落盘**：默认 `attachments/<safe_server_id>/<safe_display_name>`（server_id 里的 `:`/`+` 等替换为 `_`）；重名（或清洗后同名）自动 `-2`/`-3` 后缀；重下同一附件复用 `local_path`；`-o PATH` 自动创建父目录；父目录组件若为 symlink 拒绝写入（防逃逸）；写文件为临时文件 + rename 原子写。
+
+## P5 实测（2026-12-22）
+
+- **SendMail 请求**：`POST ...?Cmd=SendMail&User=...&DeviceId=...&DeviceType=...&SaveInSentItems=1`，`Content-Type: message/rfc822`、`MS-ASProtocolVersion: 12.0`，body 为完整 raw MIME（CRLF）；HTTP 200 空 body 即成功；非幂等不重试。
+- **投递验证**：发给自己的纯文本/中文主题/中文文件名附件/仅 `--bcc` 自己均到达 Inbox；附件回读字节一致（元数据 size 仍比实际大 1 字节，符合 P4 的 EstimatedDataSize 偏差）。
+- **Bcc**：EAS raw SendMail 无独立信封参数，`Bcc` 必须写入 raw MIME 头才能被服务器路由（仅 Bcc 的测试信成功到达）；CLI 用户可见输出只显示数量，不打印 Bcc 地址。
+- **`SaveInSentItems=1` 在本服务器（mail.example.com）不生效**：`sync -f 已发送` 无新增；query 参数顺序（尾/首）与值 `1`/`true` 均测过；发信仍保留该参数以兼容其它 EAS 服务器。
