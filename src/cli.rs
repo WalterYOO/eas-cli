@@ -222,6 +222,21 @@ pub enum Command {
         #[arg(long = "permanent")]
         permanent: bool,
     },
+
+    /// S/MIME：解密 / 验签后显示邮件
+    Smime {
+        #[command(subcommand)]
+        action: SmimeAction,
+    },
+}
+
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum SmimeAction {
+    /// 解密/验签并显示指定邮件（钥匙串身份或 [smime] pfx）
+    Show {
+        /// 本地 message id 或 ServerId（唯一前缀）
+        id: String,
+    },
 }
 
 /// 空（或纯空白）搜索关键词在 clap 解析阶段拒绝，返回用法错误（退出码 2）。
@@ -425,6 +440,35 @@ mod tests {
         );
 
         assert!(parse(&["eas-cli", "read"]).is_err());
+    }
+
+    #[test]
+    fn parses_smime_show_with_json() {
+        let cli = parse(&["eas-cli", "smime", "show", "1:abc"]).expect("parse smime show");
+        assert!(!cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Smime {
+                action: SmimeAction::Show {
+                    id: "1:abc".to_string(),
+                },
+            }
+        );
+
+        let cli =
+            parse(&["eas-cli", "smime", "show", "42", "--json"]).expect("parse smime show --json");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Smime {
+                action: SmimeAction::Show {
+                    id: "42".to_string(),
+                },
+            }
+        );
+        assert!(parse(&["eas-cli", "smime"]).is_err());
+        assert!(parse(&["eas-cli", "smime", "show"]).is_err());
+        assert!(parse(&["eas-cli", "smime", "unknown", "1"]).is_err());
     }
 
     #[test]

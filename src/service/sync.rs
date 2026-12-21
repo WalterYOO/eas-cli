@@ -354,7 +354,8 @@ fn sync_one_folder(
     })
 }
 
-/// 把协议层 [`MailHeader`] 转成落库输入；`smime` 先保持 NULL（P8 填）。
+/// 把协议层 [`MailHeader`] 转成落库输入；根据附件名 `smime.p7m` / `smime.p7s`
+/// 标记 `smime` 为 `"encrypted"` / `"signed"`（无 S/MIME 附件保持 NULL）。
 ///
 /// 保留字段 presence：缺失字段不会在 upsert 已有消息时覆盖旧值。空 `Data` 不写入正文，
 /// 也不视为 `full`。
@@ -377,6 +378,18 @@ pub fn mail_header_to_new_message(header: &MailHeader) -> NewMessage {
             content_id: attachment.content_id.clone(),
         })
         .collect();
+    let smime = crate::smime::detect_kind_from_names(
+        None,
+        header.attachments.iter().flat_map(|attachment| {
+            [
+                attachment.display_name.as_deref(),
+                Some(attachment.file_reference.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+        }),
+    )
+    .map(|kind| kind.as_str().to_string());
     NewMessage {
         server_id: header.server_id.clone(),
         subject: header.subject.clone(),
@@ -390,7 +403,7 @@ pub fn mail_header_to_new_message(header: &MailHeader) -> NewMessage {
         body_text,
         body_state: state.to_string(),
         has_attachments: !attachments.is_empty(),
-        smime: None,
+        smime,
         attachments,
         present: header.present,
     }
@@ -1320,6 +1333,48 @@ mod tests {
         assert!(message.attachments[0].is_inline);
         assert_eq!(message.attachments[0].content_id.as_deref(), Some("cid"));
         let _ = Attachment::default();
+    }
+
+    #[test]
+    fn mail_header_conversion_marks_smime_attachment_kind() {
+        let header_for = |display_name: &str, file_reference: &str| MailHeader {
+            server_id: "1:smime".to_string(),
+            subject: Some("S/MIME".to_string()),
+            from: Some("a@example.com".to_string()),
+            to: vec!["b@example.com".to_string()],
+            cc: vec![],
+            date_received: None,
+            read: false,
+            importance: 1,
+            message_class: None,
+            body: Some(Body {
+                body_type: 1,
+                estimated_data_size: 0,
+                truncated: false,
+                data: Some(String::new()),
+            }),
+            attachments: vec![Attachment {
+                display_name: Some(display_name.to_string()),
+                file_reference: file_reference.to_string(),
+                estimated_data_size: Some(100),
+                is_inline: false,
+                method: None,
+                content_id: None,
+            }],
+            present: crate::eas::models::PresentFields::all(),
+        };
+
+        let encrypted = mail_header_to_new_message(&header_for("smime.p7m", "1:smime:1"));
+        assert_eq!(encrypted.smime.as_deref(), Some("encrypted"));
+        assert_eq!(encrypted.body_state, BODY_STATE_MISSING);
+
+        let signed = mail_header_to_new_message(&header_for("smime.p7s", "1:smime:2"));
+        assert_eq!(signed.smime.as_deref(), Some("signed"));
+        assert_eq!(signed.body_state, BODY_STATE_MISSING);
+
+        // 无 S/MIME 附件保持旧行为（NULL）。
+        let plain = mail_header_to_new_message(&header_for("report.pdf", "1:smime:3"));
+        assert!(plain.smime.is_none());
     }
     fn seed_full_message(store: &Store, folder_id: i64, server_id: &str) -> i64 {
         let attachments = vec![NewAttachment {

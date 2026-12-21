@@ -6,4 +6,5 @@ pub mod certs;
 pub mod mutate;
 pub mod read;
 pub mod send;
+pub mod smime;
 pub mod sync;

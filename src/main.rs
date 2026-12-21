@@ -24,17 +24,19 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use clap::Parser;
 use serde::Serialize;
 
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, SmimeAction};
 use crate::config::AccountConfig;
 use crate::eas::folder_sync;
 use crate::eas::models::Folder;
-use crate::eas::transport::{Transport, TransportConfig};
+use crate::eas::transport::{CommandTransport, Transport, TransportConfig};
 use crate::error::{Error, Result};
 use crate::service::attachments as attachments_service;
 use crate::service::mutate as mutate_service;
 use crate::service::read as read_service;
 use crate::service::send as send_service;
+use crate::service::smime as smime_service;
 use crate::service::sync as sync_service;
+use crate::smime::{SmimeKind, SmimeResult, SmimeStatus, SystemRunner};
 use crate::store::{FolderStats, SearchResult, Store, StoredAttachment, StoredMessage};
 
 fn main() {
@@ -123,6 +125,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Move { id, folder } => run_move(&config_path, &id, &folder, cli.json),
         Command::Delete { id, permanent } => run_delete(&config_path, &id, permanent, cli.json),
+        Command::Smime { action } => match action {
+            SmimeAction::Show { id } => run_smime_show(&config_path, &id, cli.json),
+        },
     }
 }
 
@@ -404,16 +409,29 @@ fn run_read(config_path: &Path, id: &str, force_fetch: bool, json: bool) -> Resu
     let account = config.require_account()?;
     let store = open_store()?;
     let mut message = read_service::resolve_message(&store, id)?;
+    let resolve_password =
+        |email: &str| keychain::resolve_password(email).map(|(_source, password)| password);
 
-    let fetch_outcome = fetch_for_read(&store, account, &mut message, force_fetch, &|email| {
-        keychain::resolve_password(email).map(|(_source, password)| password)
-    })?;
+    let fetch_outcome = fetch_for_read(
+        &store,
+        account,
+        &mut message,
+        force_fetch,
+        &resolve_password,
+    )?;
 
     if let Some(warning) = &fetch_outcome.warning {
         eprintln!("eas-cli: warning: {warning}");
     }
     let smime_hint = read_service::smime_hint(&message);
-
+    let smime_result = crate::smime::detect_smime(&message).map(|kind| {
+        process_smime_for_message(&config, &store, account, &message, &resolve_password)
+            .unwrap_or_else(|err| smime_service::SmimeOutcome {
+                result: SmimeResult::error_result(kind, err.to_string()),
+                fetched: false,
+            })
+            .result
+    });
     if json {
         let output = ReadOutput {
             message: &message,
@@ -421,10 +439,117 @@ fn run_read(config_path: &Path, id: &str, force_fetch: bool, json: bool) -> Resu
             truncated: fetch_outcome.truncated,
             fetch_warning: fetch_outcome.warning.as_deref(),
             smime_hint,
+            smime: smime_result.as_ref(),
         };
         println!("{}", to_json(&output)?);
     } else {
-        print!("{}", format_message_detail(&message, smime_hint));
+        print!(
+            "{}",
+            format_message_detail_with_smime(&message, smime_hint, smime_result.as_ref())
+        );
+    }
+    Ok(())
+}
+
+struct UnavailableTransport;
+
+impl CommandTransport for UnavailableTransport {
+    fn post(&self, _cmd: &str, _body: &[u8], _idempotent: bool) -> Result<Vec<u8>> {
+        Err(Error::Auth(
+            "credentials are not available to fetch the S/MIME attachment".to_string(),
+        ))
+    }
+}
+
+/// 走 S/MIME 解密/验签管线：本地已有可读 S/MIME 附件时不解析凭据、不联网；
+/// 否则才解析凭据并通过 Transport Fetch 附件。失败结果放在 `SmimeOutcome.result.error`。
+fn process_smime_for_message(
+    config: &config::AppConfig,
+    store: &Store,
+    account: &AccountConfig,
+    message: &StoredMessage,
+    resolve_credentials: &dyn Fn(&str) -> Result<String>,
+) -> Result<smime_service::SmimeOutcome> {
+    let kind = crate::smime::detect_smime(message).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "message {} ({}) is not an S/MIME message",
+            message.id, message.server_id
+        ))
+    })?;
+    let runner = SystemRunner;
+    if smime_service::has_local_smime_attachment(message) {
+        return smime_service::decrypt_message(
+            store,
+            &UnavailableTransport,
+            message,
+            &config.smime,
+            &runner,
+        );
+    }
+    match resolve_credentials(&account.email) {
+        Ok(password) => {
+            let transport = Transport::new(TransportConfig::from_account(account, &password));
+            smime_service::decrypt_message(store, &transport, message, &config.smime, &runner)
+        }
+        Err(err) => Ok(smime_service::SmimeOutcome {
+            result: SmimeResult {
+                kind,
+                status: SmimeStatus::Unverified,
+                signer: None,
+                body_text: if kind == SmimeKind::Signed {
+                    message.body_text.clone()
+                } else {
+                    None
+                },
+                warning: None,
+                error: Some(format!(
+                    "cannot fetch S/MIME attachment for {}: failed to resolve credentials: {err}",
+                    account.email
+                )),
+            },
+            fetched: false,
+        }),
+    }
+}
+
+fn run_smime_show(config_path: &Path, id: &str, json: bool) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    let mut message = read_service::resolve_message(&store, id)?;
+    let kind = crate::smime::detect_smime(&message).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "message {} ({}) is not an S/MIME message",
+            message.id, message.server_id
+        ))
+    })?;
+    let resolve_password =
+        |email: &str| keychain::resolve_password(email).map(|(_source, password)| password);
+    let fetch_outcome = fetch_for_read(&store, account, &mut message, false, &resolve_password)?;
+    if let Some(warning) = &fetch_outcome.warning {
+        eprintln!("eas-cli: warning: {warning}");
+    }
+    let outcome =
+        match process_smime_for_message(&config, &store, account, &message, &resolve_password) {
+            Ok(outcome) => outcome,
+            Err(err) => smime_service::SmimeOutcome {
+                result: SmimeResult::error_result(kind, err.to_string()),
+                fetched: false,
+            },
+        };
+    if json {
+        let output = SmimeShowOutput {
+            message: SmimeMessageSummary::from_message(&message),
+            smime: &outcome.result,
+            fetched: fetch_outcome.fetched || outcome.fetched,
+            fetch_warning: fetch_outcome.warning.as_deref(),
+        };
+        println!("{}", to_json(&output)?);
+    } else {
+        print!(
+            "{}",
+            format_message_detail_with_smime(&message, None, Some(&outcome.result))
+        );
     }
     Ok(())
 }
@@ -925,6 +1050,19 @@ fn fetch_for_read(
             warning: None,
         });
     }
+    // 已知 S/MIME 加密邮件的自动 Fetch 不需要服务器正文，也不需要密码库凭据：
+    // 直接返回提示，保证离线本地已有 p7m 时仍可解密。
+    if read_service::is_smime_encrypted(message) && !force_fetch {
+        return Ok(read_service::FetchOutcome {
+            fetched: false,
+            truncated: false,
+            warning: Some(format!(
+                "message {} is S/MIME encrypted; skipping body fetch and keeping existing body state",
+                message.server_id
+            )),
+        });
+    }
+    let local_smime_available = smime_service::has_local_smime_attachment(message);
     match resolve_credentials(&account.email) {
         Ok(password) => {
             let transport = Transport::new(TransportConfig::from_account(account, &password));
@@ -932,10 +1070,11 @@ fn fetch_for_read(
         }
         Err(err)
             if matches!(err, Error::Auth(_))
-                && message
+                && (message
                     .body_text
                     .as_deref()
-                    .is_some_and(|text| !text.is_empty()) =>
+                    .is_some_and(|text| !text.is_empty())
+                    || local_smime_available) =>
         {
             Ok(read_service::FetchOutcome {
                 fetched: false,
@@ -950,14 +1089,79 @@ fn fetch_for_read(
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct ReadOutput<'a> {
-    #[serde(flatten)]
     message: &'a StoredMessage,
     fetched: bool,
     truncated: bool,
     fetch_warning: Option<&'a str>,
     smime_hint: Option<&'static str>,
+    smime: Option<&'a SmimeResult>,
+}
+
+/// 手写序列化：`StoredMessage` 自带 `smime: Option<String>` 字段，直接 flatten 再追加
+/// `smime` 结果字段会产生重复 key。这里把消息字段摊平后移除消息自带的 `smime`，
+/// 无 S/MIME 结果时回填原值（通常为 null，保持旧 JSON 兼容），有结果时写入结构化对象。
+impl<'a> Serialize for ReadOutput<'a> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error as _, SerializeMap};
+        let mut message_value = serde_json::to_value(self.message).map_err(S::Error::custom)?;
+        let original_smime = match &mut message_value {
+            serde_json::Value::Object(map) => map.remove("smime"),
+            _ => None,
+        };
+        let mut map = serializer.serialize_map(None)?;
+        if let serde_json::Value::Object(entries) = message_value {
+            for (key, value) in entries {
+                map.serialize_entry(&key, &value)?;
+            }
+        }
+        map.serialize_entry("fetched", &self.fetched)?;
+        map.serialize_entry("truncated", &self.truncated)?;
+        map.serialize_entry("fetch_warning", &self.fetch_warning)?;
+        map.serialize_entry("smime_hint", &self.smime_hint)?;
+        match self.smime {
+            Some(result) => map.serialize_entry("smime", result)?,
+            None => {
+                map.serialize_entry("smime", &original_smime.unwrap_or(serde_json::Value::Null))?
+            }
+        }
+        map.end()
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SmimeMessageSummary<'a> {
+    id: i64,
+    server_id: &'a str,
+    subject: Option<&'a str>,
+    from_addr: Option<&'a str>,
+    received_at: Option<&'a str>,
+    body_state: &'a str,
+}
+
+impl<'a> SmimeMessageSummary<'a> {
+    fn from_message(message: &'a StoredMessage) -> Self {
+        Self {
+            id: message.id,
+            server_id: &message.server_id,
+            subject: message.subject.as_deref(),
+            from_addr: message.from_addr.as_deref(),
+            received_at: message.received_at.as_deref(),
+            body_state: &message.body_state,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SmimeShowOutput<'a> {
+    message: SmimeMessageSummary<'a>,
+    smime: &'a SmimeResult,
+    fetched: bool,
+    fetch_warning: Option<&'a str>,
 }
 
 fn format_sync_outcome(outcome: &sync_service::SyncOutcome) -> String {
@@ -1356,7 +1560,7 @@ fn format_attachment_summary(message: &StoredMessage) -> String {
     }
 }
 
-fn format_message_detail(message: &StoredMessage, smime_hint: Option<&str>) -> String {
+fn push_message_headers(out: &mut String, message: &StoredMessage) {
     let to = if message.to_addrs.is_empty() {
         "-".to_string()
     } else {
@@ -1367,7 +1571,6 @@ fn format_message_detail(message: &StoredMessage, smime_hint: Option<&str>) -> S
     } else {
         sanitize_cell(&message.cc_addrs.join(", "))
     };
-    let mut out = String::new();
     out.push_str(&format!(
         "ID: {} (ServerId: {})\n",
         message.id,
@@ -1394,11 +1597,10 @@ fn format_message_detail(message: &StoredMessage, smime_hint: Option<&str>) -> S
         "Attachments: {}\n",
         format_attachment_summary(message)
     ));
-    if let Some(hint) = smime_hint {
-        out.push_str(&format!("Note: {}\n", sanitize_cell(hint)));
-    }
-    out.push('\n');
-    match message.body_text.as_deref() {
+}
+
+fn push_body_text(out: &mut String, body: Option<&str>) {
+    match body {
         Some(text) if !text.is_empty() => {
             let text = sanitize_body_text(text);
             out.push_str(&text);
@@ -1408,6 +1610,81 @@ fn format_message_detail(message: &StoredMessage, smime_hint: Option<&str>) -> S
         }
         _ => out.push_str("(empty body)\n"),
     }
+}
+
+fn format_message_detail(message: &StoredMessage, smime_hint: Option<&str>) -> String {
+    let mut out = String::new();
+    push_message_headers(&mut out, message);
+    if let Some(hint) = smime_hint {
+        out.push_str(&format!("Note: {}\n", sanitize_cell(hint)));
+    }
+    out.push('\n');
+    push_body_text(&mut out, message.body_text.as_deref());
+    out
+}
+
+fn format_smime_status_line(result: &SmimeResult) -> String {
+    let kind = match result.kind {
+        SmimeKind::Encrypted => "encrypted",
+        SmimeKind::Signed => "signed",
+    };
+    let status = match result.status {
+        SmimeStatus::DecryptedAndVerified => "decrypted; signature valid",
+        SmimeStatus::Decrypted => "decrypted",
+        SmimeStatus::Verified => "signature valid",
+        SmimeStatus::VerificationFailed => "signature verification failed",
+        SmimeStatus::Unverified => "unverified",
+    };
+    let mut line = format!("S/MIME: {kind}; {status}");
+    if let Some(signer) = &result.signer {
+        if let Some(subject) = signer
+            .subject
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            line.push_str(&format!("; signer: {subject}"));
+        } else if let Some(email) = signer
+            .email
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            line.push_str(&format!("; signer: {email}"));
+        }
+    }
+    line
+}
+
+fn format_message_detail_with_smime(
+    message: &StoredMessage,
+    smime_hint: Option<&str>,
+    smime: Option<&SmimeResult>,
+) -> String {
+    let Some(result) = smime else {
+        return format_message_detail(message, smime_hint);
+    };
+    let mut out = String::new();
+    push_message_headers(&mut out, message);
+    out.push_str(&sanitize_cell(&format_smime_status_line(result)));
+    out.push('\n');
+    if let Some(warning) = &result.warning {
+        out.push_str(&format!("S/MIME warning: {}\n", sanitize_cell(warning)));
+    }
+    if let Some(error) = &result.error {
+        out.push_str(&format!("S/MIME error: {}\n", sanitize_cell(error)));
+    }
+    let degraded = result.error.is_some()
+        || matches!(
+            result.status,
+            SmimeStatus::VerificationFailed | SmimeStatus::Unverified
+        );
+    if degraded {
+        if let Some(hint) = smime_hint {
+            out.push_str(&format!("Note: {}\n", sanitize_cell(hint)));
+        }
+    }
+    out.push('\n');
+    let body = result.body_text.as_deref().or(message.body_text.as_deref());
+    push_body_text(&mut out, body);
     out
 }
 
@@ -1969,6 +2246,7 @@ mod tests {
                 device_type: "oldcli".to_string(),
             }),
             sync: SyncConfig::default(),
+            smime: config::SmimeConfig::default(),
         };
         config::save(&existing, &path).unwrap();
         let before = std::fs::read(&path).unwrap();
@@ -2071,6 +2349,7 @@ mod tests {
                 window_size: 10,
                 max_pages: 7,
             },
+            smime: config::SmimeConfig::default(),
         };
         config::save(&existing, &path).unwrap();
 
@@ -2112,6 +2391,7 @@ mod tests {
                 device_type: "othercli".to_string(),
             }),
             sync: SyncConfig::default(),
+            smime: config::SmimeConfig::default(),
         };
         config::save(&existing, &path).unwrap();
 
@@ -2292,6 +2572,105 @@ mod tests {
     }
 
     #[test]
+    fn format_message_detail_with_smime_shows_status_signer_and_decrypted_body() {
+        let mut message = sample_stored_message(8);
+        message.attachments = vec![StoredAttachment {
+            id: 1,
+            display_name: Some("smime.p7m".to_string()),
+            file_reference: "ref-p7m".to_string(),
+            size: Some(3),
+            is_inline: false,
+            content_id: None,
+            local_path: None,
+        }];
+        message.body_text = None;
+        let hint = read_service::smime_hint(&message);
+        let result = SmimeResult {
+            kind: SmimeKind::Encrypted,
+            status: SmimeStatus::DecryptedAndVerified,
+            signer: Some(crate::smime::SignerInfo {
+                subject: Some("CN=Alice, emailAddress=alice@example.com".to_string()),
+                issuer: Some("CN=Test CA".to_string()),
+                email: Some("alice@example.com".to_string()),
+            }),
+            body_text: Some("Decrypted body line".to_string()),
+            warning: Some("certificate chain was not verified".to_string()),
+            error: None,
+        };
+        let detail = format_message_detail_with_smime(&message, hint, Some(&result));
+        assert!(detail.contains("ID: 8 (ServerId: 1:msg8)"));
+        assert!(detail.contains("S/MIME: encrypted; decrypted; signature valid; signer: CN=Alice"));
+        assert!(detail.contains("S/MIME warning: certificate chain was not verified"));
+        assert!(detail.contains("Decrypted body line"));
+        assert!(!detail.contains("Note: S/MIME encrypted"));
+        assert!(!detail.contains("(empty body)"));
+        // 状态行位于头部下方、正文上方。
+        let status_pos = detail.find("S/MIME: encrypted").unwrap();
+        let body_pos = detail.find("Decrypted body line").unwrap();
+        assert!(status_pos < body_pos);
+
+        // 解密失败/不可用时保留旧提示并输出 S/MIME error。
+        let failed = SmimeResult {
+            kind: SmimeKind::Encrypted,
+            status: SmimeStatus::Unverified,
+            signer: None,
+            body_text: None,
+            warning: None,
+            error: Some("failed to decrypt: keychain locked".to_string()),
+        };
+        let detail = format_message_detail_with_smime(&message, hint, Some(&failed));
+        assert!(detail.contains("S/MIME: encrypted; unverified"));
+        assert!(detail.contains("S/MIME error: failed to decrypt"));
+        assert!(detail.contains("Note: S/MIME encrypted"));
+        assert!(detail.contains("(empty body)"));
+
+        // 无 smime 结果时与旧格式一致。
+        assert_eq!(
+            format_message_detail_with_smime(&message, hint, None),
+            format_message_detail(&message, hint)
+        );
+    }
+
+    #[test]
+    fn smime_status_line_covers_all_statuses() {
+        let base = SmimeResult {
+            kind: SmimeKind::Signed,
+            status: SmimeStatus::Verified,
+            signer: Some(crate::smime::SignerInfo {
+                subject: None,
+                issuer: None,
+                email: Some("alice@example.com".to_string()),
+            }),
+            body_text: None,
+            warning: None,
+            error: None,
+        };
+        assert_eq!(
+            format_smime_status_line(&base),
+            "S/MIME: signed; signature valid; signer: alice@example.com"
+        );
+        for (status, expected) in [
+            (
+                SmimeStatus::DecryptedAndVerified,
+                "decrypted; signature valid",
+            ),
+            (SmimeStatus::Decrypted, "encrypted; decrypted"),
+            (
+                SmimeStatus::VerificationFailed,
+                "signature verification failed",
+            ),
+            (SmimeStatus::Unverified, "unverified"),
+        ] {
+            let mut result = base.clone();
+            result.kind = SmimeKind::Encrypted;
+            result.status = status;
+            result.signer = None;
+            let line = format_smime_status_line(&result);
+            assert!(line.contains(expected), "line={line}");
+        }
+    }
+
+    #[test]
     fn format_sync_outcome_prints_counts_key_and_max_pages_hint() {
         let outcome = sync_service::SyncOutcome {
             folders: vec![
@@ -2452,6 +2831,139 @@ mod tests {
     }
 
     #[test]
+    fn fetch_for_read_skips_credentials_for_encrypted_smime() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-smime-offline",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let mut message = sample_stored_message(3);
+        message.attachments = vec![StoredAttachment {
+            id: 1,
+            display_name: Some("smime.p7m".to_string()),
+            file_reference: "ref-p7m".to_string(),
+            size: Some(0),
+            is_inline: false,
+            content_id: None,
+            local_path: None,
+        }];
+        message.body_state = "missing".to_string();
+        message.body_text = None;
+        let calls = Cell::new(0);
+        let outcome = fetch_for_read(&store, &account, &mut message, false, &|_email| {
+            calls.set(calls.get() + 1);
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect("encrypted auto-fetch should not need credentials");
+        assert!(!outcome.fetched);
+        assert_eq!(calls.get(), 0, "must not resolve credentials");
+        let warning = outcome.warning.expect("smime warning");
+        assert!(warning.contains("S/MIME encrypted"), "warning={warning}");
+        assert!(!warning.contains("P8"), "warning={warning}");
+        assert!(
+            warning.contains("keeping existing body state"),
+            "warning={warning}"
+        );
+        assert_eq!(message.body_state, "missing");
+
+        // --fetch 仍走原有网络路径并需要凭据（此处在凭据解析阶段返回 Auth 错误）。
+        let err = fetch_for_read(&store, &account, &mut message, true, &|_email| {
+            calls.set(calls.get() + 1);
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect_err("force fetch should surface credential error");
+        assert!(matches!(err, Error::Auth(_)), "got {err:?}");
+        assert_eq!(calls.get(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_for_read_degrades_auth_for_signed_smime_with_local_attachment() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-signed-offline",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p7s = dir.join("smime.p7s");
+        std::fs::write(&p7s, b"\x30\x82\x01\x00").unwrap();
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let mut message = sample_stored_message(4);
+        message.attachments = vec![StoredAttachment {
+            id: 1,
+            display_name: Some("smime.p7s".to_string()),
+            file_reference: "ref-p7s".to_string(),
+            size: Some(4),
+            is_inline: false,
+            content_id: None,
+            local_path: Some(p7s.to_string_lossy().into_owned()),
+        }];
+        message.body_state = "missing".to_string();
+        message.body_text = None;
+        assert!(smime_service::has_local_smime_attachment(&message));
+        let outcome = fetch_for_read(&store, &account, &mut message, false, &|_email| {
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect("auth failure should degrade when local p7s exists");
+        assert!(!outcome.fetched);
+        assert!(outcome.warning.unwrap().contains("cached"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_smime_for_message_reports_credential_error_without_crashing() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-smime-cred",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let mut message = sample_stored_message(5);
+        message.attachments = vec![StoredAttachment {
+            id: 1,
+            display_name: Some("smime.p7m".to_string()),
+            file_reference: "ref-p7m".to_string(),
+            size: Some(10),
+            is_inline: false,
+            content_id: None,
+            local_path: None,
+        }];
+        let config = config::AppConfig::default();
+        let outcome = process_smime_for_message(&config, &store, &account, &message, &|_email| {
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect("should degrade to error outcome");
+        assert_eq!(outcome.result.kind, SmimeKind::Encrypted);
+        assert_eq!(outcome.result.status, SmimeStatus::Unverified);
+        let error = outcome.result.error.expect("error");
+        assert!(
+            error.contains("failed to resolve credentials"),
+            "error={error}"
+        );
+        assert!(!outcome.fetched);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn read_output_json_includes_truncated_and_fetch_warning() {
         let message = sample_stored_message(4);
         let output = ReadOutput {
@@ -2460,6 +2972,7 @@ mod tests {
             truncated: true,
             fetch_warning: Some("truncated body"),
             smime_hint: None,
+            smime: None,
         };
         let json = to_json(&output).expect("serialize read output");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -2467,6 +2980,52 @@ mod tests {
         assert_eq!(value["truncated"], true);
         assert_eq!(value["fetch_warning"], "truncated body");
         assert_eq!(value["id"], 4);
+        // 无 S/MIME 时 smime 保持消息原值（null），旧 JSON 语义兼容。
+        assert_eq!(value["smime"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn read_output_json_includes_smime_result_and_smime_show_shape() {
+        let message = sample_stored_message(4);
+        let smime = SmimeResult {
+            kind: SmimeKind::Encrypted,
+            status: SmimeStatus::Decrypted,
+            signer: None,
+            body_text: Some("Decrypted body".to_string()),
+            warning: Some("certificate chain was not verified".to_string()),
+            error: None,
+        };
+        let output = ReadOutput {
+            message: &message,
+            fetched: false,
+            truncated: false,
+            fetch_warning: None,
+            smime_hint: Some("S/MIME encrypted message"),
+            smime: Some(&smime),
+        };
+        let value: serde_json::Value = serde_json::from_str(&to_json(&output).unwrap()).unwrap();
+        assert_eq!(value["id"], 4);
+        assert_eq!(value["smime"]["kind"], "encrypted");
+        assert_eq!(value["smime"]["status"], "decrypted");
+        assert_eq!(value["smime"]["body_text"], "Decrypted body");
+        assert_eq!(
+            value["smime"]["warning"],
+            "certificate chain was not verified"
+        );
+
+        let show = SmimeShowOutput {
+            message: SmimeMessageSummary::from_message(&message),
+            smime: &smime,
+            fetched: true,
+            fetch_warning: Some("body fetch warning"),
+        };
+        let value: serde_json::Value = serde_json::from_str(&to_json(&show).unwrap()).unwrap();
+        assert_eq!(value["message"]["id"], 4);
+        assert_eq!(value["message"]["server_id"], "1:msg4");
+        assert_eq!(value["message"]["body_state"], "full");
+        assert_eq!(value["smime"]["status"], "decrypted");
+        assert_eq!(value["fetched"], true);
+        assert_eq!(value["fetch_warning"], "body fetch warning");
     }
 
     #[test]
@@ -2615,6 +3174,7 @@ mod tests {
                 device_type: "eascli".to_string(),
             }),
             sync: SyncConfig::default(),
+            smime: config::SmimeConfig::default(),
         };
         config::save(&config, &path).expect("save test config");
         path

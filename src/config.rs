@@ -16,6 +16,8 @@ pub const DEFAULT_CONFIG_RELATIVE_PATH: &str = ".config/eas-cli/config.toml";
 pub const DEFAULT_DEVICE_TYPE: &str = "eascli";
 /// `device_id` 最大长度（EAS 要求 ≤ 32 个字母数字字符）。
 pub const MAX_DEVICE_ID_LEN: usize = 32;
+/// 默认读取 PKCS#12 密码的环境变量名（密码绝不出现在 config / DB / 日志 / argv）。
+pub const DEFAULT_PFX_PASSWORD_ENV: &str = "EAS_PFX_PASSWORD";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
@@ -23,6 +25,42 @@ pub struct AppConfig {
     pub account: Option<AccountConfig>,
     #[serde(default)]
     pub sync: SyncConfig,
+    #[serde(default, skip_serializing_if = "SmimeConfig::is_default")]
+    pub smime: SmimeConfig,
+}
+
+/// S/MIME 收信配置（DESIGN.md §5.2 / §8.1）。
+///
+/// - `pfx_path`：PKCS#12 身份文件路径；设置后优先用 `openssl` 本地解密/验签（避免钥匙串弹窗）。
+///   路径按原样使用（不展开 `~`；相对路径相对于当前工作目录）。
+/// - `pfx_password_env`：从哪个环境变量读取 p12 密码（默认 `EAS_PFX_PASSWORD`）。
+///   密码仅通过子进程环境传递（`-passin env:VAR`），绝不写入 config/DB/日志/命令行。
+/// - `ca_file`：可选信任链 PEM；设置后验签校验证书链，未设置则用 `-noverify` 并标注未校验证书链。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SmimeConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pfx_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pfx_password_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+}
+
+impl SmimeConfig {
+    /// 配置的 `pfx_path` / `ca_file` 是否都未设置（用于序列化时省略空 `[smime]` 段）。
+    pub fn is_default(&self) -> bool {
+        self.pfx_path.is_none() && self.pfx_password_env.is_none() && self.ca_file.is_none()
+    }
+
+    /// 实际用于读取 p12 密码的环境变量名（空值回退默认 `EAS_PFX_PASSWORD`）。
+    pub fn effective_pfx_password_env(&self) -> &str {
+        self.pfx_password_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(DEFAULT_PFX_PASSWORD_ENV)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -320,6 +358,7 @@ mod tests {
                 device_type: DEFAULT_DEVICE_TYPE.to_string(),
             }),
             sync: SyncConfig::default(),
+            smime: SmimeConfig::default(),
         }
     }
 
@@ -507,5 +546,87 @@ window_size = 10
             resolve_config_path(Some(&explicit)).unwrap(),
             PathBuf::from("/tmp/custom.toml")
         );
+    }
+
+    #[test]
+    fn missing_smime_section_uses_defaults_and_preserves_old_configs() {
+        let old = r#"
+[account]
+email = "alice@example.com"
+server = "mail.example.com"
+device_id = "eascli-3f9a2c1d"
+device_type = "eascli"
+"#;
+        let config = parse(old).expect("parse old config");
+        assert_eq!(config.smime, SmimeConfig::default());
+        assert!(config.smime.pfx_path.is_none());
+        assert!(config.smime.pfx_password_env.is_none());
+        assert!(config.smime.ca_file.is_none());
+        assert_eq!(
+            config.smime.effective_pfx_password_env(),
+            DEFAULT_PFX_PASSWORD_ENV
+        );
+
+        // 默认 `[smime]` 序列化时省略，不改变旧配置文件形态。
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(!text.contains("[smime]"), "text={text}");
+    }
+
+    #[test]
+    fn smime_section_roundtrips_and_handles_empty_and_unknown_fields() {
+        let empty = parse("[smime]\n").expect("parse empty smime");
+        assert_eq!(empty.smime, SmimeConfig::default());
+
+        let with_unknown = parse(
+            r#"
+[smime]
+pfx_path = "/tmp/test-id.p12"
+pfx_password_env = "MY_PFX_PW"
+ca_file = "/tmp/ca.pem"
+future_option = "ignored"
+"#,
+        )
+        .expect("parse smime with unknown field");
+        assert_eq!(
+            with_unknown.smime.pfx_path,
+            Some(PathBuf::from("/tmp/test-id.p12"))
+        );
+        assert_eq!(
+            with_unknown.smime.pfx_password_env.as_deref(),
+            Some("MY_PFX_PW")
+        );
+        assert_eq!(
+            with_unknown.smime.ca_file,
+            Some(PathBuf::from("/tmp/ca.pem"))
+        );
+
+        let path = temp_path("smime_roundtrip");
+        save(&with_unknown, &path).expect("save smime config");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[smime]"));
+        assert!(text.contains("pfx_path"));
+        // 配置里只出现环境变量名，不出现密码值字段。
+        assert!(text.contains("MY_PFX_PW"));
+        assert!(!text.contains("passphrase"));
+        let loaded = load(&path).expect("load smime config");
+        assert_eq!(loaded, with_unknown);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn smime_empty_pfx_env_falls_back_to_default() {
+        let config = SmimeConfig {
+            pfx_password_env: Some("   ".to_string()),
+            ..SmimeConfig::default()
+        };
+        assert_eq!(
+            config.effective_pfx_password_env(),
+            DEFAULT_PFX_PASSWORD_ENV
+        );
+        let config = SmimeConfig {
+            pfx_password_env: Some("CUSTOM".to_string()),
+            ..SmimeConfig::default()
+        };
+        assert_eq!(config.effective_pfx_password_env(), "CUSTOM");
     }
 }

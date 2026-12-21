@@ -1,1 +1,3610 @@
-//! S/MIME 检测、解密/验签、签名、加密（P8 实现）。
+//! S/MIME 收信：检测、解密、验签与 MIME 解析（P8a）。
+//!
+//! 后端：
+//! - 配置了 `[smime] pfx_path` 时优先用 `openssl`（PKCS#12 提取临时密钥/证书 + `openssl cms -decrypt`），
+//!   不触碰钥匙串、不弹窗。p12 密码只从环境变量读取，并通过子进程 env + `-passin env:VAR` 传递，
+//!   绝不写入 argv / 日志 / 错误信息。
+//! - 否则用 macOS 自带 `security cms -D -i <file>`（使用登录钥匙串里的 S/MIME 身份）。
+//! - 解密结果若内层是 PKCS#7 signedData 或 `multipart/signed`，继续用 `openssl cms -verify` 验签；
+//!   未配置 `[smime] ca_file` 时使用 `-noverify` 并标注「未校验证书链」。
+//!
+//! 所有子进程调用通过 [`CommandRunner`] 抽象，便于离线单测（mock runner）。
+//! 临时文件均位于 0700 临时目录、文件权限 0600，离开作用域自动清理。
+
+#![allow(dead_code)]
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use serde::Serialize;
+
+use crate::config::SmimeConfig;
+use crate::error::{Error, Result};
+use crate::store::{StoredAttachment, StoredMessage};
+
+/// openssl 命令超时。
+pub const OPENSSL_TIMEOUT: Duration = Duration::from_secs(30);
+/// `security cms` 可能触发钥匙串授权弹窗，给更长的等待时间。
+pub const SECURITY_TIMEOUT: Duration = Duration::from_secs(90);
+
+const MAX_MIME_DEPTH: usize = 16;
+const DIAGNOSTIC_MAX_CHARS: usize = 400;
+
+// ---------------------------------------------------------------------------
+// 输出模型
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmimeKind {
+    Encrypted,
+    Signed,
+}
+
+impl SmimeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Encrypted => "encrypted",
+            Self::Signed => "signed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "encrypted" | "enveloped" | "enveloped-data" => Some(Self::Encrypted),
+            "signed" | "signed-data" => Some(Self::Signed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmimeStatus {
+    DecryptedAndVerified,
+    Decrypted,
+    Verified,
+    VerificationFailed,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SignerInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+impl SignerInfo {
+    pub fn is_empty(&self) -> bool {
+        self.subject.is_none() && self.issuer.is_none() && self.email.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SmimeResult {
+    pub kind: SmimeKind,
+    pub status: SmimeStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer: Option<SignerInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SmimeResult {
+    pub fn error_result(kind: SmimeKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            status: SmimeStatus::Unverified,
+            signer: None,
+            body_text: None,
+            warning: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmimeBackend {
+    OpensslPfx,
+    SecurityCms,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecryptedSmime {
+    pub bytes: Vec<u8>,
+    pub backend: SmimeBackend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmimeVerifyStatus {
+    Valid,
+    Invalid,
+    Unverified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyOutcome {
+    pub status: SmimeVerifyStatus,
+    pub signer: Option<SignerInfo>,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+}
+
+impl VerifyOutcome {
+    fn error(status: SmimeVerifyStatus, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            signer: None,
+            warning: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+/// 解密后内容（可能是内层 signedData、multipart/signed 或普通 MIME）的检查结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedPayload {
+    pub body_text: Option<String>,
+    pub verify: Option<VerifyOutcome>,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 检测
+// ---------------------------------------------------------------------------
+
+fn name_basename(name: &str) -> &str {
+    name.trim().rsplit(['/', '\\']).next().unwrap_or("")
+}
+
+fn name_is_p7m(name: &str) -> bool {
+    let basename = name_basename(name).to_lowercase();
+    basename == "smime.p7m" || basename.ends_with(".p7m")
+}
+
+fn name_is_p7s(name: &str) -> bool {
+    let basename = name_basename(name).to_lowercase();
+    basename == "smime.p7s" || basename.ends_with(".p7s")
+}
+
+/// 根据 `smime` 字段与附件名（display_name / file_reference）判断 S/MIME 类型。
+///
+/// 加密优先于签名（加密邮件内层可能还带签名）。
+pub fn detect_kind_from_names<'a>(
+    smime_field: Option<&str>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<SmimeKind> {
+    let mut encrypted = smime_field
+        .and_then(SmimeKind::parse)
+        .is_some_and(|kind| kind == SmimeKind::Encrypted);
+    let mut signed = smime_field
+        .and_then(SmimeKind::parse)
+        .is_some_and(|kind| kind == SmimeKind::Signed);
+    for name in names {
+        if name_is_p7m(name) {
+            encrypted = true;
+        } else if name_is_p7s(name) {
+            signed = true;
+        }
+    }
+    if encrypted {
+        Some(SmimeKind::Encrypted)
+    } else if signed {
+        Some(SmimeKind::Signed)
+    } else {
+        None
+    }
+}
+
+/// 检测一条已缓存消息是否为 S/MIME（加密/签名）。
+pub fn detect_smime(message: &StoredMessage) -> Option<SmimeKind> {
+    let names = message.attachments.iter().flat_map(|attachment| {
+        [
+            attachment.display_name.as_deref(),
+            Some(attachment.file_reference.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+    });
+    detect_kind_from_names(message.smime.as_deref(), names)
+}
+
+/// 按类型查找对应的 S/MIME 附件（`smime.p7m` 或 `smime.p7s`）。
+pub fn find_smime_attachment(
+    message: &StoredMessage,
+    kind: SmimeKind,
+) -> Option<&StoredAttachment> {
+    message.attachments.iter().find(|attachment| {
+        let matched = [
+            attachment.display_name.as_deref(),
+            Some(attachment.file_reference.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|name| match kind {
+            SmimeKind::Encrypted => name_is_p7m(name),
+            SmimeKind::Signed => name_is_p7s(name),
+        });
+        matched
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 命令执行抽象
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub status: Option<i32>,
+    pub success: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl CommandOutput {
+    pub fn success(stdout: Vec<u8>) -> Self {
+        Self {
+            status: Some(0),
+            success: true,
+            stdout,
+            stderr: Vec::new(),
+        }
+    }
+
+    pub fn failure(code: i32, stderr: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: Some(code),
+            success: false,
+            stdout: Vec::new(),
+            stderr: stderr.into(),
+        }
+    }
+}
+
+pub trait CommandRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<CommandOutput>;
+}
+
+/// 真实系统命令执行器（带超时；超时杀子进程）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemRunner;
+
+impl CommandRunner for SystemRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<CommandOutput> {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .envs(
+                env.iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin.is_some() {
+            command.stdin(Stdio::piped());
+        } else {
+            command.stdin(Stdio::null());
+        }
+        let mut child = command.spawn().map_err(|err| {
+            // 不输出 args/env：其中可能含密码变量名或路径。
+            Error::Protocol(format!("failed to launch {program}: {err}"))
+        })?;
+
+        let stdin_handle = child.stdin.take();
+        let stdin_bytes = stdin.map(|bytes| bytes.to_vec());
+        let writer = thread::spawn(move || {
+            if let (Some(mut pipe), Some(bytes)) = (stdin_handle, stdin_bytes) {
+                let _ = pipe.write_all(&bytes);
+                let _ = pipe.flush();
+            }
+        });
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let stdout_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout_pipe.as_mut() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if started.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        // 读线程会在子进程被杀死、管道关闭后自行退出。
+                        return Err(Error::Protocol(format!(
+                            "command timed out after {}s: {program}",
+                            timeout.as_secs()
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::Protocol(format!(
+                        "failed to wait for {program}: {err}"
+                    )));
+                }
+            }
+        };
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        let _ = writer.join();
+        Ok(CommandOutput {
+            status: status.code(),
+            success: status.success(),
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// 脱敏诊断输出：替换敏感值、压平控制字符并截断。
+pub fn sanitize_diagnostic(bytes: &[u8], secrets: &[&str]) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    for secret in secrets {
+        if !secret.is_empty() {
+            text = text.replace(secret, "[REDACTED]");
+        }
+    }
+    let cleaned: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = collapsed.chars().take(DIAGNOSTIC_MAX_CHARS).collect();
+    if collapsed.chars().count() > DIAGNOSTIC_MAX_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 临时目录 / 文件（0700 / 0600，Drop 清理）
+// ---------------------------------------------------------------------------
+
+struct TempWorkspace {
+    dir: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(prefix: &str) -> Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let parent = std::env::temp_dir();
+        for _ in 0..32 {
+            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let random = random_hex(8);
+            let dir = parent.join(format!(
+                "eas-cli-{prefix}-{}-{nanos}-{counter}-{random}",
+                std::process::id()
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(
+                        |err| {
+                            Error::Io(std::io::Error::new(
+                                err.kind(),
+                                format!("failed to set permissions on {}: {err}", dir.display()),
+                            ))
+                        },
+                    )?;
+                    return Ok(Self { dir });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(Error::Io(std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed to create S/MIME temp directory in {}: {err}",
+                            parent.display()
+                        ),
+                    )))
+                }
+            }
+        }
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create a unique S/MIME temp directory",
+        )))
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn path_string(&self, name: &str) -> Result<String> {
+        path_to_string(&self.path(name), "temporary file")
+    }
+
+    fn write_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let path = self.dir.join(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        options.mode(0o600);
+        let mut file = options.open(&path).map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to create temp file {}: {err}", path.display()),
+            ))
+        })?;
+        file.write_all(bytes).map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to write temp file {}: {err}", path.display()),
+            ))
+        })?;
+        file.flush()?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        Ok(path)
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn path_to_string(path: &Path, label: &str) -> Result<String> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        Error::Config(format!(
+            "{label} path is not valid UTF-8: {}",
+            path.display()
+        ))
+    })
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut buf).is_ok() {
+            return buf.iter().map(|byte| format!("{byte:02x}")).collect();
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    hasher.write_u128(nanos);
+    hasher.write_u32(std::process::id());
+    format!("{:016x}", hasher.finish())
+}
+
+fn run_checked(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+    secrets: &[&str],
+    timeout: Duration,
+    context: &str,
+) -> Result<CommandOutput> {
+    let output = runner.run(program, args, env, None, timeout)?;
+    if output.success {
+        Ok(output)
+    } else {
+        let diag = sanitize_diagnostic(&output.stderr, secrets);
+        let detail = if diag.is_empty() {
+            match output.status {
+                Some(code) => format!("exit status {code}"),
+                None => "terminated by signal".to_string(),
+            }
+        } else {
+            diag
+        };
+        Err(Error::Protocol(format!("{context}: {detail}")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 解密后端
+// ---------------------------------------------------------------------------
+
+/// 解密 `smime.p7m`（DER PKCS#7 enveloped-data）。
+///
+/// 配置了 `pfx_path` 时从 `pfx_password_env`（默认 `EAS_PFX_PASSWORD`）读取 p12 密码并用 openssl；
+/// 未配置 `pfx_path` 时使用 `security cms -D -i <file>`（登录钥匙串身份）。
+pub fn decrypt_p7m_bytes(
+    p7m_der: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+) -> Result<DecryptedSmime> {
+    if config.pfx_path.is_none() {
+        return decrypt_with_security_cms(p7m_der, runner);
+    }
+    let env_name = config.effective_pfx_password_env();
+    let password = match std::env::var(env_name) {
+        Ok(value) if !value.is_empty() => value,
+        Ok(_) => {
+            return Err(Error::Config(format!(
+                "[smime] pfx_path is configured but environment variable {env_name} is empty; \
+                 export {env_name} or unset pfx_path to use the macOS keychain (security cms)"
+            )))
+        }
+        Err(std::env::VarError::NotPresent) => {
+            return Err(Error::Config(format!(
+                "[smime] pfx_path is configured but environment variable {env_name} is not set; \
+                 export {env_name} or unset pfx_path to use the macOS keychain (security cms)"
+            )))
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(Error::Config(format!(
+                "environment variable {env_name} is not valid UTF-8"
+            )))
+        }
+    };
+    decrypt_p7m_bytes_with_password(p7m_der, config, Some(&password), runner)
+}
+
+/// 显式传入 p12 密码的解密入口（测试用；行为同 [`decrypt_p7m_bytes`]）。
+pub fn decrypt_p7m_bytes_with_password(
+    p7m_der: &[u8],
+    config: &SmimeConfig,
+    password: Option<&str>,
+    runner: &dyn CommandRunner,
+) -> Result<DecryptedSmime> {
+    if p7m_der.is_empty() {
+        return Err(Error::InvalidInput(
+            "S/MIME encrypted payload is empty".to_string(),
+        ));
+    }
+    match &config.pfx_path {
+        Some(pfx_path) => {
+            let password = password.ok_or_else(|| {
+                Error::Config(format!(
+                    "[smime] pfx_path is configured but environment variable {} is not set",
+                    config.effective_pfx_password_env()
+                ))
+            })?;
+            decrypt_with_openssl_pfx(p7m_der, pfx_path, config, password, runner)
+        }
+        None => decrypt_with_security_cms(p7m_der, runner),
+    }
+}
+
+fn run_pkcs12_with_legacy_fallback(
+    runner: &dyn CommandRunner,
+    args: &[String],
+    env: &[(String, String)],
+    secrets: &[&str],
+    timeout: Duration,
+    context: &str,
+) -> Result<()> {
+    match run_checked(runner, "openssl", args, env, secrets, timeout, context) {
+        Ok(_) => Ok(()),
+        Err(first_err) => {
+            let mut legacy_args = args.to_vec();
+            legacy_args.insert(1, "-legacy".to_string());
+            match run_checked(
+                runner,
+                "openssl",
+                &legacy_args,
+                env,
+                secrets,
+                timeout,
+                context,
+            ) {
+                Ok(_) => Ok(()),
+                Err(legacy_err) => Err(Error::Protocol(format!(
+                    "{first_err}; retry with -legacy also failed: {legacy_err}"
+                ))),
+            }
+        }
+    }
+}
+
+fn decrypt_with_openssl_pfx(
+    p7m_der: &[u8],
+    pfx_path: &Path,
+    config: &SmimeConfig,
+    password: &str,
+    runner: &dyn CommandRunner,
+) -> Result<DecryptedSmime> {
+    if !pfx_path.is_file() {
+        return Err(Error::Config(format!(
+            "S/MIME pfx file not found: {}",
+            pfx_path.display()
+        )));
+    }
+    let pfx_str = path_to_string(pfx_path, "pfx")?;
+    let env_name = config.effective_pfx_password_env().to_string();
+    if env_name.is_empty() {
+        return Err(Error::Config(
+            "[smime] pfx_password_env must not be empty".to_string(),
+        ));
+    }
+    let workspace = TempWorkspace::new("smime-decrypt")?;
+    let p7m_path = workspace.write_file("input.p7m", p7m_der)?;
+    let p7m_str = path_to_string(&p7m_path, "p7m")?;
+    let key_path = workspace.path("key.pem");
+    let key_str = path_to_string(&key_path, "key")?;
+    let cert_path = workspace.path("cert.pem");
+    let cert_str = path_to_string(&cert_path, "cert")?;
+    let out_path = workspace.path("decrypted.bin");
+    let out_str = path_to_string(&out_path, "output")?;
+
+    let env = vec![(env_name.clone(), password.to_string())];
+    let passin = format!("env:{env_name}");
+    let secrets = [password];
+
+    let key_args = vec![
+        "pkcs12".to_string(),
+        "-in".to_string(),
+        pfx_str.clone(),
+        "-nocerts".to_string(),
+        "-nodes".to_string(),
+        "-passin".to_string(),
+        passin.clone(),
+        "-out".to_string(),
+        key_str.clone(),
+    ];
+    run_pkcs12_with_legacy_fallback(
+        runner,
+        &key_args,
+        &env,
+        &secrets,
+        OPENSSL_TIMEOUT,
+        "openssl pkcs12 private key extraction failed",
+    )?;
+    tighten_file_permissions(&key_path)?;
+    ensure_non_empty_file(&key_path, "private key")?;
+
+    let cert_args = vec![
+        "pkcs12".to_string(),
+        "-in".to_string(),
+        pfx_str,
+        "-nokeys".to_string(),
+        "-clcerts".to_string(),
+        "-passin".to_string(),
+        passin,
+        "-out".to_string(),
+        cert_str.clone(),
+    ];
+    run_pkcs12_with_legacy_fallback(
+        runner,
+        &cert_args,
+        &env,
+        &secrets,
+        OPENSSL_TIMEOUT,
+        "openssl pkcs12 certificate extraction failed",
+    )?;
+    tighten_file_permissions(&cert_path)?;
+    ensure_non_empty_file(
+        &cert_path,
+        "signer certificate (does the pfx contain a client certificate?)",
+    )?;
+
+    let decrypt_args = vec![
+        "cms".to_string(),
+        "-decrypt".to_string(),
+        "-binary".to_string(),
+        "-inform".to_string(),
+        "DER".to_string(),
+        "-in".to_string(),
+        p7m_str,
+        "-inkey".to_string(),
+        key_str,
+        "-recip".to_string(),
+        cert_str,
+        "-out".to_string(),
+        out_str,
+    ];
+    run_checked(
+        runner,
+        "openssl",
+        &decrypt_args,
+        &[],
+        &secrets,
+        OPENSSL_TIMEOUT,
+        "openssl cms decrypt failed",
+    )?;
+    tighten_file_permissions(&out_path)?;
+
+    let bytes = fs::read(&out_path).map_err(|err| {
+        Error::Protocol(format!(
+            "openssl cms decrypt reported success but output is missing: {err}"
+        ))
+    })?;
+    Ok(DecryptedSmime {
+        bytes,
+        backend: SmimeBackend::OpensslPfx,
+    })
+}
+
+fn tighten_file_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to tighten permissions on {}: {err}", path.display()),
+        ))
+    })
+}
+
+fn ensure_non_empty_file(path: &Path, label: &str) -> Result<()> {
+    let len = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if len == 0 {
+        return Err(Error::Protocol(format!(
+            "openssl produced an empty {label} during S/MIME decryption"
+        )));
+    }
+    Ok(())
+}
+
+fn decrypt_with_security_cms(p7m_der: &[u8], runner: &dyn CommandRunner) -> Result<DecryptedSmime> {
+    let workspace = TempWorkspace::new("smime-decrypt")?;
+    let p7m_path = workspace.write_file("input.p7m", p7m_der)?;
+    let p7m_str = path_to_string(&p7m_path, "p7m")?;
+    let args = vec![
+        "cms".to_string(),
+        "-D".to_string(),
+        "-i".to_string(),
+        p7m_str,
+    ];
+    let output = runner.run("security", &args, &[], None, SECURITY_TIMEOUT)?;
+    if !output.success {
+        let diag = sanitize_diagnostic(&output.stderr, &[]);
+        let detail = if diag.is_empty() {
+            match output.status {
+                Some(code) => format!("exit status {code}"),
+                None => "terminated by signal".to_string(),
+            }
+        } else {
+            diag
+        };
+        return Err(Error::Protocol(format!(
+            "security cms failed: {detail}; unlock the macOS keychain and allow access, \
+             or configure [smime] pfx_path and {} to decrypt without keychain prompts",
+            crate::config::DEFAULT_PFX_PASSWORD_ENV
+        )));
+    }
+    if output.stdout.is_empty() {
+        return Err(Error::Protocol(
+            "security cms produced no output (empty decrypted payload)".to_string(),
+        ));
+    }
+    Ok(DecryptedSmime {
+        bytes: output.stdout,
+        backend: SmimeBackend::SecurityCms,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 验签
+// ---------------------------------------------------------------------------
+
+fn trust_arguments(
+    config: &SmimeConfig,
+) -> std::result::Result<(Vec<String>, Option<String>), String> {
+    match &config.ca_file {
+        Some(ca_file) => {
+            if !ca_file.is_file() {
+                return Err(format!("[smime] ca_file not found: {}", ca_file.display()));
+            }
+            let ca_str = ca_file.to_str().ok_or_else(|| {
+                format!(
+                    "[smime] ca_file path is not valid UTF-8: {}",
+                    ca_file.display()
+                )
+            })?;
+            Ok((
+                vec![
+                    "-CAfile".to_string(),
+                    ca_str.to_string(),
+                    "-purpose".to_string(),
+                    "smimesign".to_string(),
+                ],
+                None,
+            ))
+        }
+        None => Ok((
+            vec!["-noverify".to_string()],
+            Some("certificate chain was not verified (no [smime] ca_file configured)".to_string()),
+        )),
+    }
+}
+
+fn signer_info_from_parts(subject: Option<String>, issuer: Option<String>) -> Option<SignerInfo> {
+    let subject = subject.filter(|value| !value.is_empty());
+    let issuer = issuer.filter(|value| !value.is_empty());
+    if subject.is_none() && issuer.is_none() {
+        return None;
+    }
+    let email = subject.as_deref().and_then(extract_email_from_dn);
+    Some(SignerInfo {
+        subject,
+        issuer,
+        email,
+    })
+}
+
+fn parse_pkcs7_certs(text: &str) -> Vec<SignerInfo> {
+    let mut certs: Vec<(Option<String>, Option<String>)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = strip_prefix_ignore_case(line, "subject=") {
+            let value = rest.trim();
+            let value = (!value.is_empty()).then(|| value.to_string());
+            match certs.last_mut() {
+                Some(last) if last.0.is_none() => last.0 = value,
+                _ => certs.push((value, None)),
+            }
+        } else if let Some(rest) = strip_prefix_ignore_case(line, "issuer=") {
+            let value = rest.trim();
+            let value = (!value.is_empty()).then(|| value.to_string());
+            match certs.last_mut() {
+                Some(last) if last.1.is_none() => last.1 = value,
+                _ => certs.push((None, value)),
+            }
+        }
+    }
+    certs
+        .into_iter()
+        .filter_map(|(subject, issuer)| signer_info_from_parts(subject, issuer))
+        .collect()
+}
+
+fn signer_info_from_text(text: &str) -> Option<SignerInfo> {
+    parse_pkcs7_certs(text).into_iter().next()
+}
+
+fn leading_indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+fn cmsout_field_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    strip_prefix_ignore_case(line.trim(), name).map(str::trim)
+}
+
+fn normalize_serial(serial: &str) -> String {
+    serial
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .to_ascii_uppercase()
+}
+
+fn normalize_dn_key(dn: &str) -> String {
+    dn.trim().to_ascii_lowercase()
+}
+
+fn parse_cmsout_certificates(text: &str) -> Vec<(String, String, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut certs = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.trim() != "d.certificate:" {
+            index += 1;
+            continue;
+        }
+        let base_indent = leading_indent(line);
+        let mut serial: Option<String> = None;
+        let mut issuer: Option<String> = None;
+        let mut subject: Option<String> = None;
+        let mut next = index + 1;
+        while next < lines.len() {
+            let current = lines[next];
+            let trimmed = current.trim();
+            if !trimmed.is_empty() && leading_indent(current) <= base_indent {
+                break;
+            }
+            if serial.is_none() {
+                if let Some(value) = cmsout_field_value(trimmed, "serialNumber:") {
+                    if !value.is_empty() {
+                        serial = Some(value.to_string());
+                    }
+                }
+            }
+            if issuer.is_none() {
+                if let Some(value) = cmsout_field_value(trimmed, "issuer:") {
+                    if !value.is_empty() {
+                        issuer = Some(value.to_string());
+                    }
+                }
+            }
+            if subject.is_none() {
+                if let Some(value) = cmsout_field_value(trimmed, "subject:") {
+                    if !value.is_empty() {
+                        subject = Some(value.to_string());
+                    }
+                }
+            }
+            next += 1;
+        }
+        if let (Some(serial), Some(issuer), Some(subject)) = (serial, issuer, subject) {
+            certs.push((serial, issuer, subject));
+        }
+        index = next;
+    }
+    certs
+}
+
+fn parse_cmsout_signer_identifier(text: &str) -> Option<(String, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed != "d.issuerAndSerialNumber:" && trimmed != "issuerAndSerialNumber:" {
+            continue;
+        }
+        let base_indent = leading_indent(line);
+        let mut issuer: Option<String> = None;
+        let mut serial: Option<String> = None;
+        for next in &lines[index + 1..] {
+            let next_trimmed = next.trim();
+            if next_trimmed.is_empty() {
+                continue;
+            }
+            if leading_indent(next) <= base_indent {
+                break;
+            }
+            if issuer.is_none() {
+                if let Some(value) = cmsout_field_value(next_trimmed, "issuer:") {
+                    if !value.is_empty() {
+                        issuer = Some(value.to_string());
+                    }
+                }
+            }
+            if serial.is_none() {
+                if let Some(value) = cmsout_field_value(next_trimmed, "serialNumber:") {
+                    if !value.is_empty() {
+                        serial = Some(value.to_string());
+                    }
+                }
+            }
+            if issuer.is_some() && serial.is_some() {
+                break;
+            }
+        }
+        if let (Some(issuer), Some(serial)) = (issuer, serial) {
+            return Some((issuer, serial));
+        }
+    }
+    None
+}
+
+fn select_signer_from_cmsout_text(text: &str) -> Option<SignerInfo> {
+    let (signer_issuer, signer_serial) = parse_cmsout_signer_identifier(text)?;
+    let certs = parse_cmsout_certificates(text);
+    let chosen = certs.into_iter().find(|(serial, issuer, _subject)| {
+        normalize_serial(serial) == normalize_serial(&signer_serial)
+            && normalize_dn_key(issuer) == normalize_dn_key(&signer_issuer)
+    })?;
+    let (_serial, issuer, subject) = chosen;
+    signer_info_from_parts(Some(subject), Some(issuer))
+}
+
+fn signer_info_via_cmsout(der_path: &str, runner: &dyn CommandRunner) -> Option<SignerInfo> {
+    let args = vec![
+        "cms".to_string(),
+        "-cmsout".to_string(),
+        "-print".to_string(),
+        "-inform".to_string(),
+        "DER".to_string(),
+        "-in".to_string(),
+        der_path.to_string(),
+    ];
+    let output = runner
+        .run("openssl", &args, &[], None, OPENSSL_TIMEOUT)
+        .ok()?;
+    if !output.success {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    select_signer_from_cmsout_text(&text)
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = text.split_at(prefix.len());
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+fn extract_email_from_dn(dn: &str) -> Option<String> {
+    for part in dn.split(',') {
+        if let Some((key, value)) = part.split_once('=') {
+            let key = key.trim().trim_start_matches('\\');
+            if key.eq_ignore_ascii_case("emailAddress")
+                || key.eq_ignore_ascii_case("email")
+                || key.eq_ignore_ascii_case("E")
+            {
+                let value = value.trim().trim_matches('"').trim();
+                if value.contains('@') && !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_signer_info(der: &[u8], runner: &dyn CommandRunner) -> Option<SignerInfo> {
+    let workspace = TempWorkspace::new("smime-signer").ok()?;
+    let der_path = workspace.write_file("sig.der", der).ok()?;
+    let der_str = der_path.to_str()?.to_string();
+    let args = vec![
+        "pkcs7".to_string(),
+        "-inform".to_string(),
+        "DER".to_string(),
+        "-in".to_string(),
+        der_str.clone(),
+        "-print_certs".to_string(),
+        "-noout".to_string(),
+    ];
+    let output = runner
+        .run("openssl", &args, &[], None, OPENSSL_TIMEOUT)
+        .ok()?;
+    if !output.success {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let certs = parse_pkcs7_certs(&text);
+    if certs.len() <= 1 {
+        return certs.into_iter().next();
+    }
+    if let Some(signer) = signer_info_via_cmsout(&der_str, runner) {
+        return Some(signer);
+    }
+    certs.into_iter().next()
+}
+
+/// DER ContentInfo 中 signedData 的 OID：1.2.840.113549.1.7.2。
+const DER_SIGNED_DATA_OID: [u8; 11] = [
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+];
+
+fn der_length(bytes: &[u8], offset: usize) -> Option<(usize, usize)> {
+    let first = *bytes.get(offset)?;
+    if first < 0x80 {
+        return Some((offset + 1, first as usize));
+    }
+    let count = (first & 0x7f) as usize;
+    if count == 0 || count > std::mem::size_of::<usize>() || offset + 1 + count > bytes.len() {
+        return None;
+    }
+    if bytes[offset + 1] == 0 {
+        return None;
+    }
+    let mut len = 0usize;
+    for byte in &bytes[offset + 1..offset + 1 + count] {
+        len = len.checked_mul(256)?.checked_add(*byte as usize)?;
+    }
+    // DER 要求最短长度编码：<128 必须用短形式。
+    if len < 0x80 {
+        return None;
+    }
+    Some((offset + 1 + count, len))
+}
+
+/// 判断解密后的字节是否是 DER 编码的 PKCS#7/CMS ContentInfo signedData。
+///
+/// 仅看首字节 `0x30` 会把以 ASCII `'0'` 开头的纯文本误判为 DER；
+/// 这里校验顶层 SEQUENCE 的长度、signedData OID 以及 `[0]` EXPLICIT 内容。
+fn is_der_signed_data(bytes: &[u8]) -> bool {
+    if bytes.first() != Some(&0x30) {
+        return false;
+    }
+    let Some((content_start, content_len)) = der_length(bytes, 1) else {
+        return false;
+    };
+    let Some(content_end) = content_start.checked_add(content_len) else {
+        return false;
+    };
+    if content_end != bytes.len() {
+        return false;
+    }
+    let content = &bytes[content_start..content_end];
+    let Some(rest) = content.strip_prefix(&DER_SIGNED_DATA_OID) else {
+        return false;
+    };
+    if rest.first() != Some(&0xa0) {
+        return false;
+    }
+    let Some((value_start, value_len)) = der_length(rest, 1) else {
+        return false;
+    };
+    let Some(value_end) = value_start.checked_add(value_len) else {
+        return false;
+    };
+    value_end == rest.len() && value_len > 0
+}
+
+fn normalize_der_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    if bytes.is_empty() {
+        return Err("signature data is empty".to_string());
+    }
+    if bytes.first() == Some(&0x30) {
+        return Ok(bytes.to_vec());
+    }
+    let cleaned: Vec<u8> = bytes
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Err("signature data is empty".to_string());
+    }
+    if cleaned.first() == Some(&0x30) {
+        return Ok(cleaned);
+    }
+    let text = String::from_utf8_lossy(&cleaned);
+    let decoded = decode_base64_loose(&text)
+        .map_err(|_| "signature data is not valid DER PKCS#7".to_string())?;
+    if decoded.first() == Some(&0x30) {
+        Ok(decoded)
+    } else {
+        Err("signature data is not DER PKCS#7".to_string())
+    }
+}
+
+/// 用候选原文（如本地正文原样、CRLF、LF 变体）验证 detached `smime.p7s`（DER）。
+///
+/// 不把失败/未验证标成 valid：
+/// - 任一候选验证通过 → `Valid`；
+/// - 提供了候选但全部失败 → `Invalid`；
+/// - 没有候选原文/输入畸形/配置错误 → `Unverified`。
+///
+/// 无论成功与否都会尽力从签名中提取签名者证书的 subject/issuer/email。
+pub fn verify_detached_p7s_candidates(
+    sig_der: &[u8],
+    candidates: &[Vec<u8>],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+) -> VerifyOutcome {
+    let der = match normalize_der_bytes(sig_der) {
+        Ok(der) => der,
+        Err(message) => return VerifyOutcome::error(SmimeVerifyStatus::Unverified, message),
+    };
+    let signer = extract_signer_info(&der, runner);
+
+    let workspace = match TempWorkspace::new("smime-verify") {
+        Ok(workspace) => workspace,
+        Err(err) => {
+            return VerifyOutcome {
+                signer,
+                ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+            }
+        }
+    };
+    let sig_path = match workspace.write_file("sig.der", &der) {
+        Ok(path) => path,
+        Err(err) => {
+            return VerifyOutcome {
+                signer,
+                ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+            }
+        }
+    };
+    let sig_str = match path_to_string(&sig_path, "signature") {
+        Ok(value) => value,
+        Err(err) => {
+            return VerifyOutcome {
+                signer,
+                ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+            }
+        }
+    };
+    let (trust_args, no_ca_warning) = match trust_arguments(config) {
+        Ok(args) => args,
+        Err(message) => {
+            return VerifyOutcome {
+                signer,
+                ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, message)
+            }
+        }
+    };
+
+    if candidates.is_empty() {
+        return VerifyOutcome {
+            status: SmimeVerifyStatus::Unverified,
+            signer,
+            warning: Some(
+                "original signed content is not available; detached signature was not verified"
+                    .to_string(),
+            ),
+            error: None,
+        };
+    }
+
+    let mut last_diagnostic = String::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let content_path = match workspace.write_file(&format!("content-{index}.bin"), candidate) {
+            Ok(path) => path,
+            Err(err) => {
+                return VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+                }
+            }
+        };
+        let content_str = match path_to_string(&content_path, "content") {
+            Ok(value) => value,
+            Err(err) => {
+                return VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+                }
+            }
+        };
+        let out_path = workspace.path(&format!("verified-{index}.out"));
+        let out_str = match path_to_string(&out_path, "verify output") {
+            Ok(value) => value,
+            Err(err) => {
+                return VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+                }
+            }
+        };
+        let mut args = vec![
+            "cms".to_string(),
+            "-verify".to_string(),
+            "-inform".to_string(),
+            "DER".to_string(),
+            "-in".to_string(),
+            sig_str.clone(),
+            "-content".to_string(),
+            content_str,
+            "-out".to_string(),
+            out_str,
+        ];
+        args.extend(trust_args.iter().cloned());
+        let output = match runner.run("openssl", &args, &[], None, OPENSSL_TIMEOUT) {
+            Ok(output) => output,
+            Err(err) => {
+                return VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+                }
+            }
+        };
+        if output.success {
+            let _ = tighten_file_permissions(&out_path);
+            return VerifyOutcome {
+                status: SmimeVerifyStatus::Valid,
+                signer,
+                warning: no_ca_warning,
+                error: None,
+            };
+        }
+        last_diagnostic = sanitize_diagnostic(&output.stderr, &[]);
+    }
+
+    let detail = if last_diagnostic.is_empty() {
+        "openssl cms -verify failed".to_string()
+    } else {
+        last_diagnostic
+    };
+    VerifyOutcome {
+        status: SmimeVerifyStatus::Invalid,
+        signer,
+        warning: None,
+        error: Some(format!("detached signature verification failed: {detail}")),
+    }
+}
+
+/// 用单个候选原文验证 detached `smime.p7s`（DER）；`None` 表示没有原文可验证。
+pub fn verify_detached_p7s(
+    sig_der: &[u8],
+    candidate_content: Option<&[u8]>,
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+) -> VerifyOutcome {
+    match candidate_content {
+        Some(content) => {
+            verify_detached_p7s_candidates(sig_der, &[content.to_vec()], config, runner)
+        }
+        None => verify_detached_p7s_candidates(sig_der, &[], config, runner),
+    }
+}
+
+struct OpaqueVerify {
+    outcome: VerifyOutcome,
+    content: Option<Vec<u8>>,
+}
+
+fn verify_opaque_signed_data(
+    der: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+) -> OpaqueVerify {
+    let signer = extract_signer_info(der, runner);
+    let workspace = match TempWorkspace::new("smime-opaque") {
+        Ok(workspace) => workspace,
+        Err(err) => {
+            return OpaqueVerify {
+                outcome: VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+                },
+                content: None,
+            }
+        }
+    };
+    let sig_path = match workspace.write_file("sig.der", der) {
+        Ok(path) => path,
+        Err(err) => {
+            return OpaqueVerify {
+                outcome: VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+                },
+                content: None,
+            }
+        }
+    };
+    let sig_str = match path_to_string(&sig_path, "signature") {
+        Ok(value) => value,
+        Err(err) => {
+            return OpaqueVerify {
+                outcome: VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+                },
+                content: None,
+            }
+        }
+    };
+
+    let has_ca = config.ca_file.is_some();
+    let (trust_args, no_ca_warning) = match trust_arguments(config) {
+        Ok(args) => args,
+        Err(message) => {
+            return OpaqueVerify {
+                outcome: VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, message)
+                },
+                content: None,
+            }
+        }
+    };
+
+    let run_verify = |out_name: &str,
+                      extra: &[String]|
+     -> std::result::Result<(bool, Option<Vec<u8>>, String), Error> {
+        let out_path = workspace.path(out_name);
+        let out_str = path_to_string(&out_path, "verify output")?;
+        let mut args = vec![
+            "cms".to_string(),
+            "-verify".to_string(),
+            "-inform".to_string(),
+            "DER".to_string(),
+            "-in".to_string(),
+            sig_str.clone(),
+            "-out".to_string(),
+            out_str,
+        ];
+        args.extend(extra.iter().cloned());
+        let output = runner.run("openssl", &args, &[], None, OPENSSL_TIMEOUT)?;
+        if output.success {
+            let _ = tighten_file_permissions(&out_path);
+            let content = fs::read(&out_path).ok();
+            Ok((true, content, String::new()))
+        } else {
+            Ok((false, None, sanitize_diagnostic(&output.stderr, &[])))
+        }
+    };
+
+    let primary = match run_verify("verified.out", &trust_args) {
+        Ok(result) => result,
+        Err(err) => {
+            return OpaqueVerify {
+                outcome: VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+                },
+                content: None,
+            }
+        }
+    };
+    if primary.0 {
+        return OpaqueVerify {
+            outcome: VerifyOutcome {
+                status: SmimeVerifyStatus::Valid,
+                signer,
+                warning: no_ca_warning,
+                error: None,
+            },
+            content: primary.1,
+        };
+    }
+
+    let primary_diag = if primary.2.is_empty() {
+        "openssl cms -verify failed".to_string()
+    } else {
+        primary.2
+    };
+
+    if has_ca {
+        // 证书链校验失败时用 -noverify 再试一次，以便仍能展示解密后的内层正文。
+        let noverify = vec!["-noverify".to_string()];
+        match run_verify("verified-noverify.out", &noverify) {
+            Ok((true, content, _)) => OpaqueVerify {
+                outcome: VerifyOutcome {
+                    status: SmimeVerifyStatus::Invalid,
+                    signer,
+                    warning: Some(
+                        "signed content extracted with -noverify; certificate chain verification failed"
+                            .to_string(),
+                    ),
+                    error: Some(format!(
+                        "certificate chain verification failed: {primary_diag}"
+                    )),
+                },
+                content,
+            },
+            Ok((false, _, fallback_diag)) => {
+                let detail = if fallback_diag.is_empty() {
+                    primary_diag
+                } else {
+                    format!("{primary_diag}; without chain verification: {fallback_diag}")
+                };
+                OpaqueVerify {
+                    outcome: VerifyOutcome {
+                        status: SmimeVerifyStatus::Invalid,
+                        signer,
+                        warning: None,
+                        error: Some(format!("signature verification failed: {detail}")),
+                    },
+                    content: None,
+                }
+            }
+            Err(err) => OpaqueVerify {
+                outcome: VerifyOutcome {
+                    signer,
+                    ..VerifyOutcome::error(SmimeVerifyStatus::Unverified, err.to_string())
+                },
+                content: None,
+            },
+        }
+    } else {
+        OpaqueVerify {
+            outcome: VerifyOutcome {
+                status: SmimeVerifyStatus::Invalid,
+                signer,
+                warning: None,
+                error: Some(format!("signature verification failed: {primary_diag}")),
+            },
+            content: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MIME 解析 / 解码
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MimeEntity {
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn split_header_body(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let crlf = find_bytes(bytes, b"\r\n\r\n").map(|index| (index, 4));
+    let lf = find_bytes(bytes, b"\n\n").map(|index| (index, 2));
+    let (index, sep_len) = match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some((&bytes[..index], &bytes[index + sep_len..]))
+}
+
+fn header_name(line: &str) -> Option<&str> {
+    let (name, _) = line.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn sniff_mime_headers(raw: &[u8]) -> bool {
+    if raw.iter().take(4096).any(|byte| *byte == 0) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(raw);
+    let mut first = true;
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if first {
+                return false;
+            }
+            continue;
+        }
+        let Some(name) = header_name(line) else {
+            if first {
+                return false;
+            }
+            continue;
+        };
+        first = false;
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-type"
+                | "mime-version"
+                | "content-transfer-encoding"
+                | "content-disposition"
+                | "content-id"
+                | "content-description"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 内容是否看起来像 MIME（头部块含 Content-Type / MIME-Version 等字段）。
+pub fn looks_like_mime(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let header_bytes = match split_header_body(bytes) {
+        Some((headers, _)) => headers,
+        None => bytes,
+    };
+    sniff_mime_headers(header_bytes)
+}
+
+fn parse_headers(raw: &[u8]) -> std::result::Result<Vec<(String, String)>, String> {
+    if raw.contains(&0) {
+        return Err("MIME headers contain a NUL byte".to_string());
+    }
+    let text = String::from_utf8_lossy(raw);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let Some((_, value)) = headers.last_mut() else {
+                return Err(format!(
+                    "MIME header continuation line without preceding header (line {})",
+                    index + 1
+                ));
+            };
+            let continuation = line.trim();
+            if !continuation.is_empty() {
+                if !value.is_empty() {
+                    value.push(' ');
+                }
+                value.push_str(continuation);
+            }
+        } else {
+            let Some(name) = header_name(line) else {
+                return Err(format!("malformed MIME header line {}", index + 1));
+            };
+            let (_, value) = line.split_once(':').unwrap_or((line, ""));
+            headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    Ok(headers)
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let lower = name.to_ascii_lowercase();
+    headers
+        .iter()
+        .find(|(key, _)| *key == lower)
+        .map(|(_, value)| value.as_str())
+}
+
+fn parse_entity(bytes: &[u8]) -> std::result::Result<MimeEntity, String> {
+    if looks_like_mime(bytes) {
+        let (header_bytes, body) = match split_header_body(bytes) {
+            Some((headers, body)) => (headers, body),
+            None => (bytes, &[][..]),
+        };
+        let headers = parse_headers(header_bytes)?;
+        Ok(MimeEntity {
+            headers,
+            body: body.to_vec(),
+        })
+    } else {
+        Ok(MimeEntity {
+            headers: Vec::new(),
+            body: bytes.to_vec(),
+        })
+    }
+}
+
+/// 解析 `Content-Type` 值：返回小写 mime 与参数表（参数名小写，去掉引号）。
+pub fn parse_content_type(value: &str) -> (String, Vec<(String, String)>) {
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(ch);
+            }
+            ';' if !in_quotes => {
+                segments.push(current.clone());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    segments.push(current);
+
+    let mime = segments
+        .first()
+        .map(|segment| segment.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut params = Vec::new();
+    for segment in segments.iter().skip(1) {
+        if let Some((key, value)) = segment.split_once('=') {
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+                unescape_quoted(&value[1..value.len() - 1])
+            } else {
+                value.to_string()
+            };
+            if !key.is_empty() {
+                params.push((key, value));
+            }
+        }
+    }
+    (mime, params)
+}
+
+fn unescape_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn param_value<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let lower = name.to_ascii_lowercase();
+    params
+        .iter()
+        .find(|(key, _)| *key == lower)
+        .map(|(_, value)| value.as_str())
+}
+
+fn decode_base64_loose(text: &str) -> std::result::Result<Vec<u8>, String> {
+    let cleaned: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let engine = base64::engine::general_purpose::STANDARD;
+    match engine.decode(cleaned.as_bytes()) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(cleaned.trim_end_matches('=').as_bytes())
+            .map_err(|err| format!("invalid base64: {err}")),
+    }
+}
+
+fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        let byte = input[index];
+        if byte == b'=' {
+            // 软换行：=\r\n 或 =\n
+            if index + 1 < input.len() && input[index + 1] == b'\n' {
+                index += 2;
+                continue;
+            }
+            if index + 2 < input.len() && input[index + 1] == b'\r' && input[index + 2] == b'\n' {
+                index += 3;
+                continue;
+            }
+            if index + 2 < input.len() {
+                if let (Some(high), Some(low)) =
+                    (hex_value(input[index + 1]), hex_value(input[index + 2]))
+                {
+                    out.push((high << 4) | low);
+                    index += 3;
+                    continue;
+                }
+            }
+            out.push(byte);
+            index += 1;
+        } else {
+            out.push(byte);
+            index += 1;
+        }
+    }
+    out
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_cte(body: &[u8], encoding: Option<&str>) -> std::result::Result<Vec<u8>, String> {
+    let encoding = encoding
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match encoding.as_str() {
+        "" | "7bit" | "8bit" | "binary" => Ok(body.to_vec()),
+        "base64" => {
+            let text = String::from_utf8_lossy(body);
+            decode_base64_loose(&text)
+        }
+        "quoted-printable" => Ok(decode_quoted_printable(body)),
+        other => Err(format!("unsupported Content-Transfer-Encoding: {other}")),
+    }
+}
+
+fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
+    let charset = charset
+        .map(|value| value.trim().trim_matches('"').to_ascii_lowercase())
+        .unwrap_or_default();
+    match charset.as_str() {
+        "iso-8859-1" | "latin1" | "latin-1" | "iso8859-1" => {
+            bytes.iter().map(|byte| *byte as char).collect()
+        }
+        "windows-1252" | "cp1252" => bytes
+            .iter()
+            .map(|byte| match byte {
+                0x80 => '\u{20AC}',
+                0x91 => '\u{2018}',
+                0x92 => '\u{2019}',
+                0x93 => '\u{201C}',
+                0x94 => '\u{201D}',
+                0x95 => '\u{2022}',
+                0x96 => '\u{2013}',
+                0x97 => '\u{2014}',
+                other => *other as char,
+            })
+            .collect(),
+        // utf-8 / us-ascii / 未知 charset：lossy 解码，不 panic。
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// 极简 HTML 去标签（保留基本换行与常见实体），保证不丢正文、不 panic。
+pub fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut tag = String::new();
+    for ch in html.chars() {
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let lower = tag.trim().to_ascii_lowercase();
+                if lower.starts_with("br")
+                    || lower.starts_with("/p")
+                    || lower.starts_with("/div")
+                    || lower.starts_with("/tr")
+                    || lower.starts_with("/li")
+                    || lower.starts_with("hr")
+                {
+                    out.push('\n');
+                }
+                tag.clear();
+            } else {
+                tag.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+            tag.clear();
+        } else {
+            out.push(ch);
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn strip_one_line_ending(bytes: &mut Vec<u8>) {
+    if bytes.ends_with(b"\r\n") {
+        bytes.truncate(bytes.len() - 2);
+    } else if bytes.ends_with(b"\n") {
+        bytes.truncate(bytes.len() - 1);
+    }
+}
+
+fn trim_ascii_ws_end(mut line: &[u8]) -> &[u8] {
+    while matches!(line.last(), Some(b' ' | b'\t' | b'\r')) {
+        line = &line[..line.len() - 1];
+    }
+    line
+}
+
+fn line_slice(body: &[u8], start: usize) -> (&[u8], usize) {
+    let end = body[start..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|offset| start + offset)
+        .unwrap_or(body.len());
+    let next = if end < body.len() { end + 1 } else { end };
+    let mut line = &body[start..end];
+    if line.ends_with(b"\r") {
+        line = &line[..line.len() - 1];
+    }
+    (line, next)
+}
+
+/// 按 boundary 拆分 multipart body；缺少边界或未闭合返回错误（不 panic）。
+fn split_multipart(body: &[u8], boundary: &str) -> std::result::Result<Vec<Vec<u8>>, String> {
+    if boundary.is_empty() {
+        return Err("multipart boundary is empty".to_string());
+    }
+    let delimiter = format!("--{boundary}");
+    let closing = format!("--{boundary}--");
+    let delimiter_bytes = delimiter.as_bytes();
+    let closing_bytes = closing.as_bytes();
+
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    let mut found = false;
+    let mut closed = false;
+    let mut pos = 0;
+    while pos < body.len() {
+        let (line, next) = line_slice(body, pos);
+        let trimmed_line = trim_ascii_ws_end(line);
+        if trimmed_line == delimiter_bytes {
+            found = true;
+            if let Some(mut part) = current.take() {
+                strip_one_line_ending(&mut part);
+                parts.push(part);
+            }
+            current = Some(Vec::new());
+            pos = next;
+            continue;
+        }
+        if trimmed_line == closing_bytes {
+            found = true;
+            closed = true;
+            if let Some(mut part) = current.take() {
+                strip_one_line_ending(&mut part);
+                parts.push(part);
+            }
+            break;
+        }
+        if let Some(part) = current.as_mut() {
+            part.extend_from_slice(&body[pos..next]);
+        }
+        pos = next;
+    }
+    if !found {
+        return Err(format!("multipart boundary --{boundary} not found"));
+    }
+    if !closed && current.is_some() {
+        return Err(format!("multipart closing boundary --{boundary}-- missing"));
+    }
+    Ok(parts)
+}
+
+fn decode_body_text(entity: &MimeEntity) -> std::result::Result<String, String> {
+    let content_type = header_value(&entity.headers, "content-type").unwrap_or("text/plain");
+    let (_, params) = parse_content_type(content_type);
+    let charset = param_value(&params, "charset");
+    let encoding = header_value(&entity.headers, "content-transfer-encoding");
+    let decoded = decode_cte(&entity.body, encoding)?;
+    Ok(decode_charset(&decoded, charset))
+}
+
+fn extract_entity_text(
+    entity: &MimeEntity,
+    depth: usize,
+) -> std::result::Result<Option<String>, String> {
+    if depth > MAX_MIME_DEPTH {
+        return Err("MIME nesting too deep".to_string());
+    }
+    let content_type = header_value(&entity.headers, "content-type").unwrap_or("text/plain");
+    let (mime, params) = parse_content_type(content_type);
+    if mime.starts_with("multipart/") {
+        let boundary = param_value(&params, "boundary")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("multipart entity ({mime}) missing boundary parameter"))?;
+        let raw_parts = split_multipart(&entity.body, boundary)?;
+        let mut parts = Vec::with_capacity(raw_parts.len());
+        for raw in raw_parts {
+            parts.push(parse_entity(&raw)?);
+        }
+        let subtype = mime.trim_start_matches("multipart/");
+        let child_type = |part: &MimeEntity| -> String {
+            let value = header_value(&part.headers, "content-type").unwrap_or("text/plain");
+            parse_content_type(value).0
+        };
+        let is_signature_part = |part: &MimeEntity| -> bool {
+            matches!(
+                child_type(part).as_str(),
+                "application/pkcs7-signature"
+                    | "application/x-pkcs7-signature"
+                    | "application/pkcs7-mime"
+                    | "application/x-pkcs7-mime"
+            )
+        };
+        if subtype == "alternative" {
+            for part in &parts {
+                if child_type(part) == "text/plain" {
+                    let text = decode_body_text(part)?;
+                    if !text.is_empty() {
+                        return Ok(Some(text));
+                    }
+                }
+            }
+            for part in &parts {
+                if child_type(part) == "text/html" {
+                    let text = html_to_text(&decode_body_text(part)?);
+                    if !text.is_empty() {
+                        return Ok(Some(text));
+                    }
+                }
+            }
+        }
+        let mut fallback: Option<String> = None;
+        for part in &parts {
+            if is_signature_part(part) {
+                continue;
+            }
+            let ctype = child_type(part);
+            let text = if ctype == "text/plain" {
+                Some(decode_body_text(part)?)
+            } else if ctype == "text/html" {
+                Some(html_to_text(&decode_body_text(part)?))
+            } else if ctype.starts_with("multipart/") {
+                extract_entity_text(part, depth + 1)?
+            } else {
+                None
+            };
+            if let Some(text) = text {
+                if !text.is_empty() {
+                    return Ok(Some(text));
+                }
+                if fallback.is_none() {
+                    fallback = Some(text);
+                }
+            }
+        }
+        Ok(fallback)
+    } else if mime == "text/plain" {
+        Ok(Some(decode_body_text(entity)?))
+    } else if mime == "text/html" {
+        Ok(Some(html_to_text(&decode_body_text(entity)?)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 解析 MIME 字节并选出正文（优先 text/plain，其次 text/html）。
+pub fn parse_mime_body_text(bytes: &[u8]) -> std::result::Result<Option<String>, String> {
+    let entity = parse_entity(bytes)?;
+    extract_entity_text(&entity, 0)
+}
+
+fn body_text_from_content(bytes: &[u8]) -> std::result::Result<Option<String>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if looks_like_mime(bytes) {
+        parse_mime_body_text(bytes)
+    } else {
+        Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
+    }
+}
+
+fn parse_multipart_signed_parts(
+    entity: &MimeEntity,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
+    let content_type = header_value(&entity.headers, "content-type").unwrap_or("");
+    let (mime, params) = parse_content_type(content_type);
+    if mime != "multipart/signed" {
+        return Err(format!("expected multipart/signed, got {mime:?}"));
+    }
+    let boundary = param_value(&params, "boundary")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "multipart/signed missing boundary parameter".to_string())?;
+    let parts = split_multipart(&entity.body, boundary)?;
+    if parts.len() < 2 {
+        return Err(format!(
+            "multipart/signed requires 2 parts (content + signature), got {}",
+            parts.len()
+        ));
+    }
+    let content = parts[0].clone();
+    let signature_entity = parse_entity(&parts[1])?;
+    let sig_raw = decode_cte(
+        &signature_entity.body,
+        header_value(&signature_entity.headers, "content-transfer-encoding"),
+    )?;
+    let sig_der = normalize_der_bytes(&sig_raw)?;
+    Ok((content, sig_der))
+}
+
+fn body_candidates_for_multipart_signed(content: &[u8]) -> Vec<Vec<u8>> {
+    let mut candidates = vec![content.to_vec()];
+    if !content.ends_with(b"\r\n") {
+        let mut with_crlf = content.to_vec();
+        with_crlf.extend_from_slice(b"\r\n");
+        candidates.push(with_crlf);
+    }
+    if !content.ends_with(b"\n") {
+        let mut with_lf = content.to_vec();
+        with_lf.push(b'\n');
+        candidates.push(with_lf);
+    }
+    candidates
+}
+
+/// 检查解密后的字节：可能是内层 DER signedData、`multipart/signed` MIME、
+/// `application/pkcs7-mime; smime-type=signed-data`，或普通 MIME / 纯文本。
+pub fn inspect_decrypted_payload(
+    decrypted: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+) -> InspectedPayload {
+    if decrypted.is_empty() {
+        return InspectedPayload {
+            body_text: None,
+            verify: None,
+            warning: None,
+            error: Some("decrypted S/MIME payload is empty".to_string()),
+        };
+    }
+
+    if is_der_signed_data(decrypted) {
+        let opaque = verify_opaque_signed_data(decrypted, config, runner);
+        let mut warning = opaque.outcome.warning.clone();
+        let (body_text, error) = match &opaque.content {
+            Some(content) => match body_text_from_content(content) {
+                Ok(text) => (text, None),
+                Err(message) => {
+                    warning = Some(append_warning(
+                        warning,
+                        &format!("failed to parse signed MIME content: {message}"),
+                    ));
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+        return InspectedPayload {
+            body_text,
+            verify: Some(opaque.outcome),
+            warning,
+            error,
+        };
+    }
+
+    if !looks_like_mime(decrypted) {
+        let text = String::from_utf8_lossy(decrypted).into_owned();
+        return InspectedPayload {
+            body_text: if text.is_empty() { None } else { Some(text) },
+            verify: None,
+            warning: None,
+            error: None,
+        };
+    }
+
+    let entity = match parse_entity(decrypted) {
+        Ok(entity) => entity,
+        Err(message) => {
+            return InspectedPayload {
+                body_text: None,
+                verify: None,
+                warning: None,
+                error: Some(format!("invalid decrypted MIME content: {message}")),
+            }
+        }
+    };
+    let content_type = header_value(&entity.headers, "content-type").unwrap_or("text/plain");
+    let (mime, params) = parse_content_type(content_type);
+
+    if mime == "multipart/signed" {
+        return match parse_multipart_signed_parts(&entity) {
+            Ok((content, sig_der)) => {
+                let candidates = body_candidates_for_multipart_signed(&content);
+                let verify = verify_detached_p7s_candidates(&sig_der, &candidates, config, runner);
+                let mut warning = verify.warning.clone();
+                let body_text = match body_text_from_content(&content) {
+                    Ok(text) => text,
+                    Err(message) => {
+                        warning = Some(append_warning(
+                            warning,
+                            &format!("failed to parse signed MIME content: {message}"),
+                        ));
+                        None
+                    }
+                };
+                InspectedPayload {
+                    body_text,
+                    verify: Some(verify),
+                    warning,
+                    error: None,
+                }
+            }
+            Err(message) => {
+                let body = extract_entity_text(&entity, 0).ok().flatten();
+                InspectedPayload {
+                    body_text: body,
+                    verify: None,
+                    warning: None,
+                    error: Some(format!("invalid multipart/signed content: {message}")),
+                }
+            }
+        };
+    }
+
+    if mime == "application/pkcs7-mime" || mime == "application/x-pkcs7-mime" {
+        let smime_type = param_value(&params, "smime-type")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if smime_type.is_empty() || smime_type == "signed-data" {
+            let decoded = decode_cte(
+                &entity.body,
+                header_value(&entity.headers, "content-transfer-encoding"),
+            )
+            .and_then(|raw| normalize_der_bytes(&raw));
+            return match decoded {
+                Ok(der) => {
+                    let opaque = verify_opaque_signed_data(&der, config, runner);
+                    let mut warning = opaque.outcome.warning.clone();
+                    let body_text = match &opaque.content {
+                        Some(content) => match body_text_from_content(content) {
+                            Ok(text) => text,
+                            Err(message) => {
+                                warning = Some(append_warning(
+                                    warning,
+                                    &format!("failed to parse signed MIME content: {message}"),
+                                ));
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    InspectedPayload {
+                        body_text,
+                        verify: Some(opaque.outcome),
+                        warning,
+                        error: None,
+                    }
+                }
+                Err(message) => InspectedPayload {
+                    body_text: None,
+                    verify: None,
+                    warning: None,
+                    error: Some(format!("invalid signed-data MIME content: {message}")),
+                },
+            };
+        }
+        return InspectedPayload {
+            body_text: None,
+            verify: None,
+            warning: None,
+            error: Some(format!(
+                "unsupported nested S/MIME content type: smime-type={smime_type}"
+            )),
+        };
+    }
+
+    match extract_entity_text(&entity, 0) {
+        Ok(body_text) => InspectedPayload {
+            body_text,
+            verify: None,
+            warning: None,
+            error: None,
+        },
+        Err(message) => InspectedPayload {
+            body_text: None,
+            verify: None,
+            warning: None,
+            error: Some(format!("failed to parse decrypted MIME content: {message}")),
+        },
+    }
+}
+
+pub fn append_warning(existing: Option<String>, addition: &str) -> String {
+    match existing {
+        Some(existing) if !existing.is_empty() => format!("{existing}; {addition}"),
+        _ => addition.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone)]
+    struct Call {
+        program: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        stdin: Option<Vec<u8>>,
+    }
+
+    type CallHandler<'a> = Box<dyn Fn(&Call) -> Result<CommandOutput> + 'a>;
+
+    struct MockRunner<'a> {
+        calls: RefCell<Vec<Call>>,
+        handler: CallHandler<'a>,
+    }
+
+    impl<'a> MockRunner<'a> {
+        fn new(handler: impl Fn(&Call) -> Result<CommandOutput> + 'a) -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                handler: Box::new(handler),
+            }
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl<'a> CommandRunner for MockRunner<'a> {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            env: &[(String, String)],
+            stdin: Option<&[u8]>,
+            _timeout: Duration,
+        ) -> Result<CommandOutput> {
+            let call = Call {
+                program: program.to_string(),
+                args: args.to_vec(),
+                env: env.to_vec(),
+                stdin: stdin.map(|bytes| bytes.to_vec()),
+            };
+            self.calls.borrow_mut().push(call.clone());
+            (self.handler)(&call)
+        }
+    }
+
+    fn arg_value<'a>(call: &'a Call, flag: &str) -> Option<&'a str> {
+        call.args
+            .iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| call.args.get(index + 1))
+            .map(String::as_str)
+    }
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-smime-test-{}-{}-{name}",
+            std::process::id(),
+            counter
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_result() -> SmimeResult {
+        SmimeResult {
+            kind: SmimeKind::Encrypted,
+            status: SmimeStatus::DecryptedAndVerified,
+            signer: Some(SignerInfo {
+                subject: Some("CN=Alice, emailAddress=alice@example.com".to_string()),
+                issuer: Some("CN=Test CA".to_string()),
+                email: Some("alice@example.com".to_string()),
+            }),
+            body_text: Some("decrypted body".to_string()),
+            warning: Some("certificate chain was not verified".to_string()),
+            error: None,
+        }
+    }
+
+    /// 最小但结构完整的 DER ContentInfo(signedData)，用于触发内层 DER 验签分支。
+    fn signed_data_content_info_der() -> Vec<u8> {
+        vec![
+            0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x03, 0x02, 0x01, 0x00,
+        ]
+    }
+
+    #[test]
+    fn result_serializes_with_snake_case_status_and_skips_none() {
+        let json = serde_json::to_value(sample_result()).unwrap();
+        assert_eq!(json["kind"], "encrypted");
+        assert_eq!(json["status"], "decrypted_and_verified");
+        assert_eq!(json["body_text"], "decrypted body");
+        assert_eq!(json["signer"]["email"], "alice@example.com");
+        assert!(json.get("error").is_none());
+    }
+
+    #[test]
+    fn detects_kind_from_field_and_attachment_names() {
+        assert_eq!(detect_kind_from_names(None, Vec::<&str>::new()), None);
+        assert_eq!(
+            detect_kind_from_names(Some("encrypted"), Vec::<&str>::new()),
+            Some(SmimeKind::Encrypted)
+        );
+        assert_eq!(
+            detect_kind_from_names(Some("signed"), Vec::<&str>::new()),
+            Some(SmimeKind::Signed)
+        );
+        assert_eq!(
+            detect_kind_from_names(None, ["SMIME.P7M"]),
+            Some(SmimeKind::Encrypted)
+        );
+        assert_eq!(
+            detect_kind_from_names(None, ["smime.p7s"]),
+            Some(SmimeKind::Signed)
+        );
+        assert_eq!(detect_kind_from_names(None, ["msg.txt"]), None);
+        assert_eq!(detect_kind_from_names(None, ["smime.p7m.txt"]), None);
+        assert_eq!(detect_kind_from_names(None, ["smime.p7s.txt"]), None);
+        assert_eq!(
+            detect_kind_from_names(None, ["dir/smime.p7m"]),
+            Some(SmimeKind::Encrypted)
+        );
+        assert_eq!(
+            detect_kind_from_names(None, ["C:\\Mail\\SMIME.P7S"]),
+            Some(SmimeKind::Signed)
+        );
+        // 同时出现时加密优先。
+        assert_eq!(
+            detect_kind_from_names(None, ["smime.p7s", "smime.p7m"]),
+            Some(SmimeKind::Encrypted)
+        );
+        assert_eq!(
+            detect_kind_from_names(Some("unknown"), ["foo.p7s"]),
+            Some(SmimeKind::Signed)
+        );
+    }
+
+    #[test]
+    fn sanitize_diagnostic_redacts_secrets_and_control_chars() {
+        let cleaned = sanitize_diagnostic(b"bad password s3cr3t\nline\t\x01end", &["s3cr3t"]);
+        assert!(!cleaned.contains("s3cr3t"));
+        assert!(cleaned.contains("[REDACTED]"));
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains('\x01'));
+        let long = "a".repeat(1000);
+        let truncated = sanitize_diagnostic(long.as_bytes(), &[]);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn mime_header_parsing_is_case_insensitive_and_unfolds() {
+        let headers = parse_headers(
+            b"Content-Type: multipart/alternative;\r\n boundary=\"abc\"\r\nX-Thing: v1\r\nX-Thing: v2\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            header_value(&headers, "CONTENT-TYPE"),
+            Some("multipart/alternative; boundary=\"abc\"")
+        );
+        assert_eq!(header_value(&headers, "x-thing"), Some("v1"));
+        assert!(parse_headers(b"Bad Header\r\n").is_err());
+        assert!(parse_headers(b" continuation\r\n").is_err());
+    }
+
+    #[test]
+    fn content_type_params_handle_quotes_semicolons_and_case() {
+        let (mime, params) = parse_content_type(
+            "Multipart/Signed; Protocol=\"application/pkcs7-signature\"; boundary=\"a;b\"; charset=UTF-8",
+        );
+        assert_eq!(mime, "multipart/signed");
+        assert_eq!(
+            param_value(&params, "protocol"),
+            Some("application/pkcs7-signature")
+        );
+        assert_eq!(param_value(&params, "boundary"), Some("a;b"));
+        assert_eq!(param_value(&params, "charset"), Some("UTF-8"));
+        let (mime, params) = parse_content_type("");
+        assert_eq!(mime, "");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn decodes_base64_quoted_printable_and_charsets() {
+        assert_eq!(
+            decode_cte(b"SGVs\r\nbG8=", Some("base64")).unwrap(),
+            b"Hello"
+        );
+        assert_eq!(decode_cte(b"aGVsbG8", Some("BASE64")).unwrap(), b"hello");
+        assert_eq!(
+            decode_cte(b"Hello=\r\n world=21", Some("quoted-printable")).unwrap(),
+            b"Hello world!"
+        );
+        assert_eq!(decode_cte(b"raw", Some("7bit")).unwrap(), b"raw");
+        assert_eq!(decode_cte(b"raw", Some("8bit")).unwrap(), b"raw");
+        assert_eq!(decode_cte(b"raw", None).unwrap(), b"raw");
+        assert!(decode_cte(b"x", Some("x-unknown")).is_err());
+        assert!(decode_cte(b"!!!", Some("base64")).is_err());
+
+        assert_eq!(decode_charset("héllo".as_bytes(), Some("utf-8")), "héllo");
+        assert_eq!(decode_charset(&[0xe9], Some("iso-8859-1")), "é");
+        assert_eq!(decode_charset(&[0x80], Some("windows-1252")), "\u{20AC}");
+        assert_eq!(decode_charset(&[0xff, b'a'], Some("utf-8")), "\u{FFFD}a");
+    }
+
+    #[test]
+    fn mime_prefers_text_plain_in_alternative_and_strips_html() {
+        let raw = b"Content-Type: multipart/alternative; boundary=alt\r\n\r\n\
+--alt\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+Plain=20body\r\n\
+--alt\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+PHA+Qm9keTwvcD4=\r\n\
+--alt--\r\n";
+        let text = parse_mime_body_text(raw).unwrap().unwrap();
+        assert_eq!(text, "Plain body");
+
+        let html_only = b"Content-Type: multipart/alternative; boundary=alt\r\n\r\n\
+--alt\r\n\
+Content-Type: text/html\r\n\r\n\
+<div>Only &amp; <b>HTML</b></div><br>line2\r\n\
+--alt--\r\n";
+        let text = parse_mime_body_text(html_only).unwrap().unwrap();
+        assert!(text.contains("Only & HTML"));
+        assert!(text.contains("line2"));
+        assert!(!text.contains('<'));
+    }
+
+    #[test]
+    fn mime_mixed_prefers_text_and_ignores_attachments() {
+        let raw = b"Content-Type: multipart/mixed; boundary=mix\r\n\r\n\
+--mix\r\n\
+Content-Type: text/plain\r\n\r\n\
+hello mixed\r\n\
+--mix\r\n\
+Content-Type: application/octet-stream\r\n\
+Content-Disposition: attachment; filename=a.bin\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+AQID\r\n\
+--mix--\r\n";
+        let text = parse_mime_body_text(raw).unwrap().unwrap();
+        assert_eq!(text, "hello mixed");
+    }
+
+    #[test]
+    fn malformed_multipart_and_missing_boundary_return_errors_without_panicking() {
+        let missing_boundary = b"Content-Type: multipart/mixed\r\n\r\nbody";
+        assert!(parse_mime_body_text(missing_boundary).is_err());
+
+        let unclosed = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi";
+        assert!(parse_mime_body_text(unclosed).is_err());
+
+        let no_boundary = b"--x\r\nbody";
+        assert!(split_multipart(no_boundary, "x").is_err());
+        assert!(split_multipart(b"", "x").is_err());
+        assert!(split_multipart(b"--x--\r\n", "x").unwrap().is_empty());
+        assert_eq!(parse_mime_body_text(b"").unwrap(), Some(String::new()));
+        // 畸形头部不 panic。
+        let malformed = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nBadLineWithoutColon\r\n\r\nhi\r\n--x--\r\n";
+        let _ = parse_mime_body_text(malformed);
+    }
+
+    #[test]
+    fn multipart_signed_parts_are_split_exactly() {
+        let sig_b64 =
+            base64::engine::general_purpose::STANDARD.encode([0x30, 0x03, 0x02, 0x01, 0x00]);
+        let raw = format!(
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=\"sig\"\r\n\r\n\
+--sig\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Hello signed\r\n\
+--sig\r\n\
+Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+{sig_b64}\r\n\
+--sig--\r\n"
+        );
+        let entity = parse_entity(raw.as_bytes()).unwrap();
+        let (content, sig) = parse_multipart_signed_parts(&entity).unwrap();
+        assert!(String::from_utf8_lossy(&content).contains("Hello signed"));
+        assert_eq!(sig, vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+
+        let bad = parse_entity(
+            b"Content-Type: multipart/signed; boundary=s\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nonly\r\n--s--\r\n",
+        )
+        .unwrap();
+        assert!(parse_multipart_signed_parts(&bad).is_err());
+    }
+
+    #[test]
+    fn plain_text_and_signature_content_are_preserved() {
+        let inspected = inspect_decrypted_payload(
+            b"just plain text\r\nwith lines",
+            &SmimeConfig::default(),
+            &MockRunner::new(|_| Ok(CommandOutput::success(Vec::new()))),
+        );
+        assert_eq!(
+            inspected.body_text.as_deref(),
+            Some("just plain text\r\nwith lines")
+        );
+        assert!(inspected.verify.is_none());
+        assert!(inspected.error.is_none());
+    }
+
+    #[test]
+    fn decrypted_plaintext_starting_with_ascii_zero_is_preserved_not_sniffed_as_der() {
+        let runner = MockRunner::new(|_| {
+            Err(Error::Protocol(
+                "openssl must not run for plaintext starting with 0".to_string(),
+            ))
+        });
+        for input in [
+            &b"0 plain text body\r\nsecond line"[..],
+            &b"0"[..],
+            &b"0Content-Type: text/plain\r\n\r\nzero-prefixed text"[..],
+        ] {
+            let inspected = inspect_decrypted_payload(input, &SmimeConfig::default(), &runner);
+            assert!(inspected.verify.is_none(), "input={input:?}");
+            assert!(inspected.error.is_none(), "input={input:?}");
+            assert_eq!(
+                inspected.body_text.as_deref(),
+                Some(std::str::from_utf8(input).unwrap())
+            );
+        }
+        assert!(runner.calls().is_empty());
+
+        // 以 '0' 开头、后面紧跟合法 DER 字节的整体不是 DER，不得误判为 signedData。
+        let mut prefixed = vec![b'0'];
+        prefixed.extend_from_slice(&signed_data_content_info_der());
+        let inspected = inspect_decrypted_payload(&prefixed, &SmimeConfig::default(), &runner);
+        assert!(inspected.verify.is_none());
+        assert!(inspected.error.is_none());
+        assert!(runner.calls().is_empty());
+
+        // 首字节 0x30 但长度/结构不合法的输入同样不触发 DER 验签。
+        let malformed = [0x30u8, 0x82, 0x01];
+        let inspected = inspect_decrypted_payload(&malformed, &SmimeConfig::default(), &runner);
+        assert!(inspected.verify.is_none());
+        assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn der_signed_data_sniffing_requires_content_info_structure() {
+        let der = signed_data_content_info_der();
+        assert!(is_der_signed_data(&der));
+        assert!(!is_der_signed_data(b"0 plain text"));
+        assert!(!is_der_signed_data(&der[..der.len() - 1]));
+        assert!(!is_der_signed_data(&[0x30, 0x80, 0x06, 0x09]));
+
+        // 非最短长度编码（0x81 0x10 表示 16）不是 DER。
+        let mut non_minimal = vec![0x30, 0x81, 0x10];
+        non_minimal.extend_from_slice(&der[2..]);
+        assert!(!is_der_signed_data(&non_minimal));
+
+        // 不是 signedData OID 的 DER SEQUENCE 不应被当作内层签名。
+        let mut wrong_oid = der.clone();
+        let oid_last = 2 + 11 - 1;
+        wrong_oid[oid_last] = 0x01;
+        assert!(!is_der_signed_data(&wrong_oid));
+
+        // 真实结构仍能进入验签分支。
+        let runner = MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=CA\n".to_vec(),
+                ));
+            }
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let inspected = inspect_decrypted_payload(&der, &SmimeConfig::default(), &runner);
+        assert!(inspected.verify.is_some());
+    }
+
+    #[test]
+    fn pfx_decrypt_uses_env_password_and_cleans_temp_files() {
+        let dir = temp_test_dir("pfx_decrypt");
+        let pfx = dir.join("id.p12");
+        fs::write(&pfx, b"fake-p12").unwrap();
+        let plain = b"Content-Type: text/plain\r\n\r\nDecrypted body\r\n".to_vec();
+        let plain_for_handler = plain.clone();
+        let seen: RefCell<Vec<(PathBuf, u32, u32)>> = RefCell::new(Vec::new());
+        let seen_ref = &seen;
+
+        let runner = MockRunner::new(move |call| {
+            assert_eq!(call.program, "openssl");
+            let out = arg_value(call, "-out").unwrap().to_string();
+            if call.args.first().map(String::as_str) == Some("pkcs12") {
+                assert!(call.args.iter().any(|arg| arg == "-passin"));
+                assert!(call.args.iter().any(|arg| arg == "env:MY_P12_ENV"));
+                assert!(!call.args.iter().any(|arg| arg.contains("s3cr3t")));
+                assert_eq!(
+                    call.env,
+                    vec![("MY_P12_ENV".to_string(), "s3cr3t".to_string())]
+                );
+                if call.args.iter().any(|arg| arg == "-nocerts") {
+                    fs::write(&out, b"-----BEGIN PRIVATE KEY-----\n").unwrap();
+                } else {
+                    fs::write(&out, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+                }
+                Ok(CommandOutput::success(Vec::new()))
+            } else {
+                assert_eq!(call.args.get(1).map(String::as_str), Some("-decrypt"));
+                assert!(call.args.iter().any(|arg| arg == "-binary"));
+                let input = PathBuf::from(arg_value(call, "-in").unwrap());
+                let key = PathBuf::from(arg_value(call, "-inkey").unwrap());
+                let recip = PathBuf::from(arg_value(call, "-recip").unwrap());
+                use std::os::unix::fs::PermissionsExt;
+                let dir = input.parent().unwrap();
+                let file_mode = fs::metadata(&input).unwrap().permissions().mode() & 0o777;
+                let dir_mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+                // 所有临时文件都在同一 0700 目录中且 0600。
+                for path in [&input, &key, &recip] {
+                    assert_eq!(
+                        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                }
+                seen_ref
+                    .borrow_mut()
+                    .push((dir.to_path_buf(), dir_mode, file_mode));
+                assert_eq!(fs::read(&input).unwrap(), b"p7m-der-bytes");
+                assert_eq!(call.env, Vec::<(String, String)>::new());
+                fs::write(&out, &plain_for_handler).unwrap();
+                Ok(CommandOutput::success(Vec::new()))
+            }
+        });
+
+        let config = SmimeConfig {
+            pfx_path: Some(pfx.clone()),
+            pfx_password_env: Some("MY_P12_ENV".to_string()),
+            ca_file: None,
+        };
+        let decrypted =
+            decrypt_p7m_bytes_with_password(b"p7m-der-bytes", &config, Some("s3cr3t"), &runner)
+                .expect("decrypt should succeed");
+        assert_eq!(decrypted.bytes, plain);
+        assert_eq!(decrypted.backend, SmimeBackend::OpensslPfx);
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 3);
+        for call in &calls {
+            assert!(!call.args.iter().any(|arg| arg.contains("s3cr3t")));
+        }
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, 0o700);
+        assert_eq!(seen[0].2, 0o600);
+        // 临时目录在返回后已清理。
+        assert!(!seen[0].0.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pfx_decrypt_failure_is_sanitized_and_cleans_temp_files() {
+        let dir = temp_test_dir("pfx_fail");
+        let pfx = dir.join("id.p12");
+        fs::write(&pfx, b"fake-p12").unwrap();
+        let captured_dir: RefCell<Option<PathBuf>> = RefCell::new(None);
+        let captured_ref = &captured_dir;
+        let runner = MockRunner::new(move |call| {
+            let out = arg_value(call, "-out").unwrap().to_string();
+            if call.args.first().map(String::as_str) == Some("pkcs12") {
+                fs::write(&out, b"pem").unwrap();
+                Ok(CommandOutput::success(Vec::new()))
+            } else {
+                let input = PathBuf::from(arg_value(call, "-in").unwrap());
+                *captured_ref.borrow_mut() = Some(input.parent().unwrap().to_path_buf());
+                Ok(CommandOutput::failure(
+                    1,
+                    b"decrypt failed for password s3cr3t; bad mac".to_vec(),
+                ))
+            }
+        });
+        let config = SmimeConfig {
+            pfx_path: Some(pfx),
+            pfx_password_env: Some("MY_P12_ENV".to_string()),
+            ca_file: None,
+        };
+        let err = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("s3cr3t"), &runner)
+            .expect_err("should fail");
+        let message = err.to_string();
+        assert!(message.contains("openssl cms decrypt failed"));
+        assert!(message.contains("bad mac"));
+        assert!(!message.contains("s3cr3t"), "message={message}");
+        assert!(message.contains("[REDACTED]"), "message={message}");
+        let captured = captured_dir.borrow().clone().expect("captured temp dir");
+        assert!(!captured.exists(), "temp dir should be cleaned on failure");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pkcs12_extraction_retries_with_legacy_and_stays_sanitized() {
+        let dir = temp_test_dir("pfx_legacy");
+        let pfx = dir.join("id.p12");
+        fs::write(&pfx, b"fake-p12").unwrap();
+        let plain = b"Content-Type: text/plain\r\n\r\nLegacy decrypted\r\n".to_vec();
+        let plain_clone = plain.clone();
+        let pkcs12_calls: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
+        let calls_ref = &pkcs12_calls;
+        let runner = MockRunner::new(move |call| {
+            assert_eq!(call.program, "openssl");
+            if call.args.first().map(String::as_str) == Some("pkcs12") {
+                calls_ref.borrow_mut().push(call.args.clone());
+                if !call.args.iter().any(|arg| arg == "-legacy") {
+                    return Ok(CommandOutput::failure(
+                        1,
+                        b"pkcs12: unsupported algorithm (pass s3cr3t)".to_vec(),
+                    ));
+                }
+                let out = arg_value(call, "-out").unwrap();
+                if call.args.iter().any(|arg| arg == "-nocerts") {
+                    fs::write(out, b"-----BEGIN PRIVATE KEY-----\n").unwrap();
+                } else {
+                    fs::write(out, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+                }
+                return Ok(CommandOutput::success(Vec::new()));
+            }
+            assert_eq!(call.args.get(1).map(String::as_str), Some("-decrypt"));
+            assert!(call.args.iter().any(|arg| arg == "-binary"));
+            fs::write(arg_value(call, "-out").unwrap(), &plain_clone).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let config = SmimeConfig {
+            pfx_path: Some(pfx),
+            pfx_password_env: Some("MY_P12_ENV".to_string()),
+            ca_file: None,
+        };
+        let decrypted = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("s3cr3t"), &runner)
+            .expect("legacy fallback should succeed");
+        assert_eq!(decrypted.bytes, plain);
+        let calls = pkcs12_calls.borrow();
+        assert_eq!(calls.len(), 4);
+        assert!(!calls[0].iter().any(|arg| arg == "-legacy"));
+        assert!(calls[1].iter().any(|arg| arg == "-legacy"));
+        assert!(!calls[2].iter().any(|arg| arg == "-legacy"));
+        assert!(calls[3].iter().any(|arg| arg == "-legacy"));
+        for call in calls.iter() {
+            assert!(!call.iter().any(|arg| arg.contains("s3cr3t")));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pkcs12_legacy_double_failure_reports_sanitized_error() {
+        let dir = temp_test_dir("pfx_legacy_fail");
+        let pfx = dir.join("id.p12");
+        fs::write(&pfx, b"fake-p12").unwrap();
+        let runner = MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs12") {
+                Ok(CommandOutput::failure(
+                    1,
+                    b"bad decrypt for s3cr3t; unsupported".to_vec(),
+                ))
+            } else {
+                Err(Error::Protocol("cms must not run".to_string()))
+            }
+        });
+        let config = SmimeConfig {
+            pfx_path: Some(pfx),
+            pfx_password_env: Some("MY_P12_ENV".to_string()),
+            ca_file: None,
+        };
+        let err = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("s3cr3t"), &runner)
+            .expect_err("both attempts should fail");
+        let message = err.to_string();
+        assert!(message.contains("openssl pkcs12 private key extraction failed"));
+        assert!(message.contains("-legacy"));
+        assert!(!message.contains("s3cr3t"), "message={message}");
+        assert!(message.contains("[REDACTED]"), "message={message}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypt_errors_for_empty_input_missing_pfx_missing_password_env() {
+        let runner = MockRunner::new(|_| Err(Error::Protocol("should not run".to_string())));
+        let config = SmimeConfig::default();
+        let err = decrypt_p7m_bytes_with_password(b"", &config, None, &runner).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+
+        let dir = temp_test_dir("missing_pfx");
+        let config = SmimeConfig {
+            pfx_path: Some(dir.join("missing.p12")),
+            pfx_password_env: Some("MY_P12_ENV".to_string()),
+            ca_file: None,
+        };
+        let err = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("x"), &runner).unwrap_err();
+        assert!(err.to_string().contains("pfx file not found"));
+
+        let config = SmimeConfig {
+            pfx_path: Some(dir.join("a.p12")),
+            pfx_password_env: Some("DEFINITELY_UNSET_EAS_TEST_ENV".to_string()),
+            ca_file: None,
+        };
+        let err = decrypt_p7m_bytes(b"p7m", &config, &runner).unwrap_err();
+        assert!(err.to_string().contains("DEFINITELY_UNSET_EAS_TEST_ENV"));
+        assert!(err.to_string().contains("pfx_path"));
+        assert!(runner.calls().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_cms_backend_uses_stdout_and_cleans_temp_file() {
+        let plain = b"Content-Type: text/plain\r\n\r\nFrom keychain\r\n".to_vec();
+        let plain_clone = plain.clone();
+        let captured: RefCell<Option<PathBuf>> = RefCell::new(None);
+        let captured_ref = &captured;
+        let runner = MockRunner::new(move |call| {
+            assert_eq!(call.program, "security");
+            assert_eq!(call.args.first().map(String::as_str), Some("cms"));
+            assert_eq!(call.args.get(1).map(String::as_str), Some("-D"));
+            let path = PathBuf::from(arg_value(call, "-i").unwrap());
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"enveloped-der");
+            *captured_ref.borrow_mut() = Some(path.parent().unwrap().to_path_buf());
+            Ok(CommandOutput::success(plain_clone.clone()))
+        });
+        let decrypted = decrypt_p7m_bytes_with_password(
+            b"enveloped-der",
+            &SmimeConfig::default(),
+            None,
+            &runner,
+        )
+        .expect("decrypt");
+        assert_eq!(decrypted.bytes, plain);
+        assert_eq!(decrypted.backend, SmimeBackend::SecurityCms);
+        let path = captured.borrow().clone().unwrap();
+        assert!(!path.exists());
+
+        let failing = MockRunner::new(|_| {
+            Ok(CommandOutput::failure(
+                1,
+                b"security: SecKeychainItemCopyContent: keychain locked".to_vec(),
+            ))
+        });
+        let err = decrypt_p7m_bytes_with_password(
+            b"enveloped-der",
+            &SmimeConfig::default(),
+            None,
+            &failing,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("security cms failed"));
+        assert!(message.contains("pfx_path"));
+        assert!(message.contains("keychain"));
+    }
+
+    #[test]
+    fn opaque_signed_payload_without_ca_verifies_and_marks_chain_unverified() {
+        let content = b"Content-Type: text/plain; charset=utf-8\r\n\r\nVerified body\r\n";
+        let content_clone = content.to_vec();
+        let runner = MockRunner::new(move |call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=Test CA\n"
+                        .to_vec(),
+                ));
+            }
+            assert_eq!(call.args.get(1).map(String::as_str), Some("-verify"));
+            assert!(call.args.iter().any(|arg| arg == "-noverify"));
+            assert!(!call.args.iter().any(|arg| arg == "-CAfile"));
+            let out = arg_value(call, "-out").unwrap();
+            fs::write(out, &content_clone).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let inspected = inspect_decrypted_payload(
+            &signed_data_content_info_der(),
+            &SmimeConfig::default(),
+            &runner,
+        );
+        assert_eq!(inspected.body_text.as_deref(), Some("Verified body\r\n"));
+        let verify = inspected.verify.expect("verify outcome");
+        assert_eq!(verify.status, SmimeVerifyStatus::Valid);
+        assert!(verify
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("certificate chain was not verified"));
+        let signer = verify.signer.expect("signer");
+        assert_eq!(signer.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(signer.issuer.as_deref(), Some("CN=Test CA"));
+    }
+
+    #[test]
+    fn opaque_signed_payload_with_ca_uses_cafile_and_handles_chain_failure_fallback() {
+        let dir = temp_test_dir("ca");
+        let ca = dir.join("ca.pem");
+        fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        let config = SmimeConfig {
+            ca_file: Some(ca),
+            ..SmimeConfig::default()
+        };
+        let content = b"Content-Type: text/plain\r\n\r\nChain fallback body\r\n";
+        let content_clone = content.to_vec();
+        let seen_args: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
+        let seen_ref = &seen_args;
+        let runner = MockRunner::new(move |call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=Test CA\n".to_vec(),
+                ));
+            }
+            seen_ref.borrow_mut().push(call.args.clone());
+            if call.args.iter().any(|arg| arg == "-CAfile") {
+                assert!(call.args.iter().any(|arg| arg == "-purpose"));
+                assert!(!call.args.iter().any(|arg| arg == "-noverify"));
+                Ok(CommandOutput::failure(
+                    1,
+                    b"certificate verify error: unable to get local issuer".to_vec(),
+                ))
+            } else {
+                assert!(call.args.iter().any(|arg| arg == "-noverify"));
+                let out = arg_value(call, "-out").unwrap();
+                fs::write(out, &content_clone).unwrap();
+                Ok(CommandOutput::success(Vec::new()))
+            }
+        });
+        let inspected =
+            inspect_decrypted_payload(&signed_data_content_info_der(), &config, &runner);
+        assert_eq!(
+            inspected.body_text.as_deref(),
+            Some("Chain fallback body\r\n")
+        );
+        let verify = inspected.verify.expect("verify");
+        assert_eq!(verify.status, SmimeVerifyStatus::Invalid);
+        assert!(verify.error.as_deref().unwrap().contains("chain"));
+        assert!(verify.warning.is_some());
+        assert_eq!(seen_args.borrow().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipart_signed_payload_verifies_detached_signature_and_keeps_body_on_failure() {
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode([0x30, 0x82, 0x03]);
+        let raw = format!(
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Signed inner body\r\n\
+--s\r\n\
+Content-Type: application/pkcs7-signature\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{sig_b64}\r\n\
+--s--\r\n"
+        );
+        let raw_bytes = raw.as_bytes().to_vec();
+        let sig_b64_clone = sig_b64.clone();
+        let content_seen: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
+        let seen_ref = &content_seen;
+        let runner = MockRunner::new(move |call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=CA\n".to_vec(),
+                ));
+            }
+            let sig_path = PathBuf::from(arg_value(call, "-in").unwrap());
+            assert_eq!(fs::read(&sig_path).unwrap(), vec![0x30, 0x82, 0x03]);
+            let content_path = PathBuf::from(arg_value(call, "-content").unwrap());
+            let content = fs::read(&content_path).unwrap();
+            seen_ref.borrow_mut().push(content.clone());
+            let text = String::from_utf8_lossy(&content);
+            assert!(text.contains("Signed inner body"));
+            assert!(!text.contains(&sig_b64_clone));
+            Ok(CommandOutput::success(Vec::new()))
+        });
+
+        let inspected = inspect_decrypted_payload(&raw_bytes, &SmimeConfig::default(), &runner);
+        assert_eq!(inspected.body_text.as_deref(), Some("Signed inner body"));
+        let verify = inspected.verify.expect("verify");
+        assert_eq!(verify.status, SmimeVerifyStatus::Valid);
+        assert_eq!(
+            verify.signer.unwrap().email.as_deref(),
+            Some("alice@example.com")
+        );
+        // 至少尝试了原始内容候选。
+        assert!(!content_seen.borrow().is_empty());
+
+        // 验签失败：仍展示正文，但状态为 Invalid。
+        let failing_runner = MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=CA\n".to_vec(),
+                ));
+            }
+            Ok(CommandOutput::failure(
+                1,
+                b"CMS routines:content verify error".to_vec(),
+            ))
+        });
+        let inspected =
+            inspect_decrypted_payload(&raw_bytes, &SmimeConfig::default(), &failing_runner);
+        assert_eq!(inspected.body_text.as_deref(), Some("Signed inner body"));
+        let verify = inspected.verify.expect("verify");
+        assert_eq!(verify.status, SmimeVerifyStatus::Invalid);
+        assert!(verify.error.is_some());
+    }
+
+    #[test]
+    fn extracted_from_plain_eml_inner_mime_without_headers_falls_back_to_text() {
+        let inspected = inspect_decrypted_payload(
+            b"Content-Type: text/plain; charset=utf-8\r\n\r\nBody here\r\n",
+            &SmimeConfig::default(),
+            &MockRunner::new(|_| Err(Error::Protocol("should not run".to_string()))),
+        );
+        assert_eq!(inspected.body_text.as_deref(), Some("Body here\r\n"));
+        assert!(inspected.verify.is_none());
+        assert!(inspected.error.is_none());
+    }
+
+    #[test]
+    fn detached_verify_handles_valid_invalid_unverified_and_malformed() {
+        let sig = [0x30, 0x82, 0x01];
+        let signer_output =
+            b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=Test CA\n".to_vec();
+        let signer_clone = signer_output.clone();
+        let valid_runner = MockRunner::new(move |call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(signer_clone.clone()));
+            }
+            assert_eq!(call.args.get(1).map(String::as_str), Some("-verify"));
+            assert!(call.args.iter().any(|arg| arg == "-content"));
+            assert!(call.args.iter().any(|arg| arg == "-noverify"));
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let outcome = verify_detached_p7s(
+            &sig,
+            Some(b"original"),
+            &SmimeConfig::default(),
+            &valid_runner,
+        );
+        assert_eq!(outcome.status, SmimeVerifyStatus::Valid);
+        assert_eq!(
+            outcome.signer.unwrap().email.as_deref(),
+            Some("alice@example.com")
+        );
+        assert!(outcome.warning.unwrap().contains("not verified"));
+
+        let fail_runner = MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=CA\n".to_vec(),
+                ));
+            }
+            Ok(CommandOutput::failure(1, b"content verify error".to_vec()))
+        });
+        let outcome = verify_detached_p7s(
+            &sig,
+            Some(b"tampered"),
+            &SmimeConfig::default(),
+            &fail_runner,
+        );
+        assert_eq!(outcome.status, SmimeVerifyStatus::Invalid);
+        assert!(outcome.error.unwrap().contains("content verify error"));
+        assert!(outcome.signer.is_some());
+
+        // 无候选原文：不得标 valid。
+        let outcome = verify_detached_p7s(&sig, None, &SmimeConfig::default(), &fail_runner);
+        assert_eq!(outcome.status, SmimeVerifyStatus::Unverified);
+        assert!(outcome.warning.unwrap().contains("not available"));
+        assert!(outcome.signer.is_some());
+
+        // 畸形签名输入：不 panic、不标 valid。
+        let outcome = verify_detached_p7s(
+            b"not-der-not-base64!!!",
+            Some(b"x"),
+            &SmimeConfig::default(),
+            &fail_runner,
+        );
+        assert_eq!(outcome.status, SmimeVerifyStatus::Unverified);
+        assert!(outcome.error.is_some());
+
+        let outcome = verify_detached_p7s(b"", Some(b"x"), &SmimeConfig::default(), &fail_runner);
+        assert_eq!(outcome.status, SmimeVerifyStatus::Unverified);
+    }
+
+    #[test]
+    fn detached_verify_reports_missing_ca_file() {
+        let dir = temp_test_dir("missing_ca");
+        let config = SmimeConfig {
+            ca_file: Some(dir.join("missing-ca.pem")),
+            ..SmimeConfig::default()
+        };
+        let runner = MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=A\nissuer=CN=B\n".to_vec(),
+                ));
+            }
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let outcome = verify_detached_p7s(&[0x30, 0x82], Some(b"x"), &config, &runner);
+        assert_eq!(outcome.status, SmimeVerifyStatus::Unverified);
+        assert!(outcome.error.unwrap().contains("ca_file not found"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signer_info_parses_dn_variants() {
+        let info = signer_info_from_text(
+            "subject=emailAddress=alice@example.com, CN=Alice\nissuer=CN=CA, O=Org\n",
+        )
+        .unwrap();
+        assert_eq!(info.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(info.issuer.as_deref(), Some("CN=CA, O=Org"));
+        let info = signer_info_from_text("subject=CN=NoMail\nissuer=CN=CA\n").unwrap();
+        assert!(info.email.is_none());
+        assert!(signer_info_from_text("no certs here").is_none());
+    }
+
+    #[test]
+    fn cmsout_signer_selection_matches_issuer_and_serial_not_first_cert() {
+        let cmsout = "\
+CMS_ContentInfo:
+  d.signedData:
+    certificates:
+      d.certificate:
+        cert_info:
+          serialNumber: 0xBBBB
+          issuer:           CN=Test CA
+          subject:           CN=Intermediate, emailAddress=int@example.com
+      d.certificate:
+        cert_info:
+          serialNumber: 0xAAAA
+          issuer:           CN=Test CA
+          subject:           CN=Alice, emailAddress=alice@example.com
+    signerInfos:
+        version: 1
+        d.issuerAndSerialNumber:
+          issuer:           CN=Test CA
+          serialNumber: 0xAAAA
+";
+        let signer = select_signer_from_cmsout_text(cmsout).expect("matched signer");
+        assert_eq!(
+            signer.subject.as_deref(),
+            Some("CN=Alice, emailAddress=alice@example.com")
+        );
+        assert_eq!(signer.issuer.as_deref(), Some("CN=Test CA"));
+        assert_eq!(signer.email.as_deref(), Some("alice@example.com"));
+
+        // issuer 不同即使 serial 相同也不能误匹配。
+        let mismatched = cmsout.replace(
+            "          issuer:           CN=Test CA\n          serialNumber: 0xAAAA",
+            "          issuer:           CN=Other CA\n          serialNumber: 0xAAAA",
+        );
+        assert!(select_signer_from_cmsout_text(&mismatched).is_none());
+    }
+
+    #[test]
+    fn extract_signer_info_uses_signer_identifier_for_multi_cert_chain() {
+        let cmsout = "\
+CMS_ContentInfo:
+  d.signedData:
+    certificates:
+      d.certificate:
+        cert_info:
+          serialNumber: 0xBBBB
+          issuer:           CN=Test CA
+          subject:           CN=Intermediate
+      d.certificate:
+        cert_info:
+          serialNumber: 0xAAAA
+          issuer:           CN=Test CA
+          subject:           CN=Alice, emailAddress=alice@example.com
+    signerInfos:
+        d.issuerAndSerialNumber:
+          issuer:           CN=Test CA
+          serialNumber: 0xAAAA
+";
+        let pkcs7 = "subject=CN=Intermediate\nissuer=CN=Test CA\n\n\
+subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=Test CA\n";
+        let runner = MockRunner::new(move |call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(pkcs7.as_bytes().to_vec()));
+            }
+            assert_eq!(call.args.first().map(String::as_str), Some("cms"));
+            assert_eq!(call.args.get(1).map(String::as_str), Some("-cmsout"));
+            assert!(call.args.iter().any(|arg| arg == "-print"));
+            Ok(CommandOutput::success(cmsout.as_bytes().to_vec()))
+        });
+        let signer = extract_signer_info(&[0x30, 0x03, 0x02, 0x01, 0x00], &runner).expect("signer");
+        assert_eq!(
+            signer.subject.as_deref(),
+            Some("CN=Alice, emailAddress=alice@example.com")
+        );
+        assert_eq!(signer.email.as_deref(), Some("alice@example.com"));
+
+        // cmsout 不可用时退回 pkcs7 输出中的第一张证书，不 panic。
+        let fallback_runner = MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Intermediate\nissuer=CN=Test CA\n\
+subject=CN=Alice\nissuer=CN=Test CA\n"
+                        .to_vec(),
+                ));
+            }
+            Ok(CommandOutput::failure(1, b"cmsout unavailable".to_vec()))
+        });
+        let signer = extract_signer_info(&[0x30, 0x03, 0x02, 0x01, 0x00], &fallback_runner)
+            .expect("fallback signer");
+        assert_eq!(signer.subject.as_deref(), Some("CN=Intermediate"));
+    }
+
+    // ---- 真实 openssl 端到端（不可用时跳过并打印） ----
+
+    fn openssl_available() -> bool {
+        let output = Command::new("openssl").arg("version").output();
+        match output {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                !text.contains("LibreSSL") && text.contains("OpenSSL")
+            }
+            _ => false,
+        }
+    }
+
+    fn run_openssl(args: &[&str], cwd: &Path) {
+        let output = Command::new("openssl")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("spawn openssl");
+        assert!(
+            output.status.success(),
+            "openssl {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn openssl_end_to_end_decrypt_sign_verify_with_synthetic_certs() {
+        if !openssl_available() {
+            eprintln!("skipping openssl end-to-end S/MIME test: openssl CLI unavailable");
+            return;
+        }
+        let dir = temp_test_dir("openssl_e2e");
+        run_openssl(
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                "key.pem",
+                "-out",
+                "cert.pem",
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=Synthetic Test/emailAddress=test@example.com",
+            ],
+            &dir,
+        );
+        run_openssl(
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                "other-key.pem",
+                "-out",
+                "other-cert.pem",
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=Other CA/emailAddress=other@example.com",
+            ],
+            &dir,
+        );
+        run_openssl(
+            &[
+                "pkcs12",
+                "-export",
+                "-out",
+                "id.p12",
+                "-inkey",
+                "key.pem",
+                "-in",
+                "cert.pem",
+                "-passout",
+                "pass:p12pass",
+            ],
+            &dir,
+        );
+        let plain = b"Content-Type: text/plain; charset=utf-8\r\n\r\nHello synthetic S/MIME\r\n";
+        fs::write(dir.join("plain.eml"), plain).unwrap();
+        run_openssl(
+            &[
+                "cms",
+                "-encrypt",
+                "-binary",
+                "-aes128",
+                "-outform",
+                "DER",
+                "-in",
+                "plain.eml",
+                "-out",
+                "msg.p7m",
+                "cert.pem",
+            ],
+            &dir,
+        );
+
+        let config = SmimeConfig {
+            pfx_path: Some(dir.join("id.p12")),
+            pfx_password_env: Some("EAS_TEST_PFX_PW".to_string()),
+            ca_file: None,
+        };
+        let runner = SystemRunner;
+        let p7m = fs::read(dir.join("msg.p7m")).unwrap();
+        let decrypted = decrypt_p7m_bytes_with_password(&p7m, &config, Some("p12pass"), &runner)
+            .expect("decrypt p7m with pfx");
+        assert_eq!(decrypted.bytes, plain);
+
+        // 直接加密的 MIME：解出正文。
+        let inspected = inspect_decrypted_payload(&decrypted.bytes, &config, &runner);
+        assert_eq!(
+            inspected.body_text.as_deref(),
+            Some("Hello synthetic S/MIME\r\n")
+        );
+        assert!(inspected.verify.is_none());
+        assert!(inspected.error.is_none());
+
+        // sign-then-encrypt：内层 DER signedData。
+        run_openssl(
+            &[
+                "cms",
+                "-sign",
+                "-binary",
+                "-nodetach",
+                "-md",
+                "sha256",
+                "-outform",
+                "DER",
+                "-in",
+                "plain.eml",
+                "-signer",
+                "cert.pem",
+                "-inkey",
+                "key.pem",
+                "-certfile",
+                "other-cert.pem",
+                "-out",
+                "signed.der",
+            ],
+            &dir,
+        );
+        run_openssl(
+            &[
+                "cms",
+                "-encrypt",
+                "-binary",
+                "-aes128",
+                "-outform",
+                "DER",
+                "-in",
+                "signed.der",
+                "-out",
+                "signed.p7m",
+                "cert.pem",
+            ],
+            &dir,
+        );
+        let signed_p7m = fs::read(dir.join("signed.p7m")).unwrap();
+        let decrypted_signed =
+            decrypt_p7m_bytes_with_password(&signed_p7m, &config, Some("p12pass"), &runner)
+                .expect("decrypt signed p7m");
+        assert_eq!(
+            decrypted_signed.bytes,
+            fs::read(dir.join("signed.der")).unwrap()
+        );
+
+        let inspected = inspect_decrypted_payload(&decrypted_signed.bytes, &config, &runner);
+        assert_eq!(
+            inspected.body_text.as_deref(),
+            Some("Hello synthetic S/MIME\r\n")
+        );
+        let verify = inspected.verify.expect("inner signature");
+        assert_eq!(verify.status, SmimeVerifyStatus::Valid);
+        assert!(verify.warning.unwrap().contains("not verified"));
+        assert_eq!(
+            verify.signer.unwrap().email.as_deref(),
+            Some("test@example.com")
+        );
+
+        // 配置 ca_file=self-signed cert：链校验通过且无 warning。
+        let ca_config = SmimeConfig {
+            ca_file: Some(dir.join("cert.pem")),
+            ..config.clone()
+        };
+        let inspected = inspect_decrypted_payload(&decrypted_signed.bytes, &ca_config, &runner);
+        assert_eq!(
+            inspected.body_text.as_deref(),
+            Some("Hello synthetic S/MIME\r\n")
+        );
+        let verify = inspected.verify.expect("inner signature with CA");
+        assert_eq!(verify.status, SmimeVerifyStatus::Valid);
+        assert!(verify.warning.is_none(), "warning={:?}", verify.warning);
+
+        // 错误的 CA：验签失败但仍用 -noverify 回退解出正文，状态不得是 valid。
+        let wrong_ca_config = SmimeConfig {
+            ca_file: Some(dir.join("other-cert.pem")),
+            ..config.clone()
+        };
+        let inspected =
+            inspect_decrypted_payload(&decrypted_signed.bytes, &wrong_ca_config, &runner);
+        assert_eq!(
+            inspected.body_text.as_deref(),
+            Some("Hello synthetic S/MIME\r\n")
+        );
+        let verify = inspected.verify.expect("inner signature wrong CA");
+        assert_eq!(verify.status, SmimeVerifyStatus::Invalid);
+        assert!(verify.error.is_some());
+
+        // detached smime.p7s：匹配原文成功，篡改后失败，无原文为 unverified。
+        run_openssl(
+            &[
+                "cms",
+                "-sign",
+                "-binary",
+                "-md",
+                "sha256",
+                "-outform",
+                "DER",
+                "-in",
+                "plain.eml",
+                "-signer",
+                "cert.pem",
+                "-inkey",
+                "key.pem",
+                "-certfile",
+                "other-cert.pem",
+                "-out",
+                "detached.p7s",
+            ],
+            &dir,
+        );
+        let sig = fs::read(dir.join("detached.p7s")).unwrap();
+        let valid = verify_detached_p7s(&sig, Some(plain), &config, &runner);
+        assert_eq!(valid.status, SmimeVerifyStatus::Valid);
+        assert_eq!(
+            valid.signer.unwrap().email.as_deref(),
+            Some("test@example.com")
+        );
+        let tampered = verify_detached_p7s(
+            &sig,
+            Some(b"Content-Type: text/plain\r\n\r\nBad\r\n"),
+            &config,
+            &runner,
+        );
+        assert_eq!(tampered.status, SmimeVerifyStatus::Invalid);
+        assert!(tampered.signer.is_some());
+        let no_content = verify_detached_p7s(&sig, None, &config, &runner);
+        assert_eq!(no_content.status, SmimeVerifyStatus::Unverified);
+        let with_ca = verify_detached_p7s(&sig, Some(plain), &ca_config, &runner);
+        assert_eq!(with_ca.status, SmimeVerifyStatus::Valid);
+        assert!(with_ca.warning.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -79,7 +79,7 @@ pub fn resolve_message(store: &Store, query: &str) -> Result<StoredMessage> {
 /// 只有非空 `Data` 且未截断才更新为 `body_state='full'`：
 /// - `Truncated=1`：不标记 full（必要时保存截断文本为 partial），返回 warning 与 `truncated=true`；
 /// - `Data` 缺失/为空（例如已知 S/MIME 加密邮件）：保持原 `body_state`/正文，返回 warning/hint；
-/// - 已知 S/MIME 加密邮件的自动 Fetch 不请求服务器，保持 P8 `smime_hint`。
+/// - 已知 S/MIME 加密邮件的自动 Fetch 不请求服务器，保留 `smime_hint`。
 pub fn ensure_full_body(
     store: &Store,
     transport: &dyn CommandTransport,
@@ -100,7 +100,7 @@ pub fn ensure_full_body(
             fetched: false,
             truncated: false,
             warning: Some(format!(
-                "message {} is S/MIME encrypted; decryption is supported in P8; keeping existing body state",
+                "message {} is S/MIME encrypted; skipping body fetch and keeping existing body state",
                 message.server_id
             )),
         });
@@ -124,13 +124,11 @@ pub fn ensure_full_body(
             let truncated = fetched_body.truncated;
             let data = fetched_body.data;
             if encrypted {
-                let hint = smime_hint(message)
-                    .unwrap_or("S/MIME encrypted message; decryption is supported in P8");
                 return Ok(FetchOutcome {
                     fetched: true,
                     truncated,
                     warning: Some(format!(
-                        "fetched body for message {} is S/MIME encrypted ({hint}); keeping existing body state",
+                        "fetched body for message {} is S/MIME encrypted; keeping existing body state",
                         message.server_id
                     )),
                 });
@@ -221,59 +219,36 @@ pub fn read_message(
     })
 }
 
-/// 判断是否已知为 S/MIME 加密邮件（字段或 `smime.p7m` 附件）。
-pub fn is_smime_encrypted(message: &StoredMessage) -> bool {
-    if message.smime.as_deref() == Some("encrypted") {
-        return true;
-    }
-    message.attachments.iter().any(|attachment| {
-        let mut names = Vec::new();
-        if let Some(name) = &attachment.display_name {
-            names.push(name.to_lowercase());
-        }
-        names.push(attachment.file_reference.to_lowercase());
-        names.iter().any(|name| {
-            name.ends_with("smime.p7m") || name.contains("smime.p7m") || name.ends_with(".p7m")
-        })
-    })
+/// 按 `smime` 字段与附件名（basename 精确匹配 `.p7m` / `.p7s`）判断 S/MIME 类型。
+fn smime_kind_from_message(message: &StoredMessage) -> Option<crate::smime::SmimeKind> {
+    let names = message.attachments.iter().flat_map(|attachment| {
+        [
+            attachment.display_name.as_deref(),
+            Some(attachment.file_reference.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+    });
+    crate::smime::detect_kind_from_names(message.smime.as_deref(), names)
 }
 
-/// S/MIME 提示（P3 不解密/验签，只提示 P8 支持）。
+/// 判断是否已知为 S/MIME 加密邮件（字段或 `smime.p7m` 附件）。
+pub fn is_smime_encrypted(message: &StoredMessage) -> bool {
+    smime_kind_from_message(message) == Some(crate::smime::SmimeKind::Encrypted)
+}
+
+/// S/MIME 提示。
 ///
-/// 依据 `message.smime`（P8 之前为 NULL）或附件名 `smime.p7m` / `smime.p7s` 判断。
+/// 依据 `message.smime`（P8 之前为 NULL）或附件名 `smime.p7m` / `smime.p7s` 判断；
+/// 只描述已知类型，不承诺具体阶段或处理结果。
 pub fn smime_hint(message: &StoredMessage) -> Option<&'static str> {
-    match message.smime.as_deref() {
-        Some("encrypted") => {
-            return Some("S/MIME encrypted message; decryption is supported in P8");
-        }
-        Some("signed") => {
-            return Some("S/MIME signed message; signature verification is supported in P8");
-        }
-        Some(_) => {
-            return Some("S/MIME message; decryption/verification is supported in P8");
-        }
-        None => {}
-    }
-    let mut signed = false;
-    for attachment in &message.attachments {
-        let mut names: Vec<String> = Vec::new();
-        if let Some(name) = &attachment.display_name {
-            names.push(name.to_lowercase());
-        }
-        names.push(attachment.file_reference.to_lowercase());
-        for name in names {
-            if name.ends_with("smime.p7m") || name.contains("smime.p7m") || name.ends_with(".p7m") {
-                return Some("S/MIME encrypted message; decryption is supported in P8");
-            }
-            if name.ends_with("smime.p7s") || name.contains("smime.p7s") || name.ends_with(".p7s") {
-                signed = true;
-            }
-        }
-    }
-    if signed {
-        Some("S/MIME signed message; signature verification is supported in P8")
-    } else {
-        None
+    match smime_kind_from_message(message) {
+        Some(crate::smime::SmimeKind::Encrypted) => Some("S/MIME encrypted message"),
+        Some(crate::smime::SmimeKind::Signed) => Some("S/MIME signed message"),
+        None => match message.smime.as_deref() {
+            Some(_) => Some("S/MIME message"),
+            None => None,
+        },
     }
 }
 
@@ -651,9 +626,11 @@ mod tests {
         assert!(smime_hint(&message).is_none());
 
         message.smime = Some("encrypted".to_string());
-        assert!(smime_hint(&message).unwrap().contains("P8"));
+        assert_eq!(smime_hint(&message), Some("S/MIME encrypted message"));
         message.smime = Some("signed".to_string());
-        assert!(smime_hint(&message).unwrap().contains("P8"));
+        assert_eq!(smime_hint(&message), Some("S/MIME signed message"));
+        message.smime = Some("other".to_string());
+        assert_eq!(smime_hint(&message), Some("S/MIME message"));
         message.smime = None;
 
         message.attachments = vec![crate::store::StoredAttachment {
@@ -665,7 +642,8 @@ mod tests {
             content_id: None,
             local_path: None,
         }];
-        assert!(smime_hint(&message).unwrap().contains("encrypted"));
+        assert_eq!(smime_hint(&message), Some("S/MIME encrypted message"));
+        assert!(is_smime_encrypted(&message));
 
         message.attachments = vec![crate::store::StoredAttachment {
             id: 2,
@@ -676,7 +654,21 @@ mod tests {
             content_id: None,
             local_path: None,
         }];
-        assert!(smime_hint(&message).unwrap().contains("signed"));
+        assert_eq!(smime_hint(&message), Some("S/MIME signed message"));
+        assert!(!is_smime_encrypted(&message));
+
+        // `.p7m.txt` 不是 S/MIME 附件名。
+        message.attachments = vec![crate::store::StoredAttachment {
+            id: 4,
+            display_name: Some("smime.p7m.txt".to_string()),
+            file_reference: "ref4".to_string(),
+            size: None,
+            is_inline: false,
+            content_id: None,
+            local_path: None,
+        }];
+        assert!(smime_hint(&message).is_none());
+        assert!(!is_smime_encrypted(&message));
 
         message.attachments = vec![crate::store::StoredAttachment {
             id: 3,
@@ -796,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn smime_encrypted_automatic_fetch_skips_and_keeps_p8_hint() {
+    fn smime_encrypted_automatic_fetch_skips_and_keeps_accurate_hint() {
         let (_db, store, folder_id) = setup("fetch_smime");
         let id = store
             .upsert_message(
@@ -822,12 +814,17 @@ mod tests {
         let outcome = read_message(&store, &transport, &id.to_string(), false).unwrap();
         assert!(!outcome.fetched);
         let warning = outcome.fetch_warning.expect("smime warning");
-        assert!(warning.contains("S/MIME"), "warning={warning}");
-        assert!(warning.contains("P8"), "warning={warning}");
+        assert!(warning.contains("S/MIME encrypted"), "warning={warning}");
+        assert!(!warning.contains("P8"), "warning={warning}");
+        assert!(
+            warning.contains("keeping existing body state"),
+            "warning={warning}"
+        );
         assert_eq!(outcome.message.body_state, BODY_STATE_MISSING);
         assert!(transport.requests().is_empty());
-        let hint = smime_hint(&outcome.message).expect("P8 hint");
-        assert!(hint.contains("encrypted") && hint.contains("P8"));
+        let hint = smime_hint(&outcome.message).expect("smime hint");
+        assert_eq!(hint, "S/MIME encrypted message");
+        assert!(!hint.contains("P8"));
         let stored = store.get_message(id).unwrap().unwrap();
         assert_eq!(stored.body_state, BODY_STATE_MISSING);
     }
