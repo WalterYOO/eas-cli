@@ -18,7 +18,19 @@
 //!
 //! 响应：`ItemOperations.Status`、`Response/Fetch/Status`、
 //! `Response/Fetch/Properties/AirSyncBase:Body/Data`。实测正文 `Data` 为 `STR_I` 字符串；
-//! 若服务器返回 `OPAQUE`，按 UTF-8 lossy 解码。附件（`FileReference`）下载留到 P4。
+//! 若服务器返回 `OPAQUE`，按 UTF-8 lossy 解码。
+//!
+//! 附件下载（DESIGN.md §4.3 / PLAN.md P4）：
+//! ```xml
+//! <ItemOperations xmlns="ItemOperations">
+//!   <Fetch>
+//!     <Store>Mailbox</Store>
+//!     <FileReference xmlns="AirSyncBase">{file_reference}</FileReference>
+//!   </Fetch>
+//! </ItemOperations>
+//! ```
+//! 响应取 `Response/Fetch/Properties/ItemOperations:Data`（base64；允许换行/空白），
+//! 严格校验后解码为附件原始字节。
 
 use crate::eas::status;
 use crate::error::{Error, Result};
@@ -62,6 +74,105 @@ pub fn build_fetch_body_request(
 /// 使用默认 `TruncationSize=50000` 构造 Fetch 正文请求。
 pub fn build_fetch_body_request_default(folder_id: &str, server_id: &str) -> Result<Vec<u8>> {
     build_fetch_body_request(folder_id, server_id, DEFAULT_FETCH_TRUNCATION_SIZE)
+}
+
+/// 构造按 FileReference 取附件的 ItemOperations Fetch 请求（WBXML bytes）。
+///
+/// `Store` 在 ItemOperations 页，`FileReference` 在 AirSyncBase 页。
+pub fn build_fetch_attachment_request(file_reference: &str) -> Result<Vec<u8>> {
+    let fetch = WbxmlNode::with_children(
+        PAGE_ITEM_OPERATIONS,
+        "Fetch",
+        vec![
+            WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Store", "Mailbox"),
+            WbxmlNode::text(PAGE_AIRSYNC_BASE, "FileReference", file_reference),
+        ],
+    );
+    let root = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "ItemOperations", vec![fetch]);
+    Ok(encode(&root)?)
+}
+
+/// 解析 ItemOperations Fetch 附件响应并返回解码后的附件字节。
+///
+/// - 顶层 `ItemOperations:Status` 必须存在且为 1；`Response/Fetch:Status` 存在时也必须为 1，
+///   否则返回可读 [`Error::Protocol`]。
+/// - 取 `Response/Fetch/Properties/ItemOperations:Data`；`Text` 与 `OPAQUE` 都按 base64
+///   字符串处理（允许换行/空白），严格校验非法 base64。
+/// - `Data` 节点缺失返回可读错误；存在但为空（或节点无内容）视为合法的 0 字节附件。
+pub fn parse_fetch_attachment_response(bytes: &[u8]) -> Result<Vec<u8>> {
+    use base64::Engine;
+
+    if bytes.is_empty() {
+        return Err(Error::Protocol(
+            "ItemOperations Fetch attachment response is empty".to_string(),
+        ));
+    }
+    let nodes = decode(bytes)
+        .map_err(|err| Error::Protocol(format!("invalid ItemOperations WBXML response: {err}")))?;
+    let root = nodes
+        .iter()
+        .find(|node| node.page == PAGE_ITEM_OPERATIONS && node.name == Some("ItemOperations"))
+        .ok_or_else(|| {
+            Error::Protocol("ItemOperations response missing ItemOperations element".to_string())
+        })?;
+
+    let top_status = root
+        .child_named(PAGE_ITEM_OPERATIONS, "Status")
+        .and_then(WbxmlNode::text_value)
+        .ok_or_else(|| Error::Protocol("ItemOperations response missing Status".to_string()))?;
+    let top_status: u16 = top_status.trim().parse().map_err(|_| {
+        Error::Protocol(format!(
+            "ItemOperations response has invalid Status value: {:?}",
+            top_status
+        ))
+    })?;
+    status::ensure_success("ItemOperations", top_status)?;
+
+    let fetch = root
+        .child_named(PAGE_ITEM_OPERATIONS, "Response")
+        .and_then(|response| response.child_named(PAGE_ITEM_OPERATIONS, "Fetch"))
+        .ok_or_else(|| {
+            Error::Protocol("ItemOperations response missing Response/Fetch".to_string())
+        })?;
+
+    if let Some(fetch_status) = fetch
+        .child_named(PAGE_ITEM_OPERATIONS, "Status")
+        .and_then(WbxmlNode::text_value)
+    {
+        let code: u16 = fetch_status.trim().parse().map_err(|_| {
+            Error::Protocol(format!(
+                "ItemOperations Fetch has invalid Status value: {:?}",
+                fetch_status
+            ))
+        })?;
+        status::ensure_success("ItemOperations Fetch", code)?;
+    }
+
+    let properties = fetch
+        .child_named(PAGE_ITEM_OPERATIONS, "Properties")
+        .ok_or_else(|| {
+            Error::Protocol("ItemOperations Fetch response missing Properties".to_string())
+        })?;
+    let data = properties
+        .child_named(PAGE_ITEM_OPERATIONS, "Data")
+        .ok_or_else(|| {
+            Error::Protocol(
+                "ItemOperations Fetch attachment response missing Properties/Data".to_string(),
+            )
+        })?;
+    let encoded = match &data.value {
+        WbxmlValue::Text(text) => text.clone(),
+        WbxmlValue::Opaque(raw) => String::from_utf8(raw.clone()).map_err(|_| {
+            Error::Protocol(
+                "ItemOperations Fetch attachment Data is not valid UTF-8 base64".to_string(),
+            )
+        })?,
+        WbxmlValue::None => String::new(),
+    };
+    let cleaned: String = encoded.chars().filter(|ch| !ch.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .map_err(|err| Error::Protocol(format!("invalid base64 in attachment Data: {err}")))
 }
 
 /// ItemOperations Fetch 响应中的正文信息。
@@ -453,5 +564,163 @@ mod tests {
             parse_fetch_body_response(&raw).unwrap().data.as_deref(),
             Some("ok")
         );
+    }
+
+    #[test]
+    fn build_attachment_request_matches_golden_bytes() {
+        let expected = vec![
+            0x03, 0x01, 0x6A, 0x00, // header
+            0x00, 0x14, // SWITCH_PAGE ItemOperations (20)
+            0x45, // ItemOperations
+            0x46, // Fetch
+            0x47, 0x03, b'M', b'a', b'i', b'l', b'b', b'o', b'x', 0x00,
+            0x01, // Store "Mailbox"
+            0x00, 0x11, // SWITCH_PAGE AirSyncBase (17)
+            0x51, 0x03, b'a', b'b', b'c', b':', b'1', 0x00, 0x01, // FileReference "abc:1"
+            0x01, // END Fetch
+            0x01, // END ItemOperations
+        ];
+        assert_eq!(
+            build_fetch_attachment_request("abc:1").expect("build attachment request"),
+            expected
+        );
+    }
+
+    #[test]
+    fn parses_raw_attachment_fixture_with_wrapped_base64() {
+        // 固定原始字节夹具：base64 按 8 列换行包装，内容为合成字节。
+        let raw = include_bytes!("../../tests/fixtures/fetch_attachment_raw.wbxml");
+        let decoded = parse_fetch_attachment_response(raw).expect("parse raw attachment fixture");
+        assert_eq!(decoded, b"hello synthetic attachment\n");
+    }
+
+    #[test]
+    fn parses_opaque_and_empty_attachment_data() {
+        // OPAQUE 承载 base64 字符串。
+        let raw = include_bytes!("../../tests/fixtures/fetch_attachment_opaque.wbxml");
+        let decoded = parse_fetch_attachment_response(raw).expect("parse opaque attachment");
+        assert_eq!(decoded, b"hello synthetic attachment\n");
+
+        // 空 Data（STR_I 空串）与无内容 Data 都合法 → 0 字节。
+        for data_node in [
+            WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Data", ""),
+            WbxmlNode::new(PAGE_ITEM_OPERATIONS, "Data"),
+            WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Data", " \n\t "),
+        ] {
+            let properties =
+                WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Properties", vec![data_node]);
+            let fetch = WbxmlNode::with_children(
+                PAGE_ITEM_OPERATIONS,
+                "Fetch",
+                vec![
+                    WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Status", "1"),
+                    properties,
+                ],
+            );
+            let root = WbxmlNode::with_children(
+                PAGE_ITEM_OPERATIONS,
+                "ItemOperations",
+                vec![
+                    WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Status", "1"),
+                    WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Response", vec![fetch]),
+                ],
+            );
+            let raw = encode(&root).expect("encode empty data response");
+            assert_eq!(
+                parse_fetch_attachment_response(&raw).expect("empty data is valid"),
+                Vec::<u8>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn raw_attachment_error_fixtures_return_readable_protocol_errors() {
+        let raw = include_bytes!("../../tests/fixtures/fetch_attachment_status_error.wbxml");
+        let err = parse_fetch_attachment_response(raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let message = err.to_string();
+        assert!(message.contains("ItemOperations"));
+        assert!(message.contains('2'));
+
+        let raw = include_bytes!("../../tests/fixtures/fetch_attachment_fetch_status_error.wbxml");
+        let err = parse_fetch_attachment_response(raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let message = err.to_string();
+        assert!(message.contains("ItemOperations Fetch"));
+        assert!(message.contains('9'));
+        assert!(message.contains("InvalidSyncKey"));
+
+        let raw = include_bytes!("../../tests/fixtures/fetch_attachment_invalid_base64.wbxml");
+        let err = parse_fetch_attachment_response(raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let message = err.to_string();
+        assert!(message.contains("base64"));
+        assert!(!message.contains("not-base64"));
+
+        let raw = include_bytes!("../../tests/fixtures/fetch_attachment_missing_data.wbxml");
+        let err = parse_fetch_attachment_response(raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("Data"));
+    }
+
+    #[test]
+    fn attachment_parser_rejects_malformed_wbxml_and_missing_containers() {
+        assert!(matches!(
+            parse_fetch_attachment_response(&[]),
+            Err(Error::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_fetch_attachment_response(&[0xFF]),
+            Err(Error::Protocol(_))
+        ));
+
+        // 缺 Status。
+        let root = WbxmlNode::with_children(
+            PAGE_ITEM_OPERATIONS,
+            "ItemOperations",
+            vec![WbxmlNode::with_children(
+                PAGE_ITEM_OPERATIONS,
+                "Response",
+                vec![WbxmlNode::with_children(
+                    PAGE_ITEM_OPERATIONS,
+                    "Fetch",
+                    vec![],
+                )],
+            )],
+        );
+        let raw = encode(&root).unwrap();
+        let err = parse_fetch_attachment_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("Status"));
+
+        // 缺 Response/Fetch。
+        let root = WbxmlNode::with_children(
+            PAGE_ITEM_OPERATIONS,
+            "ItemOperations",
+            vec![WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Status", "1")],
+        );
+        let raw = encode(&root).unwrap();
+        let err = parse_fetch_attachment_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("Fetch"));
+
+        // Fetch 存在但缺 Properties。
+        let fetch = WbxmlNode::with_children(
+            PAGE_ITEM_OPERATIONS,
+            "Fetch",
+            vec![WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Status", "1")],
+        );
+        let root = WbxmlNode::with_children(
+            PAGE_ITEM_OPERATIONS,
+            "ItemOperations",
+            vec![
+                WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Status", "1"),
+                WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Response", vec![fetch]),
+            ],
+        );
+        let raw = encode(&root).unwrap();
+        let err = parse_fetch_attachment_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("Properties"));
     }
 }

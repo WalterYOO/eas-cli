@@ -30,9 +30,10 @@ use crate::eas::folder_sync;
 use crate::eas::models::Folder;
 use crate::eas::transport::{Transport, TransportConfig};
 use crate::error::{Error, Result};
+use crate::service::attachments as attachments_service;
 use crate::service::read as read_service;
 use crate::service::sync as sync_service;
-use crate::store::{Store, StoredMessage};
+use crate::store::{Store, StoredAttachment, StoredMessage};
 
 fn main() {
     let cli = Cli::parse();
@@ -67,6 +68,12 @@ fn run(cli: Cli) -> Result<()> {
             cli.json,
         ),
         Command::Read { id, fetch } => run_read(&config_path, &id, fetch, cli.json),
+        Command::Attachments { id } => run_attachments(&config_path, &id, cli.json),
+        Command::Download {
+            id,
+            attach_id,
+            output,
+        } => run_download(&config_path, &id, &attach_id, output.as_deref(), cli.json),
     }
 }
 
@@ -272,6 +279,69 @@ fn run_read(config_path: &Path, id: &str, force_fetch: bool, json: bool) -> Resu
         print!("{}", format_message_detail(&message, smime_hint));
     }
     Ok(())
+}
+
+fn run_attachments(config_path: &Path, id: &str, json: bool) -> Result<()> {
+    let config = config::load(config_path)?;
+    let _account = config.require_account()?;
+    let store = open_store()?;
+    let list = attachments_service::list_attachments(&store, id)?;
+
+    if json {
+        println!("{}", to_json(&list.attachments)?);
+    } else {
+        print!("{}", format_attachment_table(&list.attachments));
+    }
+    Ok(())
+}
+
+fn run_download(
+    config_path: &Path,
+    id: &str,
+    attach_id: &str,
+    out_path: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let store = open_store()?;
+    let attachments_dir = store::default_attachments_dir().ok_or_else(|| {
+        Error::Config("cannot determine attachments directory (HOME unset?)".to_string())
+    })?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+    let outcome = attachments_service::download_attachment(
+        &transport,
+        &store,
+        id,
+        attach_id,
+        out_path,
+        &attachments_dir,
+    )?;
+
+    if json {
+        let output = DownloadOutput {
+            path: &outcome.path,
+            bytes: outcome.bytes,
+            size_mismatch: outcome.size_mismatch,
+            warning: outcome.warning.as_deref(),
+            attachment: &outcome.attachment,
+        };
+        println!("{}", to_json(&output)?);
+    } else {
+        print!("{}", format_download_outcome(&outcome));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct DownloadOutput<'a> {
+    path: &'a str,
+    bytes: usize,
+    size_mismatch: bool,
+    warning: Option<&'a str>,
+    #[serde(flatten)]
+    attachment: &'a StoredAttachment,
 }
 
 /// 解析凭据并在需要时 Fetch 正文；Fetch 所需的凭据解析遇到 Auth 错误且本地已有正文时
@@ -533,6 +603,96 @@ fn sanitize_body_text(text: &str) -> String {
             ch if ch.is_control() => {}
             ch => out.push(ch),
         }
+    }
+    out
+}
+
+fn format_attachment_table(attachments: &[StoredAttachment]) -> String {
+    if attachments.is_empty() {
+        return "no attachments\n".to_string();
+    }
+    const NAME_MAX_WIDTH: usize = 40;
+    let headers = ["id", "display_name", "size", "file_reference", "local_path"];
+    let rows: Vec<[String; 5]> = attachments
+        .iter()
+        .map(|attachment| {
+            let raw_name = attachment.display_name.as_deref().unwrap_or("");
+            let name = sanitize_cell(raw_name);
+            let name = if name.is_empty() {
+                "-".to_string()
+            } else {
+                truncate_to_width(&name, NAME_MAX_WIDTH)
+            };
+            let size = attachment
+                .size
+                .map(|size| size.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let local_path = attachment
+                .local_path
+                .as_deref()
+                .map(sanitize_cell)
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| "-".to_string());
+            [
+                attachment.id.to_string(),
+                name,
+                size,
+                sanitize_cell(&attachment.file_reference),
+                local_path,
+            ]
+        })
+        .collect();
+
+    let mut widths = [0usize; 5];
+    for (index, header) in headers.iter().enumerate() {
+        widths[index] = display_width(header);
+    }
+    for row in &rows {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(display_width(cell));
+        }
+    }
+
+    let mut out = String::new();
+    let header_cells: Vec<String> = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| {
+            if index + 1 == headers.len() {
+                header.to_string()
+            } else {
+                pad_to_width(header, widths[index])
+            }
+        })
+        .collect();
+    out.push_str(&header_cells.join("  "));
+    out.push('\n');
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(index, cell)| {
+                if index + 1 == row.len() {
+                    cell.clone()
+                } else {
+                    pad_to_width(cell, widths[index])
+                }
+            })
+            .collect();
+        out.push_str(&cells.join("  "));
+        out.push('\n');
+    }
+    out
+}
+
+fn format_download_outcome(outcome: &attachments_service::DownloadOutcome) -> String {
+    let mut out = format!(
+        "Saved: {}\nBytes: {}\n",
+        sanitize_cell(&outcome.path),
+        outcome.bytes
+    );
+    if let Some(warning) = &outcome.warning {
+        out.push_str(&format!("Warning: {}\n", sanitize_cell(warning)));
     }
     out
 }
@@ -1514,5 +1674,109 @@ mod tests {
         assert_eq!(value["truncated"], true);
         assert_eq!(value["fetch_warning"], "truncated body");
         assert_eq!(value["id"], 4);
+    }
+
+    #[test]
+    fn format_attachment_table_lists_rows_and_empty_state() {
+        assert_eq!(format_attachment_table(&[]), "no attachments\n");
+
+        let attachments = vec![
+            StoredAttachment {
+                id: 3,
+                display_name: Some("smime.p7s".to_string()),
+                file_reference: "1:abc:1".to_string(),
+                size: Some(2665),
+                is_inline: false,
+                content_id: None,
+                local_path: Some("/tmp/attachments/1_abc/smime.p7s".to_string()),
+            },
+            StoredAttachment {
+                id: 4,
+                display_name: Some(format!("bad\nname_{}", "x".repeat(100))),
+                file_reference: "1:abc:2".to_string(),
+                size: None,
+                is_inline: true,
+                content_id: Some("cid".to_string()),
+                local_path: None,
+            },
+        ];
+        let table = format_attachment_table(&attachments);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("id"));
+        assert!(lines[0].contains("display_name"));
+        assert!(lines[0].contains("local_path"));
+        assert!(lines[1].contains("smime.p7s"));
+        assert!(lines[1].contains("2665"));
+        assert!(lines[1].contains("1:abc:1"));
+        assert!(lines[1].contains("/tmp/attachments/1_abc/smime.p7s"));
+        assert!(!lines[2].contains('\n'));
+        assert!(lines[2].contains("…"));
+        // 无 local_path 显示 '-'。
+        let id_pos = lines[2].find('4').unwrap();
+        let tail = &lines[2][id_pos..];
+        assert!(tail.ends_with('-'));
+    }
+
+    #[test]
+    fn format_download_outcome_prints_path_bytes_and_warning() {
+        let attachment = StoredAttachment {
+            id: 1,
+            display_name: Some("a.txt".to_string()),
+            file_reference: "ref".to_string(),
+            size: Some(10),
+            is_inline: false,
+            content_id: None,
+            local_path: Some("/tmp/a.txt".to_string()),
+        };
+        let outcome = attachments_service::DownloadOutcome {
+            path: "/tmp/a.txt".to_string(),
+            bytes: 4,
+            size_mismatch: false,
+            warning: None,
+            attachment: attachment.clone(),
+        };
+        let text = format_download_outcome(&outcome);
+        assert!(text.contains("Saved: /tmp/a.txt"));
+        assert!(text.contains("Bytes: 4"));
+        assert!(!text.contains("Warning"));
+
+        let outcome = attachments_service::DownloadOutcome {
+            size_mismatch: true,
+            warning: Some("size mismatch: expected 10, got 4".to_string()),
+            ..outcome
+        };
+        let text = format_download_outcome(&outcome);
+        assert!(text.contains("Warning: size mismatch"));
+    }
+
+    #[test]
+    fn download_output_json_includes_path_bytes_mismatch_and_attachment() {
+        let attachment = StoredAttachment {
+            id: 7,
+            display_name: Some("报告.pdf".to_string()),
+            file_reference: "1:abc:1".to_string(),
+            size: Some(4),
+            is_inline: false,
+            content_id: None,
+            local_path: Some("/tmp/报告.pdf".to_string()),
+        };
+        let output = DownloadOutput {
+            path: "/tmp/报告.pdf",
+            bytes: 4,
+            size_mismatch: true,
+            warning: Some("size mismatch"),
+            attachment: &attachment,
+        };
+        let json = to_json(&output).expect("json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+        assert_eq!(value["path"], "/tmp/报告.pdf");
+        assert_eq!(value["bytes"], 4);
+        assert_eq!(value["size_mismatch"], true);
+        assert_eq!(value["warning"], "size mismatch");
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["display_name"], "报告.pdf");
+        assert_eq!(value["file_reference"], "1:abc:1");
+        assert_eq!(value["local_path"], "/tmp/报告.pdf");
     }
 }

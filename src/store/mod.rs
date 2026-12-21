@@ -440,6 +440,22 @@ impl Store {
         Ok(updated > 0)
     }
 
+    /// 记录附件已下载到本地的路径。
+    ///
+    /// 返回 `true` 表示更新成功；`false` 表示找不到该附件行，调用方应视为失败
+    /// （不得静默忽略，需报错并清理/报告已写文件）。
+    pub fn update_attachment_local_path(
+        &self,
+        attachment_id: i64,
+        local_path: &str,
+    ) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE attachment SET local_path = ?1 WHERE id = ?2",
+            params![local_path, attachment_id],
+        )?;
+        Ok(updated > 0)
+    }
+
     pub fn get_message(&self, message_id: i64) -> Result<Option<StoredMessage>> {
         let mut base = self
             .conn

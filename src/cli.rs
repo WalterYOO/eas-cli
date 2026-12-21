@@ -1,6 +1,7 @@
 //! CLI 定义（clap derive）。
 //!
-//! 子命令：`login` / `whoami` / `folders`（P2）、`sync` / `list` / `read`（P3）；
+//! 子命令：`login` / `whoami` / `folders`（P2）、`sync` / `list` / `read`（P3）、
+//! `attachments` / `download`（P4）；
 //! 全局 `--config PATH`、`--json`。
 
 use std::path::PathBuf;
@@ -92,6 +93,25 @@ pub enum Command {
         /// 强制重新通过 ItemOperations Fetch 取全文
         #[arg(long = "fetch")]
         fetch: bool,
+    },
+
+    /// 列出邮件附件（本地 message id 或 ServerId 唯一前缀）
+    Attachments {
+        /// 本地 message id 或 ServerId（唯一前缀）
+        id: String,
+    },
+
+    /// 下载邮件附件（ItemOperations Fetch，写入 attachments 目录或 -o PATH）
+    Download {
+        /// 本地 message id 或 ServerId（唯一前缀）
+        id: String,
+
+        /// 本地 attachment id 或 file_reference（唯一前缀）
+        attach_id: String,
+
+        /// 保存路径（省略时写入默认 attachments 目录；给出时自动创建父目录）
+        #[arg(short = 'o', long = "output", value_name = "PATH")]
+        output: Option<PathBuf>,
     },
 }
 
@@ -287,6 +307,70 @@ mod tests {
         );
 
         assert!(parse(&["eas-cli", "read"]).is_err());
+    }
+
+    #[test]
+    fn parses_attachments_and_download() {
+        let cli = parse(&["eas-cli", "attachments", "42"]).expect("parse attachments");
+        assert_eq!(
+            cli.command,
+            Command::Attachments {
+                id: "42".to_string(),
+            }
+        );
+
+        let cli = parse(&["eas-cli", "attachments", "1:abc", "--json"]).expect("parse attachments");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Attachments {
+                id: "1:abc".to_string(),
+            }
+        );
+
+        let cli = parse(&["eas-cli", "download", "42", "7"]).expect("parse download");
+        assert_eq!(
+            cli.command,
+            Command::Download {
+                id: "42".to_string(),
+                attach_id: "7".to_string(),
+                output: None,
+            }
+        );
+
+        let cli = parse(&[
+            "eas-cli",
+            "--json",
+            "download",
+            "1:abc",
+            "1:abc:1",
+            "-o",
+            "/tmp/out.bin",
+        ])
+        .expect("parse download -o");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Download {
+                id: "1:abc".to_string(),
+                attach_id: "1:abc:1".to_string(),
+                output: Some(PathBuf::from("/tmp/out.bin")),
+            }
+        );
+
+        let cli = parse(&["eas-cli", "download", "42", "7", "--output", "x.bin"])
+            .expect("parse download --output");
+        assert_eq!(
+            cli.command,
+            Command::Download {
+                id: "42".to_string(),
+                attach_id: "7".to_string(),
+                output: Some(PathBuf::from("x.bin")),
+            }
+        );
+
+        assert!(parse(&["eas-cli", "attachments"]).is_err());
+        assert!(parse(&["eas-cli", "download", "42"]).is_err());
     }
 
     #[test]
