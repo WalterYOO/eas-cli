@@ -42,3 +42,12 @@
 - **软删除 vs 永久删除**：`DeletesAsMoves=1` 把消息移入已删除文件夹（`4:<后缀>`），源文件夹后续普通 Sync 会下发 `Commands/Delete`；`DeletesAsMoves=0`（含在已删除文件夹中删除）为永久删除，之后两处都不再出现。
 - **SyncKey 观察**：全量 bootstrap（SyncKey=0）后文件夹 key 回到 `1` → 后续页面 `101…`；本地较早的 key 会被服务器判为无效（`Status=3`），P3 的 invalid-key re-bootstrap 路径可自动恢复。变更请求返回失败（如 key 冲突/失效）时不得修改本地 DB。
 - **主控验收**：mark read/unread、move Inbox→垃圾邮件→Inbox、软删→已删除、永久删除均通过服务器全量 Sync 回读确认（`Email.Read` / 所在文件夹）。
+
+## P7 实测（2026-12-22）
+
+- **搜索**：本地 SQLite `LIKE`（对 `%`、`_`、`\` 用 `ESCAPE '\'` 转义 + 参数绑定），大小写仅 ASCII 不敏感（SQLite 默认）；搜索 `subject`/`from`/`body_text` 跨文件夹，按 `received_at DESC, id DESC` 排序，结果带 `folder_server_id`/`folder_name`。
+- **文件夹计数**：`folders` 的 `total`/`unread` 来自本地 DB（按 account + server_id 匹配的已同步消息），无 DB 不创建、计数为 0；不实时查服务器。
+- **同步输出**：人读模式 stdout 为每文件夹摘要行（末尾附 `(X ms)` 总耗时），进度写 stderr（`!quiet && !json` 时）；`--quiet` 当前只作用于 `sync`；`--quiet --json` 仍输出合法 JSON、stderr 为空。
+- **`sync --all`**：遍历邮件类型文件夹（2,3,4,5,12 等），跳过非邮件类型；每文件夹独立 key/分页。
+- **增量行为**：`Change` 只更新变化字段、`Delete` 删除源行并靠 FK 级联删附件；重复/不存在 Delete 幂等；失效 key 自动 re-bootstrap 一次。
+- **主控验收**：folders 计数与本地 SQLite 一致；search 字面量 `%` 仅命中真实含 `%` 的邮件；sync 正常/JSON/quiet/quiet+json/--all 行为均符合预期。

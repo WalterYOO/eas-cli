@@ -17,7 +17,7 @@
 | P4 | 附件（列表 + 下载） | ✅ 已完成 2026-12-22 | 下载附件字节数与服务器一致、PKCS7 魔数正确 |
 | P5 | 发信（raw MIME + 附件） | ✅ 已完成 2026-12-22 | `send` 给自己发信，Inbox 同步可见 |
 | P6 | 邮件状态变更（已读/移动/删除） | ✅ 已完成 2026-12-22 | 三种操作后服务器侧同步回读验证 |
-| P7 | 增量同步完善 + 本地搜索 + 杂项 | 待开始 | 二次 `sync` 只拉变化；`search` 有结果 |
+| P7 | 增量同步完善 + 本地搜索 + 杂项 | ✅ 已完成 2026-12-22 | 二次 `sync` 只拉变化；`search` 有结果 |
 | P8 | S/MIME 解密/验签 | 待开始 | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | 待开始 | `login` 存 Keychain；README/帮助完整 |
 
@@ -191,17 +191,24 @@ eas-cli delete <id> && eas-cli sync && 确认从 Inbox 消失
 
 ---
 
-## P7 · 增量同步完善 + 本地搜索 + 杂项
+## P7 · 增量同步完善 + 本地搜索 + 杂项（已完成）
 
 任务：
-- [ ] 增量同步：每天/多次 `sync` 只拉变化；正确应用 Change/Delete；冲突/失效 key 自动 re-bootstrap
-- [ ] `sync --all`：遍历所有邮件类型文件夹（2,3,4,5,12 等）
-- [ ] 未读数统计（`folders` 显示总数/未读）
-- [ ] `search <query>`：subject/from/body LIKE（可选 FTS5）
-- [ ] 同步进度/耗时提示；`--quiet` 静默供 cron
-- [ ] 日志脱敏检查
+- [x] 增量同步：每天/多次 `sync` 只拉变化；正确应用 Change/Delete；冲突/失效 key 自动 re-bootstrap
+- [x] `sync --all`：遍历所有邮件类型文件夹（2,3,4,5,12 等）
+- [x] 未读数统计（`folders` 显示总数/未读）
+- [x] `search <query>`：subject/from/body LIKE（可选 FTS5）
+- [x] 同步进度/耗时提示；`--quiet` 静默供 cron
+- [x] 日志脱敏检查
 
 **验收**：新邮件到达后（发一封测试信）`sync` 增量只返回新 1 封；`search` 命中；`--json` schema 稳定。
+
+**验收记录（2026-12-22，主控实测，隔离 HOME + 独立 DB）**：
+- `folders`：人读为 5 列 tab 表（含总数/未读），JSON 带数字 `total`/`unread`；与 SQLite 直接统计一致（收件箱 214/14、已发送 12/0，其余 0）；无 DB 时不创建、不报错、计数为 0。
+- `search`：`"P5"` 跨文件夹命中并带 `folder_server_id`/`folder_name`；`-f`/`--unread` 过滤生效；字面量 `%` 仅命中实际含 `%` 的 25 封（`escape_like` 正确）；空文件夹/无结果退出 0、JSON 为 `[]`；空 query 由 clap 拒绝（退出码 2）。
+- `sync`：正常模式 stdout 输出摘要、stderr 输出进度；JSON 含数值 `elapsed_ms`；`--quiet` 时 stdout/stderr 均为空；`--quiet --json` 仍输出合法 JSON 且 stderr 为空；`sync --all` 遍历 5 个邮件文件夹并落库。
+- 离线检查：`cargo fmt --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（286 passed）、`cargo clippy --offline --locked --all-targets -- -D warnings` 全通过。
+- 独立审查一轮：结论可合入，无 blocker/should-fix；5 条 nit（`sync --all` 每行重复总耗时、`--quiet` 仅 sync 生效、search 未按邮件文件夹类型过滤、SQLite LIKE 仅 ASCII 大小写不敏感、反斜杠/注入型 query 测试缺口）记录不改，均为文档化行为或可选改进。
 
 ---
 
