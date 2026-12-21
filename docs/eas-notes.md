@@ -51,3 +51,11 @@
 - **`sync --all`**：遍历邮件类型文件夹（2,3,4,5,12 等），跳过非邮件类型；每文件夹独立 key/分页。
 - **增量行为**：`Change` 只更新变化字段、`Delete` 删除源行并靠 FK 级联删附件；重复/不存在 Delete 幂等；失效 key 自动 re-bootstrap 一次。
 - **主控验收**：folders 计数与本地 SQLite 一致；search 字面量 `%` 仅命中真实含 `%` 的邮件；sync 正常/JSON/quiet/quiet+json/--all 行为均符合预期。
+
+## P8a 实测（2026-12-22）
+
+- **邮件形态**：加密邮件 `Body` 为空、附件 `smime.p7m`（DER enveloped-data，AES-256-CBC，78 个收件人）；签名邮件 `Body` 为提取后的纯文本、附件 `smime.p7s`（DER detached signedData）。真实 sync 214 封标记：93 encrypted / 19 signed / 102 普通。
+- **签名验签**：EAS `Body` 不是原始签名 MIME 实体（可能缺 MIME 头/内容类型），用 `openssl cms -verify -content <Body>` 对 LF/CRLF/trim/GBK 等候选均验证失败；`read`/`smime show` 诚实返回 `verification_failed`，同时从 p7s 证书提取签名者摘要（正确对应真实签名人）。
+- **钥匙串路径**：`security cms -D -i <p7m>` 使用 `$HOME/Library/Keychains` 登录钥匙串；隔离 HOME 测试时找不到钥匙串（失败快），正常 HOME 且钥匙串锁定时会等待授权弹窗。生产建议配置 `[smime] pfx_path` + 环境变量密码走 openssl 非交互后端。
+- **pfx 后端**：`openssl pkcs12` 默认失败时回退 `-legacy`（旧 PBE 算法兼容）；`openssl cms -decrypt -binary` 保持字节原样；密码只经 `env:` + 环境变量传递，不进入 argv/日志/DB。
+- **临时文件与安全**：解密用临时目录 0700 / 文件 0600，成功失败均清理；不把解密明文写回 `message.body_text`、不改 `local_path`。

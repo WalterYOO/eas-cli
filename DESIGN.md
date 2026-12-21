@@ -487,6 +487,11 @@ device_type = "eascli"
 filter_type  = 6        # 3 个月
 window_size  = 25
 max_pages    = 40
+
+[smime]                 # 可选；整段缺失时使用默认值（macOS 钥匙串 security cms）
+pfx_path         = "/path/to/signer.pfx"  # 设置后优先 openssl 本地解密/验签（不弹钥匙串）
+pfx_password_env = "EAS_PFX_PASSWORD"     # p12 密码从该环境变量读取，绝不入 config/DB/日志
+ca_file          = "/path/to/chain.pem"   # 可选；未设置时验签用 -noverify 并标注未校验证书链
 ```
 
 ### 5.3 凭据
@@ -563,6 +568,7 @@ S/MIME（P8）
   - 如需更可控，再换 `Security.framework`（`objc2-security` / `security-framework` CMSDecoder）
 - **验证样例**：spike 里 `sync_items` 的 `1:1:1tbiEXAMPLEID`（Subject 业务创新部…）附件 `smime.p7m`（FileReference `1:1tbiEXAMPLEID:1`，39498 bytes）
 - **钥匙串**：`security find-identity -v -p smime` 已有 2 个有效身份
+- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/signer/body_text/warning/error`）。签名邮件 detached `smime.p7s`：EAS 的 `Body` 是提取后的纯文本，不等于原始签名 MIME 实体，验签通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。
 
 ### 8.2 发信：签名 + 加密 —— 收件人公钥从哪来
 

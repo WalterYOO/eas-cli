@@ -18,7 +18,7 @@
 | P5 | 发信（raw MIME + 附件） | ✅ 已完成 2026-12-22 | `send` 给自己发信，Inbox 同步可见 |
 | P6 | 邮件状态变更（已读/移动/删除） | ✅ 已完成 2026-12-22 | 三种操作后服务器侧同步回读验证 |
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | ✅ 已完成 2026-12-22 | 二次 `sync` 只拉变化；`search` 有结果 |
-| P8 | S/MIME 解密/验签 | 待开始 | 用钥匙串身份解密 smime.p7m 并打印正文 |
+| P8 | S/MIME 解密/验签 | 🚧 8a 已完成 2026-12-22 | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | 待开始 | `login` 存 Keychain；README/帮助完整 |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9。P4/P5 可并行。
@@ -214,14 +214,15 @@ eas-cli delete <id> && eas-cli sync && 确认从 Inbox 消失
 
 ## P8 · S/MIME：收信解密/验签 + 发信签名/加密
 
-### 8a 收信：解密 / 验签
+### 8a 收信：解密 / 验签（已完成 2026-12-22）
 
 任务：
-- [ ] 检测：Sync 到的附件含 `smime.p7m`（加密）/`smime.p7s`（签名）→ `message.smime` 标记
-- [ ] `smime.rs`：对加密消息：下载 p7m → 调 `security cms -D -i <file>`（读取 keychain 身份）→ 解出的 MIME 解析正文显示
+- [x] 检测：Sync 到的附件含 `smime.p7m`（加密）/`smime.p7s`（签名）→ `message.smime` 标记
+- [x] `smime.rs`：对加密消息：下载 p7m → 调 `security cms -D -i <file>`（读取 keychain 身份）→ 解出的 MIME 解析正文显示
+  - 已同时实现 `[smime] pfx_path` + 环境变量密码的非交互 openssl 后端（优先于 `security cms`）
   - 若 `security cms` 不可行/想用原生 API → 评估 `security-framework` / `objc2-security` CMSDecoder
-- [ ] `read <id>` 遇到 S/MIME 时自动解密展示（失败则显示原附件 + 提示）
-- [ ] 处理钥匙串授权弹窗（首次访问身份可能需要用户点允许 / 输入密码）→ 文档说明
+- [x] `read <id>` 遇到 S/MIME 时自动解密展示（失败则显示原附件 + 提示）；`smime show <id>` 聚焦输出；`--json` 增 `smime` 字段
+- [x] 处理钥匙串授权弹窗（首次访问身份可能需要用户点允许 / 输入密码）→ 文档说明（错误提示含处理指引）
 
 **验收**：
 ```
@@ -230,6 +231,13 @@ eas-cli read <smime-encrypted-msg-id>   # 打印解密后的正文
 ```
 - 对 spike 里的 `1:1:1tbiEXAMPLEID`（smime.p7m 39498B）实测
 - 签名邮件（p7s）显示验签结果
+
+**验收记录（2026-12-22，主控实测，隔离 HOME + 独立 DB）**：
+- 真实 sync 214 封：检测标记正确（93 encrypted / 19 signed / 102 普通）；`read` 不再出现旧 "supported in P8" 文案。
+- 真实签名邮件 `read 3`/`read 5`/`smime show 3 --json`：正确展示正文与签名者证书摘要（dave@example.com / eve@example.com），验签返回 `verification_failed`（EAS `Body` 是提取文本而非原始签名 MIME 实体，无法用 Body 复现签名原文），不冒充 valid。
+- 真实加密邮件 `read 1`（隔离 HOME）：路径走到 `security cms -D`；隔离 HOME 下 `security` 找不到登录钥匙串报解码错误，错误信息清晰且不泄露敏感内容，DB 未被改写。
+- 真实 p7m 解密成功路径（真实 pfx 或正常 HOME 钥匙串授权）待主控用真实凭据另测（见下）。
+- 独立审查两轮：第一轮 2 should-fix（`0` 开头明文误判 DER、过时文案）+ 4 nit，全部修复（严格 DER sniff、文案、附件名匹配、fetched 语义、pkcs12 `-legacy` 回退 + `cms -binary`、signer 按 issuerAndSerialNumber 匹配）；复审通过（338 tests，无 blocker/should-fix）。
 
 ### 8b 发信：签名 + 加密
 
