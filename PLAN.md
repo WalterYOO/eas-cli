@@ -14,7 +14,7 @@
 | P1 | 工程骨架 + WBXML codec | ✅ 已完成 2026-12-22 | `cargo test` 用 spike 夹具解码通过 + 编码字节比对 |
 | P2 | HTTP transport + FolderSync | ✅ 已完成 2026-12-22 | `eas-cli folders` 列出 7 个文件夹 |
 | P3 | Sync + 本地库 + `list`/`read` | ✅ 已完成 2026-12-22 | `sync` 同步 Inbox 200 封左右；`list` / `read` 正常显示 |
-| P4 | 附件（列表 + 下载） | 待开始 | 下载附件字节数与服务器一致、PKCS7 魔数正确 |
+| P4 | 附件（列表 + 下载） | ✅ 已完成 2026-12-22 | 下载附件字节数与服务器一致、PKCS7 魔数正确 |
 | P5 | 发信（raw MIME + 附件） | 待开始 | `send` 给自己发信，Inbox 同步可见 |
 | P6 | 邮件状态变更（已读/移动/删除） | 待开始 | 三种操作后服务器侧同步回读验证 |
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | 待开始 | 二次 `sync` 只拉变化；`search` 有结果 |
@@ -128,10 +128,10 @@ eas-cli read <id>            # 打印 From/To/Subject/Date + 正文；截断的�
 ## P4 · 附件
 
 任务：
-- [ ] `eas/item_ops.rs`：Fetch by FileReference（AirSyncBase 页）→ base64 解码 → bytes
-- [ ] `service`：`attachments <id>` 列表（display_name/size/file_reference）；`download <id> <attach-id> [-o PATH]`
-- [ ] 落盘：`~/Library/Application Support/eas-cli/attachments/<server_id_safe>/<display_name>`，更新 `attachment.local_path`；重名处理
-- [ ] 输出安全：文件名 sanitize（禁止 `/`、`..`）
+- [x] `eas/item_ops.rs`：Fetch by FileReference（AirSyncBase 页）→ base64 解码 → bytes
+- [x] `service`：`attachments <id>` 列表（display_name/size/file_reference）；`download <id> <attach-id> [-o PATH]`
+- [x] 落盘：`~/Library/Application Support/eas-cli/attachments/<server_id_safe>/<display_name>`，更新 `attachment.local_path`；重名处理
+- [x] 输出安全：文件名 sanitize（禁止 `/`、`..`）
 
 **验收**：
 ```
@@ -140,6 +140,8 @@ eas-cli download <msg-id> <att-id>  # 输出保存路径与字节数
 ```
 - 取 spike 里的 `smime.p7s`（2665 字节）对比：`file` 识别为 DER/PKCS7，大小一致
 - 取一个正常附件（若有）解压/打开验证
+
+**验收记录（2026-12-22，主控实测，隔离 HOME + 独立 DB）**：`attachments 3` 列出 `smime.p7s`（sync 元数据 size 2673）；`download 3 <aid>` 默认落盘到 `attachments/1_<server_id>/smime.p7s`，实际 **2665 字节**、DER 魔数 `30 82 ...`（`openssl cms -cmsout -inform DER` 识别为 `pkcs7-signedData`），更新 DB `local_path`；`-o /tmp/.../custom.p7s --json` 输出 path/bytes=2665/size_mismatch=true 且与默认落盘字节一致；中文附件 `1214周例会工作汇报周例会-会议纪要.docx` 下载 21729 字节、`file` 识别 Microsoft Word 2007+、`unzip -t` 结构正常；Sync 元数据 `EstimatedDataSize` 与实际 Fetch 字节有少量差异（2673 vs 2665；21762 vs 21729），仅产生 size mismatch warning，不影响落盘。独立审查两轮：第一轮 3 should-fix（DB 更新失败/0 行处理、父目录 symlink 逃逸、临时文件误删）+ nits，已修复；复审通过（187 tests）。
 
 ---
 

@@ -19,3 +19,9 @@
 - **正文形态**：同步返回的 `AirSyncBase.Body` 可能是 `Truncated=1`（需 ItemOperations Fetch 补全）或空 Data；全部 93 封缺正文的邮件都是 `smime.p7m` 附件（S/MIME 加密），普通邮件正文为纯文本（`Type=1`）或 HTML；部分 S/MIME 邮件 `Body` 为空但有 `smime.p7s` 签名附件。
 - **本地库**：默认 `~/Library/Application Support/eas-cli/eas.db`（SQLite，bundled）；`body_state` 区分 none/partial/full，Fetch 补全后置 full；S/MIME 加密邮件不标记 full、不在 `read` 时自动联网 Fetch。
 - **附件落盘**：默认 `~/Library/Application Support/eas-cli/attachments/<server_id>/<display_name>`，重名/路径穿越在文件名 sanitize（P4 实现）。
+
+## P4 实测（2026-12-22）
+
+- **附件 Fetch**：ItemOperations Fetch by `AirSyncBase:FileReference` 返回 `ItemOperations.Data`（base64）；`smime.p7s` 2665 字节为 DER PKCS7 signedData；中文名 `.docx` 21729 字节可正常打开。
+- **元数据大小差异**：Sync 里附件 `EstimatedDataSize` 与 Fetch 实际字节数可能不一致（实测 `smime.p7s` 2673 vs 2665，docx 21762 vs 21729）。下载成功以实际解码字节数为准，差异仅给 warning，不失败。
+- **落盘**：默认 `attachments/<safe_server_id>/<safe_display_name>`（server_id 里的 `:`/`+` 等替换为 `_`）；重名（或清洗后同名）自动 `-2`/`-3` 后缀；重下同一附件复用 `local_path`；`-o PATH` 自动创建父目录；父目录组件若为 symlink 拒绝写入（防逃逸）；写文件为临时文件 + rename 原子写。
