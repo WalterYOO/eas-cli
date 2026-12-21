@@ -22,7 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::SmimeConfig;
 use crate::error::{Error, Result};
@@ -35,6 +35,64 @@ pub const SECURITY_TIMEOUT: Duration = Duration::from_secs(90);
 
 const MAX_MIME_DEPTH: usize = 16;
 const DIAGNOSTIC_MAX_CHARS: usize = 400;
+
+/// 发信安全模式（`send --sign/--encrypt` 与 `[smime] default_mode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignMode {
+    /// 明文（P5 行为）。
+    Plain,
+    /// 仅签名（opaque `application/pkcs7-mime; smime-type=signed-data`）。
+    Sign,
+    /// 仅加密（`application/pkcs7-mime; smime-type=enveloped-data`）。
+    Encrypt,
+    /// 先签名再加密（sign-then-encrypt，opaque signedData 作为加密内容）。
+    SignEncrypt,
+}
+
+impl SignMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Sign => "sign",
+            Self::Encrypt => "encrypt",
+            Self::SignEncrypt => "sign_encrypt",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "plain" => Some(Self::Plain),
+            "sign" => Some(Self::Sign),
+            "encrypt" => Some(Self::Encrypt),
+            "sign_encrypt" | "sign-encrypt" | "signencrypt" => Some(Self::SignEncrypt),
+            _ => None,
+        }
+    }
+
+    pub fn needs_sign(self) -> bool {
+        matches!(self, Self::Sign | Self::SignEncrypt)
+    }
+
+    pub fn needs_encrypt(self) -> bool {
+        matches!(self, Self::Encrypt | Self::SignEncrypt)
+    }
+
+    /// 外层 MIME 类型：返回 `(smime-type, filename)`；明文模式返回 `None`。
+    pub fn outer_kind(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Plain => None,
+            Self::Sign => Some(("signed-data", "smime.p7s")),
+            Self::Encrypt | Self::SignEncrypt => Some(("enveloped-data", "smime.p7m")),
+        }
+    }
+}
+
+impl std::fmt::Display for SignMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 输出模型
@@ -2320,6 +2378,359 @@ pub fn append_warning(existing: Option<String>, addition: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 发信：PEM 转换 / PKCS#12 提取 / CMS 签名与加密（P8b）
+// ---------------------------------------------------------------------------
+
+/// X.509 DER → PEM（`BEGIN CERTIFICATE`，base64 64 列，LF 行尾）。
+pub fn der_to_pem_certificate(der: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::with_capacity(encoded.len() + encoded.len() / 64 + 64);
+    pem.push_str("-----BEGIN CERTIFICATE-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).expect("base64 output is ASCII"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+/// PEM 证书 → DER（取第一段 `BEGIN CERTIFICATE`；忽略前后空白与文本）。
+pub fn pem_certificate_to_der(pem: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(pem)
+        .map_err(|_| Error::Protocol("PEM certificate is not valid UTF-8".to_string()))?;
+    let begin = "-----BEGIN CERTIFICATE-----";
+    let end = "-----END CERTIFICATE-----";
+    let start = text
+        .find(begin)
+        .ok_or_else(|| Error::Protocol("PEM certificate missing BEGIN CERTIFICATE".to_string()))?
+        + begin.len();
+    let rest = &text[start..];
+    let finish = rest
+        .find(end)
+        .ok_or_else(|| Error::Protocol("PEM certificate missing END CERTIFICATE".to_string()))?;
+    let body: String = rest[..finish]
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    if body.is_empty() {
+        return Err(Error::Protocol("PEM certificate body is empty".to_string()));
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(body.as_bytes())
+        .map_err(|err| Error::Protocol(format!("PEM certificate contains invalid base64: {err}")))
+}
+
+fn ensure_non_empty_output_file(path: &Path, label: &str) -> Result<Vec<u8>> {
+    let bytes = fs::read(path).map_err(|err| {
+        Error::Protocol(format!(
+            "openssl reported success but {label} output is missing: {err}"
+        ))
+    })?;
+    if bytes.is_empty() {
+        return Err(Error::Protocol(format!(
+            "openssl produced empty {label} output during S/MIME signing/encryption"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// 从 PKCS#12 提取身份密钥与证书并用 `openssl cms -sign` 生成 opaque signedData DER。
+///
+/// - 密码 [pfx_password] 只通过子进程环境变量 + `-passin env:<pfx_env_name>` 传递，
+///   不进入 argv / 错误信息；所有错误诊断会脱敏该密码；
+/// - 临时目录 0700、文件 0600（`Drop` 自动清理；成功/失败都会清理）；
+/// - 从 pfx 提取 `key.pem`、`signer.pem`，可选提取 `chain.pem`（非空时传 `-certfile`）；
+/// - 签名参数：`openssl cms -sign -binary -nodetach -md sha256 -in content.eml -signer signer.pem
+///   -inkey key.pem [-certfile chain.pem] -outform DER -out signed.p7s`。
+pub fn sign_content(
+    content_mime: &[u8],
+    pfx_path: &Path,
+    pfx_env_name: &str,
+    pfx_password: &str,
+    runner: &dyn CommandRunner,
+) -> Result<Vec<u8>> {
+    if pfx_password.is_empty() {
+        return Err(Error::Config(
+            "PKCS#12 password must not be empty".to_string(),
+        ));
+    }
+    let env_name = pfx_env_name.trim();
+    if env_name.is_empty() {
+        return Err(Error::Config(
+            "S/MIME pfx password environment variable name must not be empty".to_string(),
+        ));
+    }
+    if !pfx_path.is_file() {
+        return Err(Error::Config(format!(
+            "S/MIME pfx file not found: {}",
+            pfx_path.display()
+        )));
+    }
+    let pfx_str = path_to_string(pfx_path, "pfx")?;
+    let env = vec![(env_name.to_string(), pfx_password.to_string())];
+    let passin = format!("env:{env_name}");
+    let secrets = [pfx_password];
+
+    let workspace = TempWorkspace::new("smime-sign")?;
+    let content_path = workspace.write_file("content.eml", content_mime)?;
+    tighten_file_permissions(&content_path)?;
+    let content_str = path_to_string(&content_path, "content")?;
+    let key_path = workspace.path("key.pem");
+    let key_str = path_to_string(&key_path, "key")?;
+    let signer_path = workspace.path("signer.pem");
+    let signer_str = path_to_string(&signer_path, "signer")?;
+    let chain_path = workspace.path("chain.pem");
+    let chain_str = path_to_string(&chain_path, "chain")?;
+    let signed_path = workspace.path("signed.p7s");
+    let signed_str = path_to_string(&signed_path, "signed output")?;
+
+    let key_args = vec![
+        "pkcs12".to_string(),
+        "-in".to_string(),
+        pfx_str.clone(),
+        "-nocerts".to_string(),
+        "-nodes".to_string(),
+        "-passin".to_string(),
+        passin.clone(),
+        "-out".to_string(),
+        key_str.clone(),
+    ];
+    run_pkcs12_with_legacy_fallback(
+        runner,
+        &key_args,
+        &env,
+        &secrets,
+        OPENSSL_TIMEOUT,
+        "openssl pkcs12 private key extraction failed",
+    )?;
+    tighten_file_permissions(&key_path)?;
+    ensure_non_empty_file(&key_path, "private key")?;
+
+    let signer_args = vec![
+        "pkcs12".to_string(),
+        "-in".to_string(),
+        pfx_str.clone(),
+        "-nokeys".to_string(),
+        "-clcerts".to_string(),
+        "-passin".to_string(),
+        passin.clone(),
+        "-out".to_string(),
+        signer_str.clone(),
+    ];
+    run_pkcs12_with_legacy_fallback(
+        runner,
+        &signer_args,
+        &env,
+        &secrets,
+        OPENSSL_TIMEOUT,
+        "openssl pkcs12 signer certificate extraction failed",
+    )?;
+    tighten_file_permissions(&signer_path)?;
+    ensure_non_empty_file(
+        &signer_path,
+        "signer certificate (does the pfx contain a client certificate?)",
+    )?;
+
+    // 证书链是可选的：提取失败或为空时不传 -certfile，继续签名。
+    let chain_args = vec![
+        "pkcs12".to_string(),
+        "-in".to_string(),
+        pfx_str,
+        "-nokeys".to_string(),
+        "-cacerts".to_string(),
+        "-passin".to_string(),
+        passin,
+        "-out".to_string(),
+        chain_str.clone(),
+    ];
+    let has_chain = match run_pkcs12_with_legacy_fallback(
+        runner,
+        &chain_args,
+        &env,
+        &secrets,
+        OPENSSL_TIMEOUT,
+        "openssl pkcs12 chain extraction failed",
+    ) {
+        Ok(()) => {
+            let _ = tighten_file_permissions(&chain_path);
+            fs::metadata(&chain_path)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+        }
+        Err(_) => false,
+    };
+
+    let mut sign_args = vec![
+        "cms".to_string(),
+        "-sign".to_string(),
+        "-binary".to_string(),
+        "-nodetach".to_string(),
+        "-md".to_string(),
+        "sha256".to_string(),
+        "-in".to_string(),
+        content_str,
+        "-signer".to_string(),
+        signer_str,
+        "-inkey".to_string(),
+        key_str,
+    ];
+    if has_chain {
+        sign_args.push("-certfile".to_string());
+        sign_args.push(chain_str);
+    }
+    sign_args.extend([
+        "-outform".to_string(),
+        "DER".to_string(),
+        "-out".to_string(),
+        signed_str,
+    ]);
+    run_checked(
+        runner,
+        "openssl",
+        &sign_args,
+        &[],
+        &secrets,
+        OPENSSL_TIMEOUT,
+        "openssl cms sign failed",
+    )?;
+    tighten_file_permissions(&signed_path)?;
+    ensure_non_empty_output_file(&signed_path, "signedData")
+}
+
+/// 用收件人 DER 证书对内容做 CMS enveloped-data 加密（AES-128-CBC），返回 DER 字节。
+///
+/// 每个收件人 DER 转 PEM 后写临时目录（0700 / 0600，`Drop` 清理），并作为独立的
+/// `-recip` 参数传给 `openssl cms -encrypt -binary -outform DER -aes128`。
+pub fn encrypt_content(
+    content_bytes: &[u8],
+    recipient_certs_der: &[Vec<u8>],
+    runner: &dyn CommandRunner,
+) -> Result<Vec<u8>> {
+    if recipient_certs_der.is_empty() {
+        return Err(Error::InvalidInput(
+            "at least one recipient certificate is required for S/MIME encryption".to_string(),
+        ));
+    }
+    for (index, der) in recipient_certs_der.iter().enumerate() {
+        if der.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "recipient certificate #{index} is empty"
+            )));
+        }
+    }
+    let workspace = TempWorkspace::new("smime-encrypt")?;
+    let input_path = workspace.write_file("content.bin", content_bytes)?;
+    tighten_file_permissions(&input_path)?;
+    let input_str = path_to_string(&input_path, "input")?;
+    let output_path = workspace.path("msg.p7m");
+    let output_str = path_to_string(&output_path, "output")?;
+
+    let mut recip_paths = Vec::with_capacity(recipient_certs_der.len());
+    for (index, der) in recipient_certs_der.iter().enumerate() {
+        let pem = der_to_pem_certificate(der);
+        let path = workspace.write_file(&format!("cert-{index}.pem"), pem.as_bytes())?;
+        tighten_file_permissions(&path)?;
+        recip_paths.push(path_to_string(&path, "recipient certificate")?);
+    }
+
+    let mut args = vec![
+        "cms".to_string(),
+        "-encrypt".to_string(),
+        "-binary".to_string(),
+        "-outform".to_string(),
+        "DER".to_string(),
+        "-aes128".to_string(),
+        "-in".to_string(),
+        input_str,
+    ];
+    for path in &recip_paths {
+        args.push("-recip".to_string());
+        args.push(path.clone());
+    }
+    args.extend(["-out".to_string(), output_str]);
+    run_checked(
+        runner,
+        "openssl",
+        &args,
+        &[],
+        &[],
+        OPENSSL_TIMEOUT,
+        "openssl cms encrypt failed",
+    )?;
+    tighten_file_permissions(&output_path)?;
+    ensure_non_empty_output_file(&output_path, "envelopedData")
+}
+
+/// 从 PKCS#12 提取 signer 证书（`-clcerts`）并返回 DER（自身证书兜底用）。
+///
+/// 密码只经 env + `-passin env:VAR` 传递；临时文件 0700/0600 并自动清理。
+pub fn extract_signer_cert_der_from_pfx(
+    pfx_path: &Path,
+    pfx_env_name: &str,
+    pfx_password: &str,
+    runner: &dyn CommandRunner,
+) -> Result<Vec<u8>> {
+    if pfx_password.is_empty() {
+        return Err(Error::Config(
+            "PKCS#12 password must not be empty".to_string(),
+        ));
+    }
+    let env_name = pfx_env_name.trim();
+    if env_name.is_empty() {
+        return Err(Error::Config(
+            "S/MIME pfx password environment variable name must not be empty".to_string(),
+        ));
+    }
+    if !pfx_path.is_file() {
+        return Err(Error::Config(format!(
+            "S/MIME pfx file not found: {}",
+            pfx_path.display()
+        )));
+    }
+    let pfx_str = path_to_string(pfx_path, "pfx")?;
+    let env = vec![(env_name.to_string(), pfx_password.to_string())];
+    let passin = format!("env:{env_name}");
+    let secrets = [pfx_password];
+
+    let workspace = TempWorkspace::new("smime-cert")?;
+    let signer_path = workspace.path("signer.pem");
+    let signer_str = path_to_string(&signer_path, "signer")?;
+    let args = vec![
+        "pkcs12".to_string(),
+        "-in".to_string(),
+        pfx_str,
+        "-nokeys".to_string(),
+        "-clcerts".to_string(),
+        "-passin".to_string(),
+        passin,
+        "-out".to_string(),
+        signer_str,
+    ];
+    run_pkcs12_with_legacy_fallback(
+        runner,
+        &args,
+        &env,
+        &secrets,
+        OPENSSL_TIMEOUT,
+        "openssl pkcs12 signer certificate extraction failed",
+    )?;
+    tighten_file_permissions(&signer_path)?;
+    ensure_non_empty_file(&signer_path, "signer certificate")?;
+    let pem = fs::read(&signer_path).map_err(|err| {
+        Error::Protocol(format!(
+            "openssl reported success but signer certificate output is missing: {err}"
+        ))
+    })?;
+    let der = pem_certificate_to_der(&pem)?;
+    if der.is_empty() {
+        return Err(Error::Protocol(
+            "extracted signer certificate is empty".to_string(),
+        ));
+    }
+    Ok(der)
+}
+
+// ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
 
@@ -2327,6 +2738,7 @@ pub fn append_warning(existing: Option<String>, addition: &str) -> String {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::os::unix::fs::PermissionsExt;
 
     #[derive(Debug, Clone)]
     struct Call {
@@ -2769,6 +3181,7 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_path: Some(pfx.clone()),
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         let decrypted =
             decrypt_p7m_bytes_with_password(b"p7m-der-bytes", &config, Some("s3cr3t"), &runner)
@@ -2816,6 +3229,7 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_path: Some(pfx),
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         let err = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("s3cr3t"), &runner)
             .expect_err("should fail");
@@ -2865,6 +3279,7 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_path: Some(pfx),
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         let decrypted = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("s3cr3t"), &runner)
             .expect("legacy fallback should succeed");
@@ -2900,6 +3315,7 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_path: Some(pfx),
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         let err = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("s3cr3t"), &runner)
             .expect_err("both attempts should fail");
@@ -2923,6 +3339,7 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_path: Some(dir.join("missing.p12")),
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         let err = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("x"), &runner).unwrap_err();
         assert!(err.to_string().contains("pfx file not found"));
@@ -2931,6 +3348,7 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_path: Some(dir.join("a.p12")),
             pfx_password_env: Some("DEFINITELY_UNSET_EAS_TEST_ENV".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         let err = decrypt_p7m_bytes(b"p7m", &config, &runner).unwrap_err();
         assert!(err.to_string().contains("DEFINITELY_UNSET_EAS_TEST_ENV"));
@@ -3033,6 +3451,7 @@ Content-Transfer-Encoding: base64\r\n\
         fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").unwrap();
         let config = SmimeConfig {
             ca_file: Some(ca),
+            default_mode: None,
             ..SmimeConfig::default()
         };
         let content = b"Content-Type: text/plain\r\n\r\nChain fallback body\r\n";
@@ -3223,6 +3642,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         let dir = temp_test_dir("missing_ca");
         let config = SmimeConfig {
             ca_file: Some(dir.join("missing-ca.pem")),
+            default_mode: None,
             ..SmimeConfig::default()
         };
         let runner = MockRunner::new(|call| {
@@ -3454,6 +3874,7 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
             pfx_path: Some(dir.join("id.p12")),
             pfx_password_env: Some("EAS_TEST_PFX_PW".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         let runner = SystemRunner;
         let p7m = fs::read(dir.join("msg.p7m")).unwrap();
@@ -3535,6 +3956,7 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
         // 配置 ca_file=self-signed cert：链校验通过且无 warning。
         let ca_config = SmimeConfig {
             ca_file: Some(dir.join("cert.pem")),
+            default_mode: None,
             ..config.clone()
         };
         let inspected = inspect_decrypted_payload(&decrypted_signed.bytes, &ca_config, &runner);
@@ -3549,6 +3971,7 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
         // 错误的 CA：验签失败但仍用 -noverify 回退解出正文，状态不得是 valid。
         let wrong_ca_config = SmimeConfig {
             ca_file: Some(dir.join("other-cert.pem")),
+            default_mode: None,
             ..config.clone()
         };
         let inspected =
@@ -3604,6 +4027,436 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
         let with_ca = verify_detached_p7s(&sig, Some(plain), &ca_config, &runner);
         assert_eq!(with_ca.status, SmimeVerifyStatus::Valid);
         assert!(with_ca.warning.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // P8b 发信：PEM / 签名 / 加密
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn pem_certificate_roundtrip_and_error_cases() {
+        let der = vec![0x30, 0x82, 0x01, 0x0a, 0x02, 0x03, 0xff];
+        let pem = der_to_pem_certificate(&der);
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
+        assert!(pem.ends_with("-----END CERTIFICATE-----\n"));
+        assert_eq!(pem_certificate_to_der(pem.as_bytes()).unwrap(), der);
+
+        let wrapped = format!("comment\r\n{p}", p = pem.replace('\n', "\r\n"));
+        assert_eq!(pem_certificate_to_der(wrapped.as_bytes()).unwrap(), der);
+        assert!(pem_certificate_to_der(b"no certificate here").is_err());
+        assert!(pem_certificate_to_der(
+            b"-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sign_content_mock_passes_password_via_env_redacts_and_cleans_temp() {
+        let dir = temp_test_dir("sign_mock");
+        let pfx = dir.join("id.p12");
+        fs::write(&pfx, b"synthetic-p12").unwrap();
+        let secret = "test-only-pfx-secret-value";
+        let content = b"Content-Type: text/plain\r\n\r\nhello\r\n".to_vec();
+        let expected_signed = vec![0x30, 0x82, 0xde, 0xad];
+        let captured_dir: RefCell<Option<PathBuf>> = RefCell::new(None);
+        let captured_ref = &captured_dir;
+        let expected_ref = &expected_signed;
+        let content_ref = &content;
+        let runner = MockRunner::new(move |call| {
+            if call.args.first().map(String::as_str) == Some("pkcs12") {
+                let out = arg_value(call, "-out").unwrap();
+                let out_path = PathBuf::from(out);
+                let dir_path = out_path.parent().unwrap().to_path_buf();
+                assert_eq!(
+                    fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                *captured_ref.borrow_mut() = Some(dir_path);
+                assert_eq!(
+                    call.env,
+                    vec![("TEST_PFX_PW".to_string(), secret.to_string())]
+                );
+                assert!(!call.args.iter().any(|arg| arg.contains(secret)));
+                assert_eq!(arg_value(call, "-passin"), Some("env:TEST_PFX_PW"));
+                if call.args.iter().any(|arg| arg == "-nocerts") {
+                    fs::write(out, b"PRIVATE KEY").unwrap();
+                } else if call.args.iter().any(|arg| arg == "-clcerts") {
+                    fs::write(out, b"SIGNER CERT").unwrap();
+                } else if call.args.iter().any(|arg| arg == "-cacerts") {
+                    fs::write(out, b"CHAIN CERT").unwrap();
+                }
+                Ok(CommandOutput::success(Vec::new()))
+            } else {
+                assert_eq!(call.args.first().map(String::as_str), Some("cms"));
+                assert!(call.env.is_empty());
+                assert!(!call.args.iter().any(|arg| arg.contains(secret)));
+                let args: Vec<&str> = call.args.iter().map(String::as_str).collect();
+                for expected in [
+                    "-sign",
+                    "-binary",
+                    "-nodetach",
+                    "-md",
+                    "sha256",
+                    "-signer",
+                    "-inkey",
+                    "-certfile",
+                    "-outform",
+                    "DER",
+                    "-out",
+                ] {
+                    assert!(args.contains(&expected), "missing {expected}: {args:?}");
+                }
+                let input = arg_value(call, "-in").unwrap();
+                assert_eq!(fs::read(input).unwrap(), *content_ref);
+                // 进入 cms 阶段前所有提取出的临时文件都应是 0600。
+                for flag in ["-in", "-signer", "-inkey", "-certfile"] {
+                    let path = arg_value(call, flag).unwrap();
+                    assert_eq!(
+                        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                        0o600,
+                        "{flag} must be 0600"
+                    );
+                }
+                let out = arg_value(call, "-out").unwrap();
+                fs::write(out, expected_ref).unwrap();
+                Ok(CommandOutput::success(Vec::new()))
+            }
+        });
+        let signed =
+            sign_content(&content, &pfx, "TEST_PFX_PW", secret, &runner).expect("sign with mock");
+        assert_eq!(signed, expected_signed);
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 4, "key + signer + chain + cms sign");
+        for call in &calls {
+            assert!(!call.args.iter().any(|arg| arg.contains(secret)));
+            assert!(!call.program.contains(secret));
+        }
+        let temp_dir = captured_dir.borrow().clone().expect("captured temp dir");
+        assert!(!temp_dir.exists(), "temp dir must be cleaned after success");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_content_failure_is_sanitized_and_cleans_temp() {
+        let dir = temp_test_dir("sign_fail");
+        let pfx = dir.join("id.p12");
+        fs::write(&pfx, b"synthetic-p12").unwrap();
+        let secret = "test-only-pfx-secret-value";
+        let captured_dir: RefCell<Option<PathBuf>> = RefCell::new(None);
+        let captured_ref = &captured_dir;
+        let runner = MockRunner::new(move |call| {
+            let out = arg_value(call, "-out").unwrap();
+            let out_path = PathBuf::from(out);
+            *captured_ref.borrow_mut() = Some(out_path.parent().unwrap().to_path_buf());
+            Ok(CommandOutput::failure(
+                1,
+                format!("command failed with secret {secret} in stderr"),
+            ))
+        });
+        let err = sign_content(b"body", &pfx, "TEST_PFX_PW", secret, &runner)
+            .expect_err("sign should fail");
+        let message = err.to_string();
+        assert!(!message.contains(secret), "message={message}");
+        let temp_dir = captured_dir.borrow().clone().expect("captured temp dir");
+        assert!(!temp_dir.exists(), "temp dir must be cleaned after failure");
+        let _ = fs::remove_dir_all(&dir);
+
+        // 空密码 / 不存在的 pfx 给出可读错误且不含密码。
+        let err = sign_content(b"body", &pfx, "TEST_PFX_PW", "", &runner).expect_err("empty pw");
+        assert!(matches!(err, Error::Config(_)));
+        let err = sign_content(
+            b"body",
+            &dir.join("missing.p12"),
+            "TEST_PFX_PW",
+            secret,
+            &runner,
+        )
+        .expect_err("missing pfx");
+        assert!(matches!(err, Error::Config(_)));
+        assert!(!err.to_string().contains(secret));
+    }
+
+    #[test]
+    fn encrypt_content_validates_recipients_and_uses_temp_workspace() {
+        let dir = temp_test_dir("encrypt_mock");
+        let captured_dir: RefCell<Option<PathBuf>> = RefCell::new(None);
+        let captured_ref = &captured_dir;
+        let expected = vec![0x30, 0x82, 0x01, 0x02];
+        let expected_ref = &expected;
+        let runner = MockRunner::new(move |call| {
+            assert_eq!(call.args.first().map(String::as_str), Some("cms"));
+            assert!(call.env.is_empty());
+            let args: Vec<&str> = call.args.iter().map(String::as_str).collect();
+            for flag in [
+                "-encrypt", "-binary", "-outform", "DER", "-aes128", "-in", "-recip", "-out",
+            ] {
+                assert!(args.contains(&flag), "missing {flag}: {args:?}");
+            }
+            let recip_count = args.iter().filter(|arg| **arg == "-recip").count();
+            assert_eq!(recip_count, 2);
+            let input = arg_value(call, "-in").unwrap();
+            assert_eq!(fs::read(input).unwrap(), b"plain content".to_vec());
+            let out = arg_value(call, "-out").unwrap();
+            let out_path = PathBuf::from(out);
+            let dir_path = out_path.parent().unwrap().to_path_buf();
+            assert_eq!(
+                fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            *captured_ref.borrow_mut() = Some(dir_path);
+            let recip = arg_value(call, "-recip").unwrap();
+            assert!(fs::read_to_string(recip)
+                .unwrap()
+                .starts_with("-----BEGIN CERTIFICATE-----"));
+            assert_eq!(
+                fs::metadata(recip).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            fs::write(out, expected_ref).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let encrypted = encrypt_content(b"plain content", &[vec![1, 2, 3], vec![4, 5, 6]], &runner)
+            .expect("encrypt mock");
+        assert_eq!(encrypted, expected);
+        let temp_dir = captured_dir.borrow().clone().expect("captured temp dir");
+        assert!(!temp_dir.exists());
+        assert!(encrypt_content(b"x", &[], &runner).is_err());
+        assert!(encrypt_content(b"x", &[vec![]], &runner).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn run_openssl_with_env(args: &[&str], cwd: &Path, env: &[(&str, &str)]) {
+        let mut command = Command::new("openssl");
+        command.args(args).current_dir(cwd);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let output = command.output().expect("spawn openssl");
+        assert!(
+            output.status.success(),
+            "openssl {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn openssl_sign_encrypt_roundtrip_with_synthetic_pfx() {
+        if !openssl_available() {
+            eprintln!("skipping openssl sign/encrypt roundtrip: openssl CLI unavailable");
+            return;
+        }
+        let dir = temp_test_dir("sign_encrypt_e2e");
+        let pfx_secret = "test-only-pfx-pass-value";
+        // 发送方身份（自签合成证书）→ pfx
+        run_openssl(
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "sender.key",
+                "-out",
+                "sender.pem",
+                "-subj",
+                "/CN=Sender/emailAddress=sender@example.com",
+                "-addext",
+                "subjectAltName=email:sender@example.com",
+                "-addext",
+                "extendedKeyUsage=emailProtection",
+                "-addext",
+                "keyUsage=digitalSignature,keyEncipherment",
+                "-days",
+                "30",
+            ],
+            &dir,
+        );
+        run_openssl_with_env(
+            &[
+                "pkcs12",
+                "-export",
+                "-out",
+                "sender.p12",
+                "-inkey",
+                "sender.key",
+                "-in",
+                "sender.pem",
+                "-passout",
+                "env:TEST_PFX_PW",
+            ],
+            &dir,
+            &[("TEST_PFX_PW", pfx_secret)],
+        );
+        run_openssl(
+            &[
+                "x509",
+                "-in",
+                "sender.pem",
+                "-outform",
+                "DER",
+                "-out",
+                "sender.der",
+            ],
+            &dir,
+        );
+        // 收件方合成证书 + 私钥
+        run_openssl(
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "bob.key",
+                "-out",
+                "bob.pem",
+                "-subj",
+                "/CN=Bob/emailAddress=bob@example.com",
+                "-addext",
+                "subjectAltName=email:bob@example.com",
+                "-addext",
+                "extendedKeyUsage=emailProtection",
+                "-addext",
+                "keyUsage=digitalSignature,keyEncipherment",
+                "-days",
+                "30",
+            ],
+            &dir,
+        );
+        run_openssl(
+            &[
+                "x509", "-in", "bob.pem", "-outform", "DER", "-out", "bob.der",
+            ],
+            &dir,
+        );
+        let sender_der = fs::read(dir.join("sender.der")).unwrap();
+        let bob_der = fs::read(dir.join("bob.der")).unwrap();
+        let content = b"From: <sender@example.com>\r\nTo: <bob@example.com>\r\nSubject: =?utf-8?B?5rWL6K+V?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSynthetic S/MIME body \xe4\xb8\xad\xe6\x96\x87\r\n".to_vec();
+        let runner = SystemRunner;
+
+        // sign-only：verify -noverify 还原内容
+        let signed = sign_content(
+            &content,
+            &dir.join("sender.p12"),
+            "TEST_PFX_PW",
+            pfx_secret,
+            &runner,
+        )
+        .expect("sign");
+        fs::write(dir.join("signed.p7s"), &signed).unwrap();
+        run_openssl(
+            &[
+                "cms",
+                "-verify",
+                "-inform",
+                "DER",
+                "-noverify",
+                "-in",
+                "signed.p7s",
+                "-out",
+                "verified.eml",
+            ],
+            &dir,
+        );
+        assert_eq!(fs::read(dir.join("verified.eml")).unwrap(), content);
+
+        // encrypt-only：bob 私钥解密还原内容
+        let encrypted =
+            encrypt_content(&content, std::slice::from_ref(&bob_der), &runner).expect("encrypt");
+        fs::write(dir.join("enc.p7m"), &encrypted).unwrap();
+        run_openssl(
+            &[
+                "cms",
+                "-decrypt",
+                "-inform",
+                "DER",
+                "-in",
+                "enc.p7m",
+                "-recip",
+                "bob.pem",
+                "-inkey",
+                "bob.key",
+                "-out",
+                "decrypted.bin",
+            ],
+            &dir,
+        );
+        assert_eq!(fs::read(dir.join("decrypted.bin")).unwrap(), content);
+
+        // sign-then-encrypt：解密得到 signedData 再验签得到原内容
+        let signed_encrypted = encrypt_content(&signed, std::slice::from_ref(&bob_der), &runner)
+            .expect("encrypt signed");
+        fs::write(dir.join("signed_enc.p7m"), &signed_encrypted).unwrap();
+        run_openssl(
+            &[
+                "cms",
+                "-decrypt",
+                "-inform",
+                "DER",
+                "-in",
+                "signed_enc.p7m",
+                "-recip",
+                "bob.pem",
+                "-inkey",
+                "bob.key",
+                "-out",
+                "inner.p7s",
+            ],
+            &dir,
+        );
+        assert_eq!(fs::read(dir.join("inner.p7s")).unwrap(), signed);
+        run_openssl(
+            &[
+                "cms",
+                "-verify",
+                "-inform",
+                "DER",
+                "-noverify",
+                "-in",
+                "inner.p7s",
+                "-out",
+                "verified2.eml",
+            ],
+            &dir,
+        );
+        assert_eq!(fs::read(dir.join("verified2.eml")).unwrap(), content);
+
+        // extract signer cert = sender DER
+        let extracted = extract_signer_cert_der_from_pfx(
+            &dir.join("sender.p12"),
+            "TEST_PFX_PW",
+            pfx_secret,
+            &runner,
+        )
+        .expect("extract cert");
+        assert_eq!(extracted, sender_der);
+
+        // 错误密码：报错不含密码，临时目录清理
+        let wrong = "definitely-wrong-pfx-secret";
+        let err = sign_content(
+            &content,
+            &dir.join("sender.p12"),
+            "TEST_PFX_PW",
+            wrong,
+            &runner,
+        )
+        .expect_err("wrong pfx password");
+        assert!(!err.to_string().contains(wrong), "err={err}");
+        assert!(matches!(err, Error::Protocol(_)), "err={err:?}");
+        let err = extract_signer_cert_der_from_pfx(
+            &dir.join("sender.p12"),
+            "TEST_PFX_PW",
+            wrong,
+            &runner,
+        )
+        .expect_err("wrong password extract");
+        assert!(!err.to_string().contains(wrong), "err={err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

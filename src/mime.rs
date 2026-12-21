@@ -69,6 +69,15 @@ fn build_mail_at(
     date: DateTime<FixedOffset>,
     message_id: &str,
 ) -> Result<Vec<u8>> {
+    build_mail_at_with(mail, date, message_id, true)
+}
+
+fn build_mail_at_with(
+    mail: &OutgoingMail,
+    date: DateTime<FixedOffset>,
+    message_id: &str,
+    include_bcc: bool,
+) -> Result<Vec<u8>> {
     validate_mail(mail)?;
     let message_id_bare = normalize_message_id(message_id)?;
 
@@ -95,7 +104,7 @@ fn build_mail_at(
     if !mail.cc.is_empty() {
         builder = builder.cc(address_list(&mail.cc));
     }
-    if !mail.bcc.is_empty() {
+    if include_bcc && !mail.bcc.is_empty() {
         // EAS raw SendMail 没有信封参数：Bcc 必须写进 MIME 头才能由服务器路由；
         // 用户可见输出由调用方脱敏为仅数量（不打印地址）。
         builder = builder.bcc(address_list(&mail.bcc));
@@ -106,6 +115,92 @@ fn build_mail_at(
         .message_id(MessageId::new(message_id_bare))
         .body(root);
 
+    let raw = builder.write_to_vec()?;
+    Ok(raw)
+}
+
+/// S/MIME 内层 MIME（签名/加密的内容）：与 [`build_mail`] 相同但**不写 `Bcc` 头**。
+///
+/// 外层提交给 EAS 的 MIME 仍带 `Bcc` 供服务器路由；内层（解密后所有收件人可见的内容）
+/// 不暴露密送地址。若邮件只有 Bcc 收件人，内层仍可构建（仅外层带收件人）。
+pub fn build_smime_inner_mail(mail: &OutgoingMail) -> Result<Vec<u8>> {
+    let now = Utc::now().fixed_offset();
+    let message_id = generate_message_id(&mail.from, now.timestamp());
+    build_mail_at_with(mail, now, &message_id, false)
+}
+
+/// 校验写入 `smime-type` / `name` / `filename` 参数的值：非空且不含 CR/LF/双引号。
+fn validate_smime_param(name: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "S/MIME outer MIME {name} must not be empty"
+        )));
+    }
+    if value.contains(['\r', '\n', '"']) {
+        return Err(Error::InvalidInput(format!(
+            "S/MIME outer MIME {name} must not contain CR, LF, or double quotes"
+        )));
+    }
+    Ok(())
+}
+
+/// S/MIME 外层 MIME：顶层头（From/To/Cc/Bcc/Subject/Date/Message-ID/MIME-Version）+
+/// `Content-Type: application/pkcs7-mime; smime-type=<kind>; name="<filename>"`
+/// + `Content-Transfer-Encoding: base64` + `Content-Disposition: attachment; filename="<filename>"`。
+///
+/// `payload_der`（signedData 或 envelopedData DER）按 76 列 CRLF base64 写入正文；
+/// 整个消息统一 CRLF 行尾。`Bcc` 仍写入外层头（供 EAS 服务器路由），用户可见输出由调用方脱敏。
+/// `smime_type`/`file_name` 含 CR/LF/双引号或为空时返回 [`Error::InvalidInput`]。
+pub(crate) fn build_smime_outer(
+    mail: &OutgoingMail,
+    payload_der: &[u8],
+    smime_type: &str,
+    file_name: &str,
+) -> Result<Vec<u8>> {
+    validate_smime_param("smime_type", smime_type)?;
+    validate_smime_param("file_name", file_name)?;
+    validate_mail(mail)?;
+    let now = Utc::now().fixed_offset();
+    let message_id = generate_message_id(&mail.from, now.timestamp());
+    let message_id_bare = normalize_message_id(&message_id)?;
+
+    let encoded = encode_base64_mime(payload_der);
+    let content_type =
+        format!("application/pkcs7-mime; smime-type={smime_type}; name=\"{file_name}\"");
+    let disposition = format!("attachment; filename=\"{file_name}\"");
+    let part = MimePart {
+        headers: vec![
+            (
+                "Content-Type".into(),
+                HeaderType::from(Raw::new(content_type)),
+            ),
+            (
+                "Content-Transfer-Encoding".into(),
+                HeaderType::from(Raw::new("base64")),
+            ),
+            (
+                "Content-Disposition".into(),
+                HeaderType::from(Raw::new(disposition)),
+            ),
+        ],
+        contents: BodyPart::Text(encoded.into()),
+    };
+
+    let mut builder = MessageBuilder::new().from(mail.from.as_str());
+    if !mail.to.is_empty() {
+        builder = builder.to(address_list(&mail.to));
+    }
+    if !mail.cc.is_empty() {
+        builder = builder.cc(address_list(&mail.cc));
+    }
+    if !mail.bcc.is_empty() {
+        builder = builder.bcc(address_list(&mail.bcc));
+    }
+    let builder = builder
+        .subject(mail.subject.as_str())
+        .date(Date::new(now.timestamp()))
+        .message_id(MessageId::new(message_id_bare))
+        .body(part);
     let raw = builder.write_to_vec()?;
     Ok(raw)
 }
@@ -985,5 +1080,90 @@ mod tests {
         let raw = build_fixed(&mail);
         assert_crlf_only(&raw);
         assert_eq!(body_after_headers(&raw), b"a\r\nb\r\nc\r\nd".as_ref());
+    }
+
+    #[test]
+    fn build_smime_outer_has_expected_headers_crlf_and_base64_payload() {
+        let mut mail = base_mail();
+        mail.cc = vec!["carol@example.com".to_string()];
+        mail.bcc = vec!["hidden@example.com".to_string()];
+        mail.subject = "中文 S/MIME".to_string();
+        let payload: Vec<u8> = (0..200u8).collect();
+        let raw = build_smime_outer(&mail, &payload, "enveloped-data", "smime.p7m").expect("outer");
+        assert_crlf_only(&raw);
+        assert!(raw.is_ascii());
+        let headers = parse_headers(&raw);
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(header, _)| header.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(get("From").as_deref(), Some("<alice@example.com>"));
+        assert_eq!(get("To").as_deref(), Some("<bob@example.com>"));
+        assert_eq!(get("Cc").as_deref(), Some("<carol@example.com>"));
+        assert_eq!(get("Bcc").as_deref(), Some("<hidden@example.com>"));
+        assert!(get("Subject").unwrap().starts_with("=?utf-8?"));
+        assert_eq!(get("MIME-Version").as_deref(), Some("1.0"));
+        assert_eq!(
+            get("Content-Type").as_deref(),
+            Some("application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"")
+        );
+        assert_eq!(get("Content-Transfer-Encoding").as_deref(), Some("base64"));
+        assert_eq!(
+            get("Content-Disposition").as_deref(),
+            Some("attachment; filename=\"smime.p7m\"")
+        );
+        assert!(get("Date").is_some());
+        assert!(get("Message-ID").is_some());
+
+        // 正文 base64 可解码回原 DER 字节。
+        let body = body_after_headers(&raw);
+        let cleaned: Vec<u8> = body
+            .iter()
+            .copied()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .expect("decode base64 payload");
+        assert_eq!(decoded, payload);
+        assert!(body.ends_with(b"\r\n"));
+    }
+
+    #[test]
+    fn build_smime_outer_rejects_invalid_smime_type_and_file_name() {
+        let mail = base_mail();
+        for (smime_type, file_name) in [
+            ("enveloped-data\r\nX-Evil: 1", "smime.p7m"),
+            ("enveloped-data", "smime.p7m\"\r\n"),
+            ("", "smime.p7m"),
+            ("enveloped-data", ""),
+            ("enveloped-data\n", "smime.p7m"),
+            ("enveloped-data", "smime.p7m\""),
+        ] {
+            let err = build_smime_outer(&mail, b"payload", smime_type, file_name)
+                .expect_err("invalid S/MIME outer parameter");
+            assert!(matches!(err, Error::InvalidInput(_)), "err={err:?}");
+        }
+        // 合法常量仍可构建。
+        assert!(build_smime_outer(&mail, b"payload", "signed-data", "smime.p7s").is_ok());
+    }
+
+    #[test]
+    fn build_smime_inner_mail_omits_bcc_but_keeps_other_headers() {
+        let mut mail = base_mail();
+        mail.cc = vec!["carol@example.com".to_string()];
+        mail.bcc = vec!["hidden@example.com".to_string()];
+        let raw = build_smime_inner_mail(&mail).expect("inner");
+        assert_crlf_only(&raw);
+        let headers = parse_headers(&raw);
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "To" && value == "<bob@example.com>"));
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "Cc" && value == "<carol@example.com>"));
+        assert!(!headers.iter().any(|(name, _)| name == "Bcc"));
     }
 }

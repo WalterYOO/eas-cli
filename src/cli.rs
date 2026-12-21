@@ -183,6 +183,33 @@ pub enum Command {
         /// 不要求服务器保存已发送副本（默认 SaveInSentItems=1）
         #[arg(long = "no-save-sent")]
         no_save_sent: bool,
+
+        /// 对邮件做 S/MIME 签名（opaque signed-data）
+        #[arg(long = "sign")]
+        sign: bool,
+
+        /// 对邮件做 S/MIME 加密（收件人证书从 cache/GAL 获取）
+        #[arg(long = "encrypt")]
+        encrypt: bool,
+
+        /// 覆盖配置中的 PKCS#12 身份文件路径
+        #[arg(long = "pfx", value_name = "PATH")]
+        pfx: Option<PathBuf>,
+
+        /// 从标准输入读取一行作为 PKCS#12 密码（不能与 --body-file - 同用）
+        #[arg(long = "pfx-password-stdin")]
+        pfx_password_stdin: bool,
+    },
+
+    /// 查询收件人 S/MIME 证书（缓存优先，缺失时查询 GAL）
+    Certs {
+        /// 收件人邮箱地址（可重复，或用逗号分隔多个）
+        #[arg(value_name = "EMAIL", required = true, value_delimiter = ',')]
+        emails: Vec<String>,
+
+        /// 强制重新向 GAL 查询并更新缓存
+        #[arg(long = "refresh")]
+        refresh: bool,
     },
 
     /// 标记邮件已读/未读（Sync Commands.Change）
@@ -578,6 +605,10 @@ mod tests {
                 attach: Vec::new(),
                 dry_run: false,
                 no_save_sent: false,
+                sign: false,
+                encrypt: false,
+                pfx: None,
+                pfx_password_stdin: false,
             }
         );
     }
@@ -625,6 +656,10 @@ mod tests {
                 attach: vec![PathBuf::from("a.txt"), PathBuf::from("b.pdf")],
                 dry_run: true,
                 no_save_sent: true,
+                sign: false,
+                encrypt: false,
+                pfx: None,
+                pfx_password_stdin: false,
             }
         );
     }
@@ -644,6 +679,80 @@ mod tests {
             "f"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn parses_certs_command() {
+        let cli = parse(&[
+            "eas-cli",
+            "certs",
+            "a@example.com,b@example.com",
+            "c@example.com",
+            "--refresh",
+            "--json",
+        ])
+        .expect("parse certs");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Certs {
+                emails: vec![
+                    "a@example.com".to_string(),
+                    "b@example.com".to_string(),
+                    "c@example.com".to_string(),
+                ],
+                refresh: true,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "certs", "a@example.com"]).expect("parse certs default");
+        assert_eq!(
+            cli.command,
+            Command::Certs {
+                emails: vec!["a@example.com".to_string()],
+                refresh: false,
+            }
+        );
+        assert!(parse(&["eas-cli", "certs"]).is_err());
+    }
+
+    #[test]
+    fn parses_send_smime_flags() {
+        let cli = parse(&[
+            "eas-cli",
+            "send",
+            "--to",
+            "bob@example.com",
+            "--subject",
+            "s",
+            "--body",
+            "b",
+            "--sign",
+            "--encrypt",
+            "--pfx",
+            "id.p12",
+            "--pfx-password-stdin",
+        ])
+        .expect("parse smime send");
+        assert_eq!(
+            cli.command,
+            Command::Send {
+                to: vec!["bob@example.com".to_string()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "s".to_string(),
+                body: Some("b".to_string()),
+                body_file: None,
+                html: false,
+                attach: Vec::new(),
+                dry_run: false,
+                no_save_sent: false,
+                sign: true,
+                encrypt: true,
+                pfx: Some(PathBuf::from("id.p12")),
+                pfx_password_stdin: true,
+            }
+        );
     }
 
     #[test]

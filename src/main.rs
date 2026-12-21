@@ -31,12 +31,13 @@ use crate::eas::models::Folder;
 use crate::eas::transport::{CommandTransport, Transport, TransportConfig};
 use crate::error::{Error, Result};
 use crate::service::attachments as attachments_service;
+use crate::service::certs as certs_service;
 use crate::service::mutate as mutate_service;
 use crate::service::read as read_service;
 use crate::service::send as send_service;
 use crate::service::smime as smime_service;
 use crate::service::sync as sync_service;
-use crate::smime::{SmimeKind, SmimeResult, SmimeStatus, SystemRunner};
+use crate::smime::{SignMode, SmimeKind, SmimeResult, SmimeStatus, SystemRunner};
 use crate::store::{FolderStats, SearchResult, Store, StoredAttachment, StoredMessage};
 
 fn main() {
@@ -104,6 +105,10 @@ fn run(cli: Cli) -> Result<()> {
             attach,
             dry_run,
             no_save_sent,
+            sign,
+            encrypt,
+            pfx,
+            pfx_password_stdin,
         } => run_send(
             &config_path,
             SendInput {
@@ -117,9 +122,14 @@ fn run(cli: Cli) -> Result<()> {
                 attach,
                 dry_run,
                 no_save_sent,
+                sign,
+                encrypt,
+                pfx,
+                pfx_password_stdin,
             },
             cli.json,
         ),
+        Command::Certs { emails, refresh } => run_certs(&config_path, &emails, refresh, cli.json),
         Command::Mark { id, read, unread } => {
             run_mark(&config_path, &id, read && !unread, cli.json)
         }
@@ -855,6 +865,10 @@ struct SendInput {
     attach: Vec<PathBuf>,
     dry_run: bool,
     no_save_sent: bool,
+    sign: bool,
+    encrypt: bool,
+    pfx: Option<PathBuf>,
+    pfx_password_stdin: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -873,6 +887,8 @@ struct SendOutput {
     subject: String,
     attachments: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     headers: Option<Vec<MimeHeader>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mime_bytes: Option<usize>,
@@ -884,12 +900,31 @@ fn run_send(config_path: &Path, input: SendInput, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// 解析 stdin 上的 PKCS#12 密码（一行）；空行或 EOF 报错且不打印密码。
+fn read_pfx_password_stdin() -> Result<String> {
+    let value = read_password_stdin()?;
+    if value.is_empty() {
+        return Err(Error::Config(
+            "empty PKCS#12 password received on stdin".to_string(),
+        ));
+    }
+    Ok(value)
+}
+
 /// 执行发信（返回将打印到 stdout 的文本）：
-/// - `--dry-run`：只构造 MIME、打印头/摘要，不解析密码、不创建 transport、不联网；
-/// - 否则解析凭据、创建 [`Transport`] 并通过 `SendMail` 发送（不自动重试）。
+/// - `--dry-run`：只构造 MIME、打印头/摘要，不解析密码、不创建 transport、不联网、
+///   不查证书、不读 pfx；S/MIME 模式打印计划模式与外层头摘要（Bcc 仅数量）；
+/// - 否则解析凭据、创建 [`Transport`] 并通过 `SendMail` 发送（不自动重试）；
+///   S/MIME 模式按 [`send_service::send_secure_message`] 查证书/签名/加密后发送。
 fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<String> {
     let config = config::load(config_path)?;
     let account = config.require_account()?;
+    if input.pfx_password_stdin && input.body_file.as_deref() == Some(Path::new("-")) {
+        return Err(Error::InvalidInput(
+            "--pfx-password-stdin cannot be combined with --body-file - (both read stdin)"
+                .to_string(),
+        ));
+    }
     let body_text = resolve_body_text(input.body.as_deref(), input.body_file.as_deref())?;
     let params = send_service::SendParams {
         from: account.email.clone(),
@@ -901,15 +936,48 @@ fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<Str
         html: input.html,
         attachments: input.attach.clone(),
     };
+    let mode = send_service::resolve_send_mode(input.sign, input.encrypt, &config.smime);
 
     let output = if input.dry_run {
-        let prepared = send_service::dry_run(&params)?;
-        send_output_from_prepared(&prepared, false, true)
-    } else {
+        let prepared = if mode == SignMode::Plain {
+            send_service::dry_run(&params)?
+        } else {
+            send_service::dry_run_secure(&params, mode)?
+        };
+        send_output_from_prepared(&prepared, false, true, mode)
+    } else if mode == SignMode::Plain {
         let (_source, password) = keychain::resolve_password(&account.email)?;
         let transport = Transport::new(TransportConfig::from_account(account, &password));
         let prepared = send_service::send_message(&transport, &params, !input.no_save_sent)?;
-        send_output_from_prepared(&prepared, true, false)
+        send_output_from_prepared(&prepared, true, false, mode)
+    } else {
+        let pfx_password = if input.pfx_password_stdin {
+            Some(read_pfx_password_stdin()?)
+        } else {
+            None
+        };
+        let mut smime_config = config.smime.clone();
+        if let Some(pfx) = &input.pfx {
+            smime_config.pfx_path = Some(pfx.clone());
+        }
+        let (_source, password) = keychain::resolve_password(&account.email)?;
+        let transport = Transport::new(TransportConfig::from_account(account, &password));
+        let store = open_store()?;
+        let runner = SystemRunner;
+        let now = chrono::Utc::now();
+        let prepared = send_service::send_secure_message(
+            &transport,
+            &transport,
+            &store,
+            &runner,
+            &params,
+            mode,
+            &smime_config,
+            pfx_password.as_deref(),
+            now,
+            !input.no_save_sent,
+        )?;
+        send_output_from_prepared(&prepared, true, false, mode)
     };
     render_send_output(&output, json)
 }
@@ -929,6 +997,7 @@ fn send_output_from_prepared(
     prepared: &send_service::PreparedMail,
     sent: bool,
     include_headers: bool,
+    mode: SignMode,
 ) -> SendOutput {
     let mail = &prepared.mail;
     let bcc_count = mail.bcc.len();
@@ -961,6 +1030,11 @@ fn send_output_from_prepared(
             .iter()
             .map(|attachment| attachment.file_name.clone())
             .collect(),
+        mode: if mode == SignMode::Plain {
+            None
+        } else {
+            Some(mode.as_str().to_string())
+        },
         headers,
         mime_bytes: if include_headers {
             Some(prepared.raw_mime.len())
@@ -974,6 +1048,9 @@ fn format_send_output(output: &SendOutput) -> String {
     let mut out = String::new();
     if output.dry_run {
         out.push_str("dry run: MIME built, not sent\n");
+        if let Some(mode) = &output.mode {
+            out.push_str(&format!("Mode: {mode}\n"));
+        }
         if let Some(headers) = &output.headers {
             for header in headers {
                 out.push_str(&format!("{}: {}\n", header.name, header.value));
@@ -997,6 +1074,159 @@ fn format_send_output(output: &SendOutput) -> String {
         out.push_str(&format!("sent: 1 message (to {total} recipients)\n"));
     }
     out
+}
+
+#[derive(Debug, Serialize)]
+struct CertOutputEntry {
+    email: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn build_cert_output_entries(outcome: &certs_service::CertLookupOutcome) -> Vec<CertOutputEntry> {
+    let found: HashMap<&str, &certs_service::RecipientCert> = outcome
+        .found
+        .iter()
+        .map(|cert| (cert.email.as_str(), cert))
+        .collect();
+    let missing: HashMap<&str, &certs_service::MissingCert> = outcome
+        .missing
+        .iter()
+        .map(|item| (item.email.as_str(), item))
+        .collect();
+    outcome
+        .requested
+        .iter()
+        .map(|email| match found.get(email.as_str()) {
+            Some(cert) => CertOutputEntry {
+                email: email.clone(),
+                subject: Some(cert.subject.clone()),
+                issuer: Some(cert.issuer.clone()),
+                not_before: Some(certs_service::format_utc(cert.not_before)),
+                not_after: Some(certs_service::format_utc(cert.not_after)),
+                fingerprint: Some(cert.fingerprint_sha256.clone()),
+                source: Some(cert.source.clone()),
+                error: None,
+            },
+            None => CertOutputEntry {
+                email: email.clone(),
+                subject: None,
+                issuer: None,
+                not_before: None,
+                not_after: None,
+                fingerprint: None,
+                source: None,
+                error: Some(
+                    missing
+                        .get(email.as_str())
+                        .map(|item| item.reason.clone())
+                        .unwrap_or_else(|| "no certificate available".to_string()),
+                ),
+            },
+        })
+        .collect()
+}
+
+fn format_certs_output(outcome: &certs_service::CertLookupOutcome) -> String {
+    let mut out = String::new();
+    for entry in build_cert_output_entries(outcome) {
+        if let Some(error) = &entry.error {
+            out.push_str(&format!("{}\n  error: {error}\n", entry.email));
+            continue;
+        }
+        out.push_str(&format!("{}\n", entry.email));
+        out.push_str(&format!(
+            "  subject: {}\n",
+            entry.subject.as_deref().unwrap_or("")
+        ));
+        out.push_str(&format!(
+            "  issuer: {}\n",
+            entry.issuer.as_deref().unwrap_or("")
+        ));
+        out.push_str(&format!(
+            "  validity: {} ~ {}\n",
+            entry.not_before.as_deref().unwrap_or(""),
+            entry.not_after.as_deref().unwrap_or("")
+        ));
+        out.push_str(&format!(
+            "  source: {}\n",
+            entry.source.as_deref().unwrap_or("")
+        ));
+        out.push_str(&format!(
+            "  fingerprint: SHA256 {}\n",
+            entry.fingerprint.as_deref().unwrap_or("")
+        ));
+    }
+    out
+}
+
+fn render_certs_output(outcome: &certs_service::CertLookupOutcome, json: bool) -> Result<String> {
+    if json {
+        let entries = build_cert_output_entries(outcome);
+        Ok(format!("{}\n", to_json(&entries)?))
+    } else {
+        Ok(format_certs_output(outcome))
+    }
+}
+
+fn certs_missing_error(outcome: &certs_service::CertLookupOutcome) -> Option<Error> {
+    if outcome.missing.is_empty() {
+        return None;
+    }
+    let details: Vec<String> = outcome
+        .missing
+        .iter()
+        .map(|item| format!("{} ({})", item.email, item.reason))
+        .collect();
+    Some(Error::InvalidInput(format!(
+        "no usable S/MIME certificate for: {}",
+        details.join("; ")
+    )))
+}
+
+fn run_certs(config_path: &Path, emails: &[String], refresh: bool, json: bool) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let addresses = split_addresses(emails);
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let store = open_store()?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+    let runner = SystemRunner;
+    let now = chrono::Utc::now();
+    let preference = if refresh {
+        certs_service::CertSourcePreference::RefreshGal
+    } else {
+        certs_service::CertSourcePreference::CacheFirst
+    };
+    let mut outcome = certs_service::lookup_recipient_certs(
+        &transport, &store, &runner, &addresses, preference, now,
+    )?;
+    certs_service::apply_own_pfx_fallback(
+        &mut outcome,
+        &account.email,
+        &config.smime,
+        None,
+        &runner,
+        now,
+    )?;
+    let text = render_certs_output(&outcome, json)?;
+    print!("{text}");
+    if let Some(err) = certs_missing_error(&outcome) {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// 把 clap 收到的重复/逗号分隔地址展开为去空白、去空项的列表。
@@ -3198,6 +3428,7 @@ mod tests {
             attach: vec![attachment],
             dry_run: true,
             no_save_sent: false,
+            ..SendInput::default()
         };
 
         // dry-run 不解析凭据、不联网：即使 EAS_PASSWORD/PATH 无关也必须成功。
@@ -3232,6 +3463,7 @@ mod tests {
             attach: Vec::new(),
             dry_run: true,
             no_save_sent: false,
+            ..SendInput::default()
         };
 
         let output = execute_send(&path, &input, true).expect("dry run json");
@@ -3271,6 +3503,7 @@ mod tests {
             bcc_count: 2,
             subject: "s".to_string(),
             attachments: Vec::new(),
+            mode: None,
             headers: None,
             mime_bytes: None,
         };
@@ -3314,6 +3547,194 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
         assert!(err.to_string().contains("--body"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_dry_run_secure_prints_mode_outer_headers_and_masks_bcc() {
+        let path = write_send_test_config("send_dry_run_secure");
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut cfg = config::load(&path).expect("load config");
+        cfg.smime = config::SmimeConfig {
+            default_mode: Some(SignMode::Encrypt),
+            ..config::SmimeConfig::default()
+        };
+        config::save(&cfg, &path).expect("save config");
+
+        let base_input = SendInput {
+            to: vec!["bob@example.com".to_string()],
+            cc: Vec::new(),
+            bcc: vec!["hidden-bcc@example.com".to_string()],
+            subject: "中文 S/MIME".to_string(),
+            body: Some("hello".to_string()),
+            dry_run: true,
+            ..SendInput::default()
+        };
+
+        // 无显式 flag 时取 [smime] default_mode = encrypt；dry-run 不读 pfx/不联网。
+        let output = execute_send(&path, &base_input, false).expect("dry run encrypt");
+        assert!(output.contains("Mode: encrypt"), "{output}");
+        assert!(output.contains("Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\""), "{output}");
+        assert!(
+            output.contains("Content-Disposition: attachment; filename=\"smime.p7m\""),
+            "{output}"
+        );
+        assert!(
+            output.contains("Content-Transfer-Encoding: base64"),
+            "{output}"
+        );
+        assert!(output.contains("Bcc: (1 recipients)"), "{output}");
+        assert!(!output.contains("hidden-bcc@example.com"), "{output}");
+
+        // 显式 --sign 覆盖配置默认值。
+        let sign_input = SendInput {
+            sign: true,
+            ..base_input
+        };
+        let output = execute_send(&path, &sign_input, false).expect("dry run sign");
+        assert!(output.contains("Mode: sign"), "{output}");
+        assert!(
+            output.contains("smime-type=signed-data; name=\"smime.p7s\""),
+            "{output}"
+        );
+        assert!(output.contains("filename=\"smime.p7s\""), "{output}");
+
+        // --sign --encrypt → sign_encrypt，外层为 enveloped-data。
+        let both_input = SendInput {
+            sign: true,
+            encrypt: true,
+            ..send_input_clone(&sign_input)
+        };
+        let json = execute_send(&path, &both_input, true).expect("dry run both json");
+        assert!(!json.contains("hidden-bcc@example.com"), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["mode"], "sign_encrypt");
+        assert_eq!(value["bcc_count"], 1);
+        let headers = value["headers"].as_array().expect("headers");
+        assert!(headers.iter().any(|header| {
+            header["name"] == "Content-Type"
+                && header["value"]
+                    == "application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\""
+        }));
+        assert!(headers
+            .iter()
+            .any(|header| header["name"] == "Bcc" && header["value"] == "(1 recipients)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn send_input_clone(input: &SendInput) -> SendInput {
+        SendInput {
+            to: input.to.clone(),
+            cc: input.cc.clone(),
+            bcc: input.bcc.clone(),
+            subject: input.subject.clone(),
+            body: input.body.clone(),
+            body_file: input.body_file.clone(),
+            html: input.html,
+            attach: input.attach.clone(),
+            dry_run: input.dry_run,
+            no_save_sent: input.no_save_sent,
+            sign: input.sign,
+            encrypt: input.encrypt,
+            pfx: input.pfx.clone(),
+            pfx_password_stdin: input.pfx_password_stdin,
+        }
+    }
+
+    #[test]
+    fn send_pfx_stdin_conflicts_with_body_file_stdin() {
+        let path = write_send_test_config("send_pfx_stdin_conflict");
+        let dir = path.parent().unwrap().to_path_buf();
+        let input = SendInput {
+            to: vec!["bob@example.com".to_string()],
+            subject: "s".to_string(),
+            body_file: Some(PathBuf::from("-")),
+            dry_run: true,
+            sign: true,
+            pfx_password_stdin: true,
+            ..SendInput::default()
+        };
+        let err = execute_send(&path, &input, false).expect_err("stdin conflict");
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("--pfx-password-stdin"), "{message}");
+        assert!(message.contains("--body-file -"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn certs_output_formats_found_missing_human_json_and_missing_error() {
+        let not_before = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let not_after = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let outcome = certs_service::CertLookupOutcome {
+            requested: vec![
+                "alice@example.com".to_string(),
+                "bob@example.com".to_string(),
+            ],
+            found: vec![certs_service::RecipientCert {
+                email: "alice@example.com".to_string(),
+                cert_der: b"not-shown-in-output".to_vec(),
+                subject: "CN=Alice".to_string(),
+                issuer: "CN=Test CA".to_string(),
+                not_before,
+                not_after,
+                fingerprint_sha256: "aa11bb22".to_string(),
+                source: "gal".to_string(),
+            }],
+            missing: vec![certs_service::MissingCert {
+                email: "bob@example.com".to_string(),
+                reason: "not found in GAL".to_string(),
+            }],
+        };
+
+        let human = render_certs_output(&outcome, false).expect("human certs");
+        assert!(human.contains("alice@example.com"), "{human}");
+        assert!(human.contains("  subject: CN=Alice"), "{human}");
+        assert!(human.contains("  issuer: CN=Test CA"), "{human}");
+        assert!(
+            human.contains("  validity: 2025-01-01T00:00:00Z ~ 2030-01-01T00:00:00Z"),
+            "{human}"
+        );
+        assert!(human.contains("  source: gal"), "{human}");
+        assert!(human.contains("  fingerprint: SHA256 aa11bb22"), "{human}");
+        assert!(human.contains("bob@example.com"), "{human}");
+        assert!(human.contains("  error: not found in GAL"), "{human}");
+        assert!(!human.contains("not-shown-in-output"), "{human}");
+
+        let json = render_certs_output(&outcome, true).expect("json certs");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        let entries = value.as_array().expect("array");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["email"], "alice@example.com");
+        assert_eq!(entries[0]["subject"], "CN=Alice");
+        assert_eq!(entries[0]["issuer"], "CN=Test CA");
+        assert_eq!(entries[0]["not_before"], "2025-01-01T00:00:00Z");
+        assert_eq!(entries[0]["not_after"], "2030-01-01T00:00:00Z");
+        assert_eq!(entries[0]["fingerprint"], "aa11bb22");
+        assert_eq!(entries[0]["source"], "gal");
+        assert!(entries[0].get("error").is_none());
+        assert_eq!(entries[1]["email"], "bob@example.com");
+        assert_eq!(entries[1]["error"], "not found in GAL");
+        assert!(entries[1].get("subject").is_none());
+        assert!(entries[1].get("fingerprint").is_none());
+        assert!(!json.contains("not-shown-in-output"));
+
+        let err = certs_missing_error(&outcome).expect("missing error");
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("bob@example.com"), "{message}");
+        assert!(message.contains("not found in GAL"), "{message}");
+        assert!(!message.contains("alice@example.com"), "{message}");
+
+        let only_found = certs_service::CertLookupOutcome {
+            requested: outcome.requested.clone(),
+            found: outcome.found.clone(),
+            missing: Vec::new(),
+        };
+        assert!(certs_missing_error(&only_found).is_none());
     }
 
     #[test]

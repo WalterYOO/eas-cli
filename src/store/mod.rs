@@ -9,7 +9,11 @@
 //! - 附件集合以最新同步为准：upsert message 时先删旧附件再插入（按 `file_reference` 去重，
 //!   并尽量保留已有 `local_path`）。
 
+pub mod cert_cache;
 pub mod schema;
+
+#[allow(unused_imports)]
+pub use cert_cache::{CachedCert, CertCacheMeta};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

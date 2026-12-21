@@ -45,12 +45,24 @@ pub struct SmimeConfig {
     pub pfx_password_env: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
+    /// 发信默认模式：`plain`（默认）/`sign`/`encrypt`/`sign_encrypt`；
+    /// CLI 的 `--sign`/`--encrypt` 显式覆盖。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<crate::smime::SignMode>,
 }
 
 impl SmimeConfig {
-    /// 配置的 `pfx_path` / `ca_file` 是否都未设置（用于序列化时省略空 `[smime]` 段）。
+    /// 配置的 `pfx_path` / `ca_file` / `default_mode` 是否都未设置（用于序列化时省略空 `[smime]` 段）。
     pub fn is_default(&self) -> bool {
-        self.pfx_path.is_none() && self.pfx_password_env.is_none() && self.ca_file.is_none()
+        self.pfx_path.is_none()
+            && self.pfx_password_env.is_none()
+            && self.ca_file.is_none()
+            && self.default_mode.is_none()
+    }
+
+    /// 发信默认安全模式（未配置时 `plain`）。
+    pub fn effective_default_mode(&self) -> crate::smime::SignMode {
+        self.default_mode.unwrap_or(crate::smime::SignMode::Plain)
     }
 
     /// 实际用于读取 p12 密码的环境变量名（空值回退默认 `EAS_PFX_PASSWORD`）。
@@ -628,5 +640,42 @@ future_option = "ignored"
             ..SmimeConfig::default()
         };
         assert_eq!(config.effective_pfx_password_env(), "CUSTOM");
+    }
+
+    #[test]
+    fn smime_default_mode_parses_valid_values_and_rejects_invalid() {
+        for (text, expected) in [
+            ("plain", crate::smime::SignMode::Plain),
+            ("sign", crate::smime::SignMode::Sign),
+            ("encrypt", crate::smime::SignMode::Encrypt),
+            ("sign_encrypt", crate::smime::SignMode::SignEncrypt),
+        ] {
+            let config = parse(&format!("[smime]\ndefault_mode = \"{text}\"\n"))
+                .expect("parse valid default_mode");
+            assert_eq!(config.smime.default_mode, Some(expected));
+            assert_eq!(config.smime.effective_default_mode(), expected);
+        }
+        assert_eq!(
+            SmimeConfig::default().effective_default_mode(),
+            crate::smime::SignMode::Plain
+        );
+
+        let err = parse("[smime]\ndefault_mode = \"bogus\"\n").expect_err("invalid default_mode");
+        let message = err.to_string();
+        assert!(
+            message.contains("default_mode") || message.contains("unknown variant"),
+            "message={message}"
+        );
+
+        let with_mode = SmimeConfig {
+            default_mode: Some(crate::smime::SignMode::SignEncrypt),
+            ..SmimeConfig::default()
+        };
+        assert!(!with_mode.is_default());
+        let serialized = toml::to_string(&with_mode).expect("serialize");
+        assert!(
+            serialized.contains("default_mode = \"sign_encrypt\""),
+            "serialized={serialized}"
+        );
     }
 }

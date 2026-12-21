@@ -529,6 +529,7 @@ mod tests {
             pfx_path: Some(pfx.to_path_buf()),
             pfx_password_env: Some("EAS_TEST_PFX_PW".to_string()),
             ca_file: None,
+            default_mode: None,
         }
     }
 
@@ -617,6 +618,7 @@ mod tests {
             pfx_path: Some(pfx),
             pfx_password_env: Some("EAS_TEST_PFX_PW_FETCH".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         std::env::set_var("EAS_TEST_PFX_PW_FETCH", "pw");
         let id = insert_message(
@@ -862,6 +864,7 @@ mod tests {
             pfx_path: Some(pfx),
             pfx_password_env: Some("EAS_TEST_PFX_PW_STALE".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         let transport =
             MockTransport::new(vec![MockReply::Ok(fetch_attachment_response(b"stale-p7m"))]);
@@ -1050,6 +1053,7 @@ mod tests {
             pfx_path: Some(pfx),
             pfx_password_env: Some("EAS_TEST_PFX_PW_ENC_SIGNED".to_string()),
             ca_file: None,
+            default_mode: None,
         };
         let runner = MockRunner::new(|_program, args| {
             if args.first().map(String::as_str) == Some("pkcs12") {
