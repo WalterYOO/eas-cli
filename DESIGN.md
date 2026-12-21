@@ -207,7 +207,7 @@ Body: 完整 raw MIME（CRLF 换行）
 MS-ASWBXML 子集：EAS 用 WBXML 1.3，无字符串表，字符串用 `STR_I` 内联。
 
 **文档头（4 字节）**：`03 01 6A 00`
-= version 1.3、public id 0（单字节）、charset 0x6A (UTF-8)、string table 长度 0。
+= version 1.3、public id 1（单字节 `0x01`）、charset 0x6A (UTF-8)、string table 长度 0。
 
 **全局 token**：
 

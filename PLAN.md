@@ -11,7 +11,7 @@
 | 阶段 | 目标 | 状态 | 验收（一句话） |
 |---|---|---|---|
 | P0 | 协议 spike（Python） | ✅ 已完成 2026-12-21 | FolderSync / Sync / ItemOperations / SendMail 全部通 |
-| P1 | 工程骨架 + WBXML codec | 待开始 | `cargo test` 用 spike 夹具解码通过 + 编码字节比对 |
+| P1 | 工程骨架 + WBXML codec | ✅ 已完成 2026-12-22 | `cargo test` 用 spike 夹具解码通过 + 编码字节比对 |
 | P2 | HTTP transport + FolderSync | 待开始 | `eas-cli folders` 列出 7 个文件夹 |
 | P3 | Sync + 本地库 + `list`/`read` | 待开始 | `sync` 同步 Inbox 200 封左右；`list` / `read` 正常显示 |
 | P4 | 附件（列表 + 下载） | 待开始 | 下载附件字节数与服务器一致、PKCS7 魔数正确 |
@@ -49,18 +49,18 @@
 **目标**：`cargo new` 出项目；WBXML 编解码独立可测；不碰网络。
 
 任务：
-- [ ] `Cargo.toml` 依赖：clap, ureq, rusqlite(bundled), serde, serde_json, toml, chrono, mail-builder, base64, keyring(or security CLI), thiserror, anyhow, dirs；dev-deps 视需要
-- [ ] 模块骨架：`main.rs / cli.rs / config.rs / error.rs / wbxml/* / eas/* / store/* / service/* / mime.rs`
-- [ ] `wbxml/tokens.rs`：抄录 MS-ASWBXML 全量 token 表（至少 AirSync、Email、FolderHierarchy、AirSyncBase、ItemOperations、Provision、Move、Ping、Settings、ComposeMail；Search/GAL 可略）
-- [ ] `wbxml/writer.rs`：`WbxmlNode` 树 → bytes（SWITCH_PAGE/STR_I/OPAQUE/END、mb_uint、0x40 内容位）
-- [ ] `wbxml/reader.rs`：bytes → 通用 DOM（未知 token 不崩）
-- [ ] 测试夹具：从 `~/scratch/2026-12-21-eas-spike/responses/` 拷贝**干净样本**（去掉真实邮件内容，或本地 dev-only fixture）到 `tests/fixtures/`
-- [ ] 单测：
-  - [ ] 解码 `foldersync_raw.wbxml` → 7 个文件夹、各字段正确
-  - [ ] 解码 `sync_items.wbxml` / `sync_page2.wbxml` → SyncKey、MoreAvailable、Add 数量、Subject/DateReceived/Body/Attachment 字段
-  - [ ] 解码 `itemops_fetch_body.wbxml` / `itemops_fetch_attachment.wbxml`
-  - [ ] 编码回环：同构 Node 树编码 → 解码等值；手写 FolderSync 请求编码与 spike 发送字节比对
-  - [ ] mb_uint 边界（0、127、128、16384…）
+- [x] `Cargo.toml` 依赖：clap, ureq, rusqlite(bundled), serde, serde_json, toml, chrono, mail-builder, base64, keyring(or security CLI), thiserror, anyhow, dirs；dev-deps 视需要
+- [x] 模块骨架：`main.rs / cli.rs / config.rs / error.rs / wbxml/* / eas/* / store/* / service/* / mime.rs`
+- [x] `wbxml/tokens.rs`：抄录 MS-ASWBXML 全量 token 表（至少 AirSync、Email、FolderHierarchy、AirSyncBase、ItemOperations、Provision、Move、Ping、Settings、ComposeMail；Search/GAL 可略）
+- [x] `wbxml/writer.rs`：`WbxmlNode` 树 → bytes（SWITCH_PAGE/STR_I/OPAQUE/END、mb_uint、0x40 内容位）
+- [x] `wbxml/reader.rs`：bytes → 通用 DOM（未知 token 不崩）
+- [x] 测试夹具：从 `~/scratch/2026-12-21-eas-spike/responses/` 拷贝**干净样本**（去掉真实邮件内容，或本地 dev-only fixture）到 `tests/fixtures/`
+- [x] 单测：
+  - [x] 解码 `foldersync_raw.wbxml` → 7 个文件夹、各字段正确
+  - [x] 解码 `sync_items.wbxml` / `sync_page2.wbxml` → SyncKey、MoreAvailable、Add 数量、Subject/DateReceived/Body/Attachment 字段（`foldersync_raw` / `sync_bootstrap` 真实夹具；Sync / ItemOperations 暂用硬编码跨页合成样本，真实邮件夹具 P3 脱敏后接入）
+  - [x] 解码 `itemops_fetch_body.wbxml` / `itemops_fetch_attachment.wbxml`（同上，暂用合成 roundtrip；真实响应在 P3/P4 接入）
+  - [x] 编码回环：同构 Node 树编码 → 解码等值；手写 FolderSync 请求编码与 spike 发送字节比对
+  - [x] mb_uint 边界（0、127、128、16384…）
 
 **验收**：`cargo test` 全绿；`cargo build` 无警告（或已清理）。
 
