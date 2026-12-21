@@ -15,6 +15,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
+libc = "0.2"
 mail-builder = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -23,10 +24,6 @@ thiserror = "2"
 toml = "0.8"
 ureq = "2"
 # 凭据存取直接调用 macOS `security` CLI（见 src/keychain.rs），不引入 keyring crate。
-
-[lints.cargo]
-# P1 骨架：DESIGN.md §3.2 要求的依赖在后续阶段才实际使用。
-unused_dependencies = "allow"
 
 [profile.release]
 lto = "thin"

@@ -104,6 +104,8 @@ impl<'a> WbxmlReader<'a> {
             }
         }
 
+        // 畸形输入同时出现 STR_I 与 OPAQUE 时，当前语义是 OPAQUE 覆盖 text
+        // （opaque 优先、不报错），与正常 WBXML 每个元素只有一种内容 token 的约束无关。
         node.value = if let Some(data) = opaque {
             WbxmlValue::Opaque(data)
         } else if let Some(value) = text {
@@ -143,8 +145,12 @@ impl<'a> WbxmlReader<'a> {
     }
 }
 
+/// 元素 token 字节：裸 token（0x05 到 0x3F）或带内容位（0x45 到 0x7F）。
+///
+/// 全局 token `0x40..=0x44`（EXT_I_0/1/2、PI、LITERAL_C）不是元素 token，
+/// 交由调用方落到 `UnsupportedToken`。
 fn is_tag_byte(b: u8) -> bool {
-    (0x05..=0x7F).contains(&b)
+    matches!(b, 0x05..=0x3F | 0x45..=0x7F)
 }
 
 fn read_mb_uint(data: &[u8], mut pos: usize) -> Result<(usize, usize), WbxmlError> {

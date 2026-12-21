@@ -1,28 +1,41 @@
-//! 配置模型与路径（P2 实现读写与默认值推导）。
-#![allow(dead_code)]
+//! 配置模型、读写与默认值（DESIGN.md §5.2）。
+//!
+//! 配置文件默认位于 `~/.config/eas-cli/config.toml`，可用全局 `--config PATH` 覆盖。
+//! 密码绝不写入配置文件（只存 Keychain 或 `EAS_PASSWORD` 环境变量，见 [`crate::keychain`]）。
 
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-pub const APP_NAME: &str = "eas-cli";
-pub const DEFAULT_CONFIG_RELATIVE_PATH: &str = ".config/eas-cli/config.toml";
+use crate::error::{Error, Result};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub const DEFAULT_CONFIG_RELATIVE_PATH: &str = ".config/eas-cli/config.toml";
+pub const DEFAULT_DEVICE_TYPE: &str = "eascli";
+/// `device_id` 最大长度（EAS 要求 ≤ 32 个字母数字字符）。
+pub const MAX_DEVICE_ID_LEN: usize = 32;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountConfig>,
+    #[serde(default)]
     pub sync: SyncConfig,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountConfig {
     pub email: String,
     pub server: String,
     pub device_id: String,
+    #[serde(default = "default_device_type")]
     pub device_type: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct SyncConfig {
     pub filter_type: u8,
     pub window_size: u32,
@@ -39,7 +52,460 @@ impl Default for SyncConfig {
     }
 }
 
-/// 默认配置文件路径（P2 使用）。
+fn default_device_type() -> String {
+    DEFAULT_DEVICE_TYPE.to_string()
+}
+
+/// 默认配置文件路径：`~/.config/eas-cli/config.toml`。
 pub fn default_config_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(DEFAULT_CONFIG_RELATIVE_PATH))
+}
+
+/// 解析有效配置路径：优先 `--config` 覆盖值，否则默认路径。
+pub fn resolve_config_path(cli_override: Option<&Path>) -> Result<PathBuf> {
+    match cli_override {
+        Some(path) => Ok(path.to_path_buf()),
+        None => default_config_path().ok_or_else(|| {
+            Error::Config(
+                "cannot determine home directory; pass --config PATH or set HOME".to_string(),
+            )
+        }),
+    }
+}
+
+/// 读取配置文件；文件不存在时给出「先 login」的清晰错误。
+pub fn load(path: &Path) -> Result<AppConfig> {
+    match load_optional(path)? {
+        Some(config) => Ok(config),
+        None => Err(Error::Config(format!(
+            "config file not found at {}; run `eas-cli login` first",
+            path.display()
+        ))),
+    }
+}
+
+/// 读取配置文件；文件不存在返回 `None`。
+pub fn load_optional(path: &Path) -> Result<Option<AppConfig>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(Error::Config(format!(
+                "failed to read config {}: {err}",
+                path.display()
+            )))
+        }
+    };
+    parse(&text).map(Some)
+}
+
+/// 从 TOML 文本解析配置（缺失的 `[sync]` 字段用默认值补齐）。
+pub fn parse(text: &str) -> Result<AppConfig> {
+    toml::from_str(text).map_err(|err| Error::Config(format!("invalid config file: {err}")))
+}
+
+static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 保存配置到 `path`（不含密码）。
+///
+/// 自动创建父目录；先写同目录临时文件并显式收紧权限到 0600（对已存在文件也生效），
+/// 最后 `rename` 原子替换目标文件，避免写一半留下损坏配置。
+pub fn save(config: &AppConfig, path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent).map_err(|err| {
+            Error::Config(format!(
+                "failed to create config directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let text = toml::to_string_pretty(config)
+        .map_err(|err| Error::Config(format!("failed to serialize config: {err}")))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::Config(format!("invalid config path: {}", path.display())))?;
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let seq = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        // 显式 set_permissions：已存在文件被替换时也保证是 0600，且不受 umask 影响。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Config(format!(
+            "failed to write config {}: {err}",
+            path.display()
+        )));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Config(format!(
+            "failed to replace config {}: {err}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+impl AppConfig {
+    /// 取当前登录账号；未登录/缺少必填字段时返回提示先 `login` 的配置错误。
+    pub fn require_account(&self) -> Result<&AccountConfig> {
+        match &self.account {
+            Some(account)
+                if !account.email.trim().is_empty() && !account.server.trim().is_empty() =>
+            {
+                Ok(account)
+            }
+            _ => Err(Error::Config(
+                "not logged in: no account configured; run `eas-cli login` first".to_string(),
+            )),
+        }
+    }
+
+    /// 为 `login` 准备账号配置：已有合法 `device_id` 时保留，否则新生成。
+    pub fn prepare_account(&self, email: &str, server: &str) -> Result<AccountConfig> {
+        let email = email.trim();
+        let server = server.trim();
+
+        let existing = self.account.as_ref();
+        let device_id = match existing
+            .map(|account| account.device_id.trim())
+            .filter(|device_id| is_valid_device_id(device_id))
+        {
+            Some(device_id) => device_id.to_string(),
+            None => generate_device_id(),
+        };
+        let device_type = existing
+            .map(|account| account.device_type.trim())
+            .filter(|device_type| !device_type.is_empty())
+            .unwrap_or(DEFAULT_DEVICE_TYPE)
+            .to_string();
+
+        let account = AccountConfig {
+            email: email.to_string(),
+            server: server.to_string(),
+            device_id,
+            device_type,
+        };
+        account.validate()?;
+        Ok(account)
+    }
+}
+
+impl AccountConfig {
+    /// 校验账号字段是否可用于发起请求。
+    pub fn validate(&self) -> Result<()> {
+        let email = self.email.trim();
+        if email.is_empty() || !email.contains('@') {
+            return Err(Error::Config(format!(
+                "invalid email address: {:?}",
+                self.email
+            )));
+        }
+        if self.server.trim().is_empty()
+            || self.server.chars().any(char::is_whitespace)
+            || self.server.contains("://")
+            || self.server.contains('/')
+        {
+            return Err(Error::Config(format!(
+                "invalid server (expected a hostname like mail.example.com): {:?}",
+                self.server
+            )));
+        }
+        if !is_valid_device_id(self.device_id.trim()) {
+            return Err(Error::Config(format!(
+                "invalid device_id (must be 1..={MAX_DEVICE_ID_LEN} ASCII alphanumeric/hyphen characters)"
+            )));
+        }
+        if self.device_type.trim().is_empty() {
+            return Err(Error::Config(
+                "invalid device_type: must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `device_id` 合法性：1..=32 个 ASCII 字母数字或连字符。
+pub fn is_valid_device_id(device_id: &str) -> bool {
+    !device_id.is_empty()
+        && device_id.len() <= MAX_DEVICE_ID_LEN
+        && device_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// 生成 `eascli-<8位小写hex>` 形式的 `device_id`（15 字符）。
+pub fn generate_device_id() -> String {
+    let bytes = random_bytes();
+    let mut id = String::from("eascli-");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
+fn random_bytes() -> [u8; 4] {
+    let mut bytes = [0u8; 4];
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut bytes).is_ok() {
+            return bytes;
+        }
+    }
+    // 兜底：/dev/urandom 不可用时，用时间 + pid 经 RandomState 混合出伪随机值。
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    hasher.write_u128(nanos);
+    hasher.write_u32(std::process::id());
+    (hasher.finish() as u32).to_be_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// 创建独立临时目录中的配置文件路径（不触碰真实 ~/.config）。
+    fn temp_path(name: &str) -> PathBuf {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-config-test-{}-{}-{}",
+            std::process::id(),
+            id,
+            name
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("nested").join("config.toml")
+    }
+
+    fn sample_config() -> AppConfig {
+        AppConfig {
+            account: Some(AccountConfig {
+                email: "alice@example.com".to_string(),
+                server: "mail.example.com".to_string(),
+                device_id: "eascli-3f9a2c1d".to_string(),
+                device_type: DEFAULT_DEVICE_TYPE.to_string(),
+            }),
+            sync: SyncConfig::default(),
+        }
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_creates_parent_dirs() {
+        let path = temp_path("roundtrip");
+        let config = sample_config();
+        save(&config, &path).expect("save config");
+        assert!(path.is_file());
+        assert!(path.parent().expect("parent").is_dir());
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[account]"));
+        assert!(text.contains("[sync]"));
+        assert!(text.contains("alice@example.com"));
+        // 配置里不存在密码字段。
+        assert!(!text.contains("password"));
+        assert!(!text.contains("EAS_PASSWORD"));
+
+        let loaded = load(&path).expect("load config");
+        assert_eq!(loaded, config);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_replaces_existing_file_atomically_with_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("atomic_perms");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "old = true\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let config = sample_config();
+        save(&config, &path).expect("save over existing file");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(load(&path).unwrap(), config);
+
+        // 同目录不残留临时文件，只有最终配置文件。
+        let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.toml".to_string()]);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn defaults_fill_missing_sync_section_and_fields() {
+        let minimal = r#"
+[account]
+email = "alice@example.com"
+server = "mail.example.com"
+device_id = "eascli-3f9a2c1d"
+device_type = "eascli"
+"#;
+        let config = parse(minimal).expect("parse minimal config");
+        assert_eq!(config.sync, SyncConfig::default());
+        assert_eq!(config.sync.filter_type, 6);
+        assert_eq!(config.sync.window_size, 25);
+        assert_eq!(config.sync.max_pages, 40);
+
+        let partial = r#"
+[account]
+email = "alice@example.com"
+server = "mail.example.com"
+device_id = "eascli-3f9a2c1d"
+
+[sync]
+window_size = 10
+"#;
+        let config = parse(partial).expect("parse partial sync");
+        assert_eq!(config.sync.window_size, 10);
+        assert_eq!(config.sync.filter_type, 6);
+        assert_eq!(config.sync.max_pages, 40);
+        assert_eq!(
+            config.account.as_ref().unwrap().device_type,
+            DEFAULT_DEVICE_TYPE
+        );
+    }
+
+    #[test]
+    fn missing_file_gives_login_hint() {
+        let path = temp_path("missing");
+        assert!(load_optional(&path).unwrap().is_none());
+        let err = load(&path).unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains("login"));
+    }
+
+    #[test]
+    fn invalid_toml_is_config_error() {
+        let err = parse("not = [valid").unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+    }
+
+    #[test]
+    fn require_account_errors_when_not_logged_in() {
+        let config = AppConfig::default();
+        let err = config.require_account().unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains("login"));
+    }
+
+    #[test]
+    fn device_id_matches_format_and_is_varied() {
+        let id = generate_device_id();
+        assert!(is_valid_device_id(&id), "invalid device id: {id}");
+        assert!(id.starts_with("eascli-"));
+        assert_eq!(id.len(), "eascli-".len() + 8);
+        assert!(id["eascli-".len()..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
+        assert!(id.len() <= MAX_DEVICE_ID_LEN);
+
+        let ids: std::collections::HashSet<String> = (0..8).map(|_| generate_device_id()).collect();
+        assert!(ids.len() > 1, "generated ids should vary: {ids:?}");
+    }
+
+    #[test]
+    fn prepare_account_preserves_existing_device_id_and_type() {
+        let existing = sample_config();
+        let account = existing
+            .prepare_account("  bob@example.com ", " mail.example.com ")
+            .expect("prepare account");
+        assert_eq!(account.email, "bob@example.com");
+        assert_eq!(account.server, "mail.example.com");
+        assert_eq!(account.device_id, "eascli-3f9a2c1d");
+        assert_eq!(account.device_type, DEFAULT_DEVICE_TYPE);
+    }
+
+    #[test]
+    fn prepare_account_generates_device_id_when_absent() {
+        let fresh = AppConfig::default();
+        let account = fresh
+            .prepare_account("alice@example.com", "mail.example.com")
+            .expect("prepare account");
+        assert!(is_valid_device_id(&account.device_id));
+        assert!(account.device_id.starts_with("eascli-"));
+        assert_eq!(account.device_type, DEFAULT_DEVICE_TYPE);
+
+        // 已有无效 device_id 时重新生成。
+        let mut broken = sample_config();
+        broken.account.as_mut().unwrap().device_id = "bad id!".to_string();
+        let account = broken
+            .prepare_account("alice@example.com", "mail.example.com")
+            .expect("prepare account");
+        assert!(is_valid_device_id(&account.device_id));
+        assert_ne!(account.device_id, "bad id!");
+    }
+
+    #[test]
+    fn prepare_account_rejects_invalid_inputs() {
+        let config = AppConfig::default();
+        assert!(config
+            .prepare_account("not-an-email", "mail.example.com")
+            .is_err());
+        assert!(config.prepare_account("alice@example.com", "   ").is_err());
+        assert!(config
+            .prepare_account("alice@example.com", "bad server")
+            .is_err());
+        assert!(config
+            .prepare_account("alice@example.com", "https://mail.example.com")
+            .is_err());
+        assert!(config
+            .prepare_account("alice@example.com", "mail.example.com/path")
+            .is_err());
+    }
+
+    #[test]
+    fn default_config_path_ends_with_expected_suffix() {
+        if let Some(path) = default_config_path() {
+            assert!(path.ends_with(DEFAULT_CONFIG_RELATIVE_PATH));
+        }
+        let explicit = PathBuf::from("/tmp/custom.toml");
+        assert_eq!(
+            resolve_config_path(Some(&explicit)).unwrap(),
+            PathBuf::from("/tmp/custom.toml")
+        );
+    }
 }

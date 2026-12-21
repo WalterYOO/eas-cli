@@ -242,6 +242,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "libc",
  "mail-builder",
  "rusqlite",
  "serde",

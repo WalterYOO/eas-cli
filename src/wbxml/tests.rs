@@ -647,3 +647,74 @@ fn text_with_nul_is_rejected() {
     assert_eq!(writer.write_node(&nested), Err(WbxmlError::NulInText));
     assert_eq!(writer.finish(), WBXML_HEADER.to_vec());
 }
+
+#[test]
+fn global_tokens_are_rejected_as_unsupported() {
+    // 0x40..=0x44 是全局 token（EXT_I_0/1/2、PI、LITERAL_C），不是元素 token。
+    for b in 0x40u8..=0x44 {
+        assert_eq!(
+            decode(&[0x03, 0x01, 0x6A, 0x00, b]),
+            Err(WbxmlError::UnsupportedToken(b)),
+            "top-level global token 0x{b:02x}"
+        );
+        // 元素内容中的全局 token 同样报 UnsupportedToken。
+        assert_eq!(
+            decode(&[0x03, 0x01, 0x6A, 0x00, 0x00, 0x07, 0x56, b, 0x01]),
+            Err(WbxmlError::UnsupportedToken(b)),
+            "in-element global token 0x{b:02x}"
+        );
+    }
+    // 边界：0x3F 裸 token 与 0x45（带内容位）仍按元素 token 处理。
+    let raw = [0x03, 0x01, 0x6A, 0x00, 0x00, 0x07, 0x3F];
+    assert!(decode(&raw).is_ok());
+    let raw = [0x03, 0x01, 0x6A, 0x00, 0x45, 0x01];
+    assert!(decode(&raw).is_ok());
+}
+
+#[test]
+fn skips_non_empty_string_table() {
+    // header(4) + strtbl len=2 + "ab" + SWITCH_PAGE(0,7) FolderSync/SyncKey "1"
+    let raw = [
+        0x03, 0x01, 0x6A, 0x02, b'a', b'b', 0x00, 0x07, 0x56, 0x52, 0x03, b'1', 0x00, 0x01, 0x01,
+    ];
+    let nodes = decode(&raw).expect("decode with non-empty string table");
+    assert_eq!(nodes.len(), 1);
+    let root = &nodes[0];
+    assert_eq!(root.page, PAGE_FOLDER_HIERARCHY);
+    assert_eq!(root.name, Some("FolderSync"));
+    assert_eq!(text_of(root, PAGE_FOLDER_HIERARCHY, "SyncKey"), Some("1"));
+}
+
+#[test]
+fn max_depth_boundary_is_accepted() {
+    // N 个嵌套元素的最深 depth 为 N-1：恰好 MAX_DEPTH 个元素应通过。
+    let mut raw = vec![0x03, 0x01, 0x6A, 0x00];
+    raw.extend(std::iter::repeat_n(0x45u8, MAX_DEPTH));
+    raw.extend(std::iter::repeat_n(0x01u8, MAX_DEPTH));
+    let nodes = decode(&raw).expect("exactly MAX_DEPTH elements should decode");
+    assert_eq!(nodes.len(), 1);
+    let mut depth = 1;
+    let mut node = &nodes[0];
+    while let Some(child) = node.children.first() {
+        depth += 1;
+        node = child;
+    }
+    assert_eq!(depth, MAX_DEPTH);
+
+    // 多一个元素即超出上限。
+    let mut raw = vec![0x03, 0x01, 0x6A, 0x00];
+    raw.extend(std::iter::repeat_n(0x45u8, MAX_DEPTH + 1));
+    raw.extend(std::iter::repeat_n(0x01u8, MAX_DEPTH + 1));
+    assert_eq!(decode(&raw), Err(WbxmlError::DepthExceeded));
+}
+
+#[test]
+fn malformed_str_i_and_opaque_keeps_last_opaque() {
+    // 畸形输入：同时出现 STR_I 与 OPAQUE。当前语义是 opaque 覆盖 text（不报错）。
+    let raw = [
+        0x03, 0x01, 0x6A, 0x00, 0x00, 0x07, 0x56, 0x03, b'a', 0x00, 0xC3, 0x01, 0xAA, 0x01,
+    ];
+    let nodes = decode(&raw).expect("decode STR_I + OPAQUE");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].value, WbxmlValue::Opaque(vec![0xAA]));
+}
