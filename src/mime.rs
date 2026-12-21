@@ -1,1 +1,989 @@
-//! 发信 MIME 构建（P5 实现，使用 mail-builder）。
+//! 发信 MIME 构建（DESIGN.md §4.3 SendMail / §7）。
+//!
+//! 纯函数：输入 [`OutgoingMail`] → RFC 5322 / MIME 字节流，统一 CRLF 行尾。
+//! - 头：`From` / `To`（为空省略） / `Cc`（为空省略） / `Bcc`（为空省略） / `Subject`（RFC 2047 编码中文） /
+//!   `Date`（RFC 2822，+0000） / `Message-ID`（`<...@from-domain>`，每次唯一） / `MIME-Version`；
+//! - 正文：`text/plain; charset=utf-8`，`html == true` 时为 `text/html; charset=utf-8`；
+//! - 附件：有附件时使用 `multipart/mixed`，每个附件强制 base64 + `Content-Disposition: attachment`；
+//! - **Bcc 写入 MIME 头**：EAS 12.0 `SendMail` 只有 raw `message/rfc822`、没有独立信封参数，
+//!   若不写 `Bcc` 头服务器无法路由 Bcc 收件人；因此 `OutgoingMail::bcc` 非空时会以与 To/Cc
+//!   一致的地址格式写入 `Bcc` 头，由 EAS 服务器投递时按常规剥离。**用户可见输出**
+//!   （`--dry-run` 摘要、`--json`、human 文本）不得展示 Bcc 地址，只报告 `bcc_count`；
+//! - 头注入防护：`from`/`to`/`cc`/`bcc`/`subject`/附件文件名/附件 Content-Type 含 CR/LF/NUL
+//!   或其他控制字符一律返回 [`Error::InvalidInput`]；地址与 Content-Type 做基本格式校验。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine;
+use chrono::{DateTime, FixedOffset, Utc};
+use mail_builder::headers::address::Address;
+use mail_builder::headers::content_type::ContentType;
+use mail_builder::headers::date::Date;
+use mail_builder::headers::message_id::MessageId;
+use mail_builder::headers::raw::Raw;
+use mail_builder::headers::HeaderType;
+use mail_builder::mime::{BodyPart, MimePart};
+use mail_builder::MessageBuilder;
+
+use crate::error::{Error, Result};
+
+/// MIME 附件输入。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeAttachment {
+    /// 附件文件名（可含中文；由 mail-builder 做 RFC 2047 编码）。
+    pub file_name: String,
+    /// 显式 Content-Type；`None` 时按扩展名推断（未知扩展名用 `application/octet-stream`）。
+    pub content_type: Option<String>,
+    /// 附件原始字节（逐字节写入 base64 内容）。
+    pub data: Vec<u8>,
+}
+
+/// 待构建的邮件内容。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutgoingMail {
+    pub from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    /// 密送地址：EAS raw `SendMail` 无独立信封参数，因此会写入 MIME 的 `Bcc` 头供服务器路由；
+    /// CLI 等用户可见输出只显示数量，不展示地址（见模块文档）。
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    /// `true` 时正文用 `text/html`，否则 `text/plain`。
+    pub html: bool,
+    pub attachments: Vec<MimeAttachment>,
+}
+
+static MESSAGE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 用当前时间和新生成的 Message-ID 构建 raw MIME。
+pub fn build_mail(mail: &OutgoingMail) -> Result<Vec<u8>> {
+    let now = Utc::now().fixed_offset();
+    let message_id = generate_message_id(&mail.from, now.timestamp());
+    build_mail_at(mail, now, &message_id)
+}
+
+/// 使用调用方给定的 Date / Message-ID 构建 raw MIME（测试/确定性输出用；不经 CLI 暴露）。
+fn build_mail_at(
+    mail: &OutgoingMail,
+    date: DateTime<FixedOffset>,
+    message_id: &str,
+) -> Result<Vec<u8>> {
+    validate_mail(mail)?;
+    let message_id_bare = normalize_message_id(message_id)?;
+
+    let body_text = normalize_crlf(&mail.body);
+    let body_part = text_body_part(
+        if mail.html { "text/html" } else { "text/plain" },
+        body_text,
+    );
+    let root = if mail.attachments.is_empty() {
+        body_part
+    } else {
+        let mut parts = Vec::with_capacity(mail.attachments.len() + 1);
+        parts.push(body_part);
+        for attachment in &mail.attachments {
+            parts.push(attachment_part(attachment));
+        }
+        MimePart::new("multipart/mixed", parts)
+    };
+
+    let mut builder = MessageBuilder::new().from(mail.from.as_str());
+    if !mail.to.is_empty() {
+        builder = builder.to(address_list(&mail.to));
+    }
+    if !mail.cc.is_empty() {
+        builder = builder.cc(address_list(&mail.cc));
+    }
+    if !mail.bcc.is_empty() {
+        // EAS raw SendMail 没有信封参数：Bcc 必须写进 MIME 头才能由服务器路由；
+        // 用户可见输出由调用方脱敏为仅数量（不打印地址）。
+        builder = builder.bcc(address_list(&mail.bcc));
+    }
+    let builder = builder
+        .subject(mail.subject.as_str())
+        .date(Date::new(date.timestamp()))
+        .message_id(MessageId::new(message_id_bare))
+        .body(root);
+
+    let raw = builder.write_to_vec()?;
+    Ok(raw)
+}
+
+/// 解析 raw MIME 的顶层头（按出现顺序；续行折叠为单个空格；仅用于展示摘要）。
+pub fn parse_headers(raw: &[u8]) -> Vec<(String, String)> {
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|window| window == b"\n\n"))
+        .unwrap_or(raw.len());
+    let text = String::from_utf8_lossy(&raw[..header_end]);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some((_, value)) = headers.last_mut() {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    headers
+}
+
+/// 按扩展名推断附件 Content-Type；未知扩展名返回 `application/octet-stream`。
+pub fn content_type_for_file_name(file_name: &str) -> &'static str {
+    let extension = file_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("txt") => "text/plain",
+        Some("html") | Some("htm") => "text/html",
+        Some("css") => "text/css",
+        Some("csv") => "text/csv",
+        Some("md") => "text/markdown",
+        Some("ics") => "text/calendar",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("zip") => "application/zip",
+        Some("gz") => "application/gzip",
+        Some("tar") => "application/x-tar",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("eml") => "message/rfc822",
+        _ => "application/octet-stream",
+    }
+}
+
+fn validate_mail(mail: &OutgoingMail) -> Result<()> {
+    validate_address("from", &mail.from)?;
+    for address in &mail.to {
+        validate_address("to", address)?;
+    }
+    for address in &mail.cc {
+        validate_address("cc", address)?;
+    }
+    for address in &mail.bcc {
+        validate_address("bcc", address)?;
+    }
+    if mail.to.is_empty() && mail.cc.is_empty() && mail.bcc.is_empty() {
+        return Err(Error::InvalidInput(
+            "at least one recipient (to/cc/bcc) is required".to_string(),
+        ));
+    }
+    if contains_forbidden_header_char(&mail.subject) {
+        return Err(Error::InvalidInput(
+            "subject contains forbidden control character (CR/LF/NUL)".to_string(),
+        ));
+    }
+    for attachment in &mail.attachments {
+        validate_attachment(attachment)?;
+    }
+    Ok(())
+}
+
+fn contains_forbidden_header_char(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch == '\r' || ch == '\n' || ch == '\0' || ch.is_control())
+}
+
+fn validate_address(field: &str, address: &str) -> Result<()> {
+    if address.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "{field} address must not be empty"
+        )));
+    }
+    if contains_forbidden_header_char(address) {
+        return Err(Error::InvalidInput(format!(
+            "invalid {field} address: contains forbidden control character (CR/LF/NUL)"
+        )));
+    }
+    if address.chars().any(|ch| ch.is_whitespace()) {
+        return Err(Error::InvalidInput(format!(
+            "invalid {field} address: contains whitespace"
+        )));
+    }
+    if address.contains(['<', '>', ',']) {
+        return Err(Error::InvalidInput(format!(
+            "invalid {field} address: contains disallowed character"
+        )));
+    }
+    let mut parts = address.split('@');
+    let local = parts.next().unwrap_or("");
+    let domain = parts.next();
+    match domain {
+        Some(domain) if !local.is_empty() && !domain.is_empty() && parts.next().is_none() => Ok(()),
+        _ => Err(Error::InvalidInput(format!(
+            "invalid {field} address: expected local@domain"
+        ))),
+    }
+}
+
+fn validate_attachment(attachment: &MimeAttachment) -> Result<()> {
+    if attachment.file_name.is_empty() {
+        return Err(Error::InvalidInput(
+            "attachment file name must not be empty".to_string(),
+        ));
+    }
+    if contains_forbidden_header_char(&attachment.file_name) {
+        return Err(Error::InvalidInput(
+            "attachment file name contains forbidden control character (CR/LF/NUL)".to_string(),
+        ));
+    }
+    if let Some(content_type) = &attachment.content_type {
+        if !is_valid_content_type(content_type) {
+            return Err(Error::InvalidInput(format!(
+                "invalid attachment content type for {}",
+                attachment.file_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_content_type(value: &str) -> bool {
+    if value.is_empty() || !value.is_ascii() {
+        return false;
+    }
+    let mut parts = value.split('/');
+    let (Some(kind), Some(subtype), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !kind.is_empty()
+        && !subtype.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'+' | b'_')
+        })
+}
+
+fn normalize_message_id(message_id: &str) -> Result<String> {
+    let bare = message_id
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(message_id);
+    if bare.is_empty()
+        || bare
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '<' || ch == '>')
+    {
+        return Err(Error::InvalidInput(
+            "invalid Message-ID header value".to_string(),
+        ));
+    }
+    Ok(bare.to_string())
+}
+
+fn generate_message_id(from: &str, timestamp: i64) -> String {
+    let counter = MESSAGE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let domain = message_id_domain(from);
+    format!("<{timestamp}.{nanos}.{pid}.{counter}@{domain}>")
+}
+
+fn message_id_domain(from: &str) -> String {
+    let Some((_, domain)) = from.rsplit_once('@') else {
+        return "localhost".to_string();
+    };
+    let valid = !domain.is_empty()
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains("..")
+        && domain
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.');
+    if valid {
+        domain.to_string()
+    } else {
+        "localhost".to_string()
+    }
+}
+
+fn address_list(addresses: &[String]) -> Address<'_> {
+    Address::new_list(
+        addresses
+            .iter()
+            .map(|address| Address::new_address(None::<&str>, address.as_str()))
+            .collect(),
+    )
+}
+
+/// 正文 part：`Content-Type: text/{plain,html}; charset=utf-8`（不加引号），
+/// CTE 由 mail-builder 按内容自动选择（7bit / quoted-printable / base64）。
+fn text_body_part(content_type: &str, text: String) -> MimePart<'static> {
+    let headers = vec![(
+        "Content-Type".into(),
+        HeaderType::from(Raw::new(format!("{content_type}; charset=utf-8"))),
+    )];
+    MimePart {
+        headers,
+        contents: BodyPart::Text(text.into()),
+    }
+}
+
+fn attachment_part(attachment: &MimeAttachment) -> MimePart<'static> {
+    let content_type = attachment
+        .content_type
+        .clone()
+        .unwrap_or_else(|| content_type_for_file_name(&attachment.file_name).to_string());
+    let encoded = encode_base64_mime(&attachment.data);
+    let headers = vec![
+        (
+            "Content-Type".into(),
+            HeaderType::from(ContentType::new(content_type)),
+        ),
+        (
+            "Content-Disposition".into(),
+            HeaderType::from(
+                ContentType::new("attachment").attribute("filename", attachment.file_name.clone()),
+            ),
+        ),
+        (
+            "Content-Transfer-Encoding".into(),
+            HeaderType::from(Raw::new("base64")),
+        ),
+    ];
+    MimePart {
+        headers,
+        contents: BodyPart::Text(encoded.into()),
+    }
+}
+
+/// base64 编码为 76 列 CRLF 折行（结尾带 CRLF；空输入返回空串）。
+fn encode_base64_mime(data: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    if encoded.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(encoded.len() + encoded.len() / 76 * 2 + 2);
+    for chunk in encoded.as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).expect("base64 output is ASCII"));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// 把任意换行（CRLF / LF / 单独 CR）统一成 CRLF。
+fn normalize_crlf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\r\n");
+            }
+            '\n' => out.push_str("\r\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixed_date() -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339("2026-12-21T10:20:30+00:00").expect("fixed date")
+    }
+
+    fn base_mail() -> OutgoingMail {
+        OutgoingMail {
+            from: "alice@example.com".to_string(),
+            to: vec!["bob@example.com".to_string()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Hello".to_string(),
+            body: "line1\nline2".to_string(),
+            html: false,
+            attachments: Vec::new(),
+        }
+    }
+
+    fn try_build_fixed(mail: &OutgoingMail) -> Result<Vec<u8>> {
+        build_mail_at(mail, fixed_date(), "<fixed-id-1@example.com>")
+    }
+
+    fn build_fixed(mail: &OutgoingMail) -> Vec<u8> {
+        try_build_fixed(mail).expect("build mime")
+    }
+
+    fn get_header(raw: &[u8], name: &str) -> Option<String> {
+        parse_headers(raw)
+            .into_iter()
+            .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    }
+
+    fn assert_crlf_only(raw: &[u8]) {
+        for (index, &byte) in raw.iter().enumerate() {
+            if byte == b'\n' {
+                assert!(
+                    index > 0 && raw[index - 1] == b'\r',
+                    "bare LF at byte {index}"
+                );
+            }
+            if byte == b'\r' {
+                assert_eq!(raw.get(index + 1), Some(&b'\n'), "bare CR at byte {index}");
+            }
+        }
+    }
+
+    fn decode_rfc2047(value: &str) -> String {
+        let mut out = String::new();
+        for token in value.split_whitespace() {
+            let Some(rest) = token.strip_prefix("=?") else {
+                out.push_str(token);
+                continue;
+            };
+            let Some((_charset, rest)) = rest.split_once('?') else {
+                out.push_str(token);
+                continue;
+            };
+            let Some((encoding, data)) = rest.split_once('?') else {
+                out.push_str(token);
+                continue;
+            };
+            let Some(data) = data.strip_suffix("?=") else {
+                out.push_str(token);
+                continue;
+            };
+            let bytes = match encoding.to_ascii_uppercase().as_str() {
+                "B" => base64::engine::general_purpose::STANDARD
+                    .decode(data.as_bytes())
+                    .expect("base64 encoded-word"),
+                "Q" => decode_quoted_printable(data, true),
+                _ => token.as_bytes().to_vec(),
+            };
+            out.push_str(&String::from_utf8(bytes).expect("utf-8 encoded-word"));
+        }
+        out
+    }
+
+    fn decode_quoted_printable(input: &str, underscores_as_space: bool) -> Vec<u8> {
+        let bytes = input.as_bytes();
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'_' if underscores_as_space => {
+                    out.push(b' ');
+                    index += 1;
+                }
+                b'=' if index + 2 < bytes.len() => {
+                    let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                    match u8::from_str_radix(hex, 16) {
+                        Ok(byte) => {
+                            out.push(byte);
+                            index += 3;
+                        }
+                        Err(_) => {
+                            out.push(b'=');
+                            index += 1;
+                        }
+                    }
+                }
+                b'=' if index + 1 < bytes.len()
+                    && bytes[index + 1] == b'\n'
+                    && (index == 0 || bytes[index - 1] != b'\r') =>
+                {
+                    index += 2;
+                }
+                byte => {
+                    out.push(byte);
+                    index += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn decode_quoted_printable_body(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < body.len() {
+            if body[index] == b'=' {
+                if index + 2 < body.len() && body[index + 1] == b'\r' && body[index + 2] == b'\n' {
+                    index += 3;
+                    continue;
+                }
+                if index + 2 < body.len() {
+                    let hex = std::str::from_utf8(&body[index + 1..index + 3]).unwrap_or("");
+                    if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                        out.push(byte);
+                        index += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(body[index]);
+            index += 1;
+        }
+        out
+    }
+
+    fn body_after_headers(raw: &[u8]) -> &[u8] {
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("header/body separator");
+        &raw[split + 4..]
+    }
+
+    fn extract_boundary(raw: &[u8]) -> String {
+        let content_type = get_header(raw, "Content-Type").expect("Content-Type");
+        let marker = "boundary=\"";
+        let start = content_type.find(marker).expect("boundary marker") + marker.len();
+        let rest = &content_type[start..];
+        let end = rest.find('"').expect("boundary end");
+        rest[..end].to_string()
+    }
+
+    struct ParsedPart {
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    fn parse_multipart(raw: &[u8]) -> Vec<ParsedPart> {
+        let boundary = extract_boundary(raw);
+        let text = std::str::from_utf8(raw).expect("ascii mime in tests");
+        let marker = format!("--{boundary}");
+        let mut parts = Vec::new();
+        for chunk in text.split(&marker).skip(1) {
+            if chunk.starts_with("--") {
+                break;
+            }
+            let chunk = chunk
+                .strip_prefix("\r\n")
+                .expect("part starts with CRLF")
+                .strip_suffix("\r\n")
+                .expect("part ends with CRLF");
+            let (headers_text, body) = chunk.split_once("\r\n\r\n").expect("part separator");
+            let mut headers: Vec<(String, String)> = Vec::new();
+            for line in headers_text.split("\r\n") {
+                let line = if line.starts_with([' ', '\t']) {
+                    let (_, last_value) = headers.last_mut().expect("continuation");
+                    last_value.push(' ');
+                    last_value.push_str(line.trim());
+                    continue;
+                } else {
+                    line
+                };
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.push((name.trim().to_string(), value.trim().to_string()));
+                }
+            }
+            parts.push(ParsedPart {
+                headers,
+                body: body.as_bytes().to_vec(),
+            });
+        }
+        parts
+    }
+
+    fn part_header<'a>(part: &'a ParsedPart, name: &str) -> Option<&'a str> {
+        part.headers
+            .iter()
+            .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn decode_base64_body(body: &[u8]) -> Vec<u8> {
+        let cleaned: Vec<u8> = body
+            .iter()
+            .copied()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .expect("valid base64")
+    }
+
+    #[test]
+    fn plain_text_mail_has_expected_headers_body_and_crlf() {
+        let mail = base_mail();
+        let raw = build_fixed(&mail);
+        assert_crlf_only(&raw);
+        let text = String::from_utf8(raw.clone()).expect("ascii mime");
+
+        assert_eq!(
+            get_header(&raw, "From").as_deref(),
+            Some("<alice@example.com>")
+        );
+        assert_eq!(get_header(&raw, "To").as_deref(), Some("<bob@example.com>"));
+        assert!(get_header(&raw, "Cc").is_none());
+        assert_eq!(get_header(&raw, "Subject").as_deref(), Some("Hello"));
+        assert_eq!(
+            get_header(&raw, "Date").as_deref(),
+            Some("Mon, 21 Dec 2026 10:20:30 +0000")
+        );
+        assert_eq!(
+            get_header(&raw, "Message-ID").as_deref(),
+            Some("<fixed-id-1@example.com>")
+        );
+        assert_eq!(get_header(&raw, "MIME-Version").as_deref(), Some("1.0"));
+        assert_eq!(
+            get_header(&raw, "Content-Type").as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            body_after_headers(&raw),
+            b"line1\r\nline2".as_ref(),
+            "body: {text}"
+        );
+        assert!(!text.contains("multipart/mixed"));
+    }
+
+    #[test]
+    fn html_mail_uses_text_html_content_type() {
+        let mut mail = base_mail();
+        mail.html = true;
+        mail.body = "<p>hello</p>\r\n<p>world</p>".to_string();
+        let raw = build_fixed(&mail);
+        assert_crlf_only(&raw);
+        assert_eq!(
+            get_header(&raw, "Content-Type").as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            body_after_headers(&raw),
+            b"<p>hello</p>\r\n<p>world</p>".as_ref()
+        );
+    }
+
+    #[test]
+    fn chinese_subject_is_rfc2047_encoded_and_roundtrips() {
+        let mut mail = base_mail();
+        mail.subject = "eas-cli 测试 — 中文主题".to_string();
+        let raw = build_fixed(&mail);
+        assert_crlf_only(&raw);
+        assert!(raw.is_ascii(), "encoded MIME must be ASCII-only");
+        let subject = get_header(&raw, "Subject").expect("Subject");
+        assert!(subject.contains("=?utf-8?"), "subject: {subject}");
+        assert_eq!(decode_rfc2047(&subject), "eas-cli 测试 — 中文主题");
+    }
+
+    #[test]
+    fn chinese_body_roundtrips_through_transfer_encoding() {
+        let mut mail = base_mail();
+        mail.body = "你好，世界！\r\n第二行".to_string();
+        let raw = build_fixed(&mail);
+        assert_crlf_only(&raw);
+        assert!(raw.is_ascii(), "encoded MIME must be ASCII-only");
+        let encoding = get_header(&raw, "Content-Transfer-Encoding").expect("encoding");
+        let body = body_after_headers(&raw);
+        let decoded = match encoding.as_str() {
+            "base64" => decode_base64_body(body),
+            "quoted-printable" => decode_quoted_printable_body(body),
+            "7bit" => body.to_vec(),
+            other => panic!("unexpected encoding {other}"),
+        };
+        assert_eq!(
+            decoded,
+            "你好，世界！\r\n第二行".as_bytes(),
+            "encoding={encoding}"
+        );
+    }
+
+    #[test]
+    fn attachments_are_multipart_mixed_base64_and_byte_exact() {
+        let binary_a: Vec<u8> = (0..=255u8).chain([0, 0, 13, 10, 255, 128]).collect();
+        let binary_b = vec![0u8, 0, 1, 254, 255, b'\r', b'\n', b'x'];
+        let mut mail = base_mail();
+        mail.subject = "带附件".to_string();
+        mail.attachments = vec![
+            MimeAttachment {
+                file_name: "说明.txt".to_string(),
+                content_type: None,
+                data: binary_a.clone(),
+            },
+            MimeAttachment {
+                file_name: "photo.png".to_string(),
+                content_type: None,
+                data: binary_b.clone(),
+            },
+            MimeAttachment {
+                file_name: "custom.bin".to_string(),
+                content_type: Some("application/x-custom".to_string()),
+                data: b"abc".to_vec(),
+            },
+        ];
+        let raw = build_fixed(&mail);
+        assert_crlf_only(&raw);
+        assert!(
+            raw.is_ascii(),
+            "encoded MIME with attachments must be ASCII"
+        );
+        let content_type = get_header(&raw, "Content-Type").expect("Content-Type");
+        assert!(
+            content_type.starts_with("multipart/mixed;"),
+            "{content_type}"
+        );
+
+        let parts = parse_multipart(&raw);
+        assert_eq!(parts.len(), 4, "body + 3 attachments");
+
+        let disposition = part_header(&parts[0], "Content-Disposition");
+        assert!(disposition.is_none(), "body part has no disposition");
+        assert_eq!(
+            part_header(&parts[0], "Content-Type"),
+            Some("text/plain; charset=utf-8")
+        );
+
+        assert_eq!(part_header(&parts[1], "Content-Type"), Some("text/plain"));
+        assert_eq!(
+            part_header(&parts[1], "Content-Transfer-Encoding"),
+            Some("base64")
+        );
+        let disposition = part_header(&parts[1], "Content-Disposition").expect("disposition");
+        assert!(disposition.starts_with("attachment;"), "{disposition}");
+        let filename = disposition.split("filename=").nth(1).expect("filename");
+        assert_eq!(decode_rfc2047(filename.trim_matches('"')), "说明.txt");
+        assert_eq!(decode_base64_body(&parts[1].body), binary_a);
+
+        assert_eq!(part_header(&parts[2], "Content-Type"), Some("image/png"));
+        assert_eq!(
+            part_header(&parts[2], "Content-Transfer-Encoding"),
+            Some("base64")
+        );
+        let disposition = part_header(&parts[2], "Content-Disposition").expect("disposition");
+        assert!(
+            disposition.contains("filename=\"photo.png\""),
+            "{disposition}"
+        );
+        assert_eq!(decode_base64_body(&parts[2].body), binary_b);
+
+        assert_eq!(
+            part_header(&parts[3], "Content-Type"),
+            Some("application/x-custom")
+        );
+        assert_eq!(decode_base64_body(&parts[3].body), b"abc");
+    }
+
+    #[test]
+    fn content_type_guessing_covers_common_extensions_and_defaults() {
+        assert_eq!(content_type_for_file_name("a.txt"), "text/plain");
+        assert_eq!(content_type_for_file_name("a.PDF"), "application/pdf");
+        assert_eq!(content_type_for_file_name("a.png"), "image/png");
+        assert_eq!(content_type_for_file_name("a.jpg"), "image/jpeg");
+        assert_eq!(content_type_for_file_name("a.jpeg"), "image/jpeg");
+        assert_eq!(content_type_for_file_name("a.json"), "application/json");
+        assert_eq!(content_type_for_file_name("a.zip"), "application/zip");
+        assert_eq!(
+            content_type_for_file_name("no-extension"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            content_type_for_file_name("a.unknown"),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn bcc_header_is_written_for_routing_with_mail_builder_format() {
+        let mut mail = base_mail();
+        mail.cc = vec!["carol@example.com".to_string()];
+        mail.bcc = vec![
+            "secret-bcc@example.com".to_string(),
+            "second-bcc@example.com".to_string(),
+        ];
+        let raw = build_fixed(&mail);
+        assert_crlf_only(&raw);
+        let headers = parse_headers(&raw);
+        assert!(headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("Bcc")));
+        assert_eq!(
+            get_header(&raw, "Bcc").as_deref(),
+            Some("<secret-bcc@example.com>, <second-bcc@example.com>")
+        );
+        assert_eq!(
+            get_header(&raw, "Cc").as_deref(),
+            Some("<carol@example.com>")
+        );
+        assert_eq!(get_header(&raw, "To").as_deref(), Some("<bob@example.com>"));
+        assert_eq!(get_header(&raw, "Subject").as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn bcc_only_recipient_is_valid_and_omits_empty_to_and_cc() {
+        let mut mail = base_mail();
+        mail.to.clear();
+        mail.cc.clear();
+        mail.bcc = vec!["secret-bcc@example.com".to_string()];
+        let raw = build_fixed(&mail);
+        assert_crlf_only(&raw);
+        assert!(get_header(&raw, "To").is_none());
+        assert!(get_header(&raw, "Cc").is_none());
+        assert_eq!(
+            get_header(&raw, "Bcc").as_deref(),
+            Some("<secret-bcc@example.com>")
+        );
+        assert_eq!(
+            get_header(&raw, "From").as_deref(),
+            Some("<alice@example.com>")
+        );
+    }
+
+    #[test]
+    fn header_injection_characters_are_rejected() {
+        type Mutation = fn(&mut OutgoingMail);
+        let cases: Vec<Mutation> = vec![
+            |mail: &mut OutgoingMail| mail.from = "alice@example.com\r\nX-Injected: 1".to_string(),
+            |mail: &mut OutgoingMail| {
+                mail.to = vec!["bob@example.com\nCc: evil@example.com".to_string()]
+            },
+            |mail: &mut OutgoingMail| mail.cc = vec!["carol@example.com\0x".to_string()],
+            |mail: &mut OutgoingMail| mail.bcc = vec!["dave@example.com\r".to_string()],
+            |mail: &mut OutgoingMail| mail.bcc = vec!["dave@example.com\nEvil: 1".to_string()],
+            |mail: &mut OutgoingMail| mail.bcc = vec!["dave@example.com\0".to_string()],
+            |mail: &mut OutgoingMail| mail.subject = "hi\r\nBcc: evil@example.com".to_string(),
+            |mail: &mut OutgoingMail| mail.subject = "hi\nthere".to_string(),
+            |mail: &mut OutgoingMail| mail.subject = "hi\0there".to_string(),
+            |mail: &mut OutgoingMail| {
+                mail.attachments = vec![MimeAttachment {
+                    file_name: "a\r\nb.txt".to_string(),
+                    content_type: None,
+                    data: b"x".to_vec(),
+                }]
+            },
+            |mail: &mut OutgoingMail| {
+                mail.attachments = vec![MimeAttachment {
+                    file_name: "a.txt".to_string(),
+                    content_type: Some("text/plain\r\nX: y".to_string()),
+                    data: b"x".to_vec(),
+                }]
+            },
+        ];
+        for (index, mutate) in cases.iter().enumerate() {
+            let mut mail = base_mail();
+            mutate(&mut mail);
+            let err = try_build_fixed(&mail).expect_err(&format!("case {index} should fail"));
+            assert!(
+                matches!(err, Error::InvalidInput(_)),
+                "case {index}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_addresses_and_missing_recipients_are_rejected() {
+        let mut mail = base_mail();
+        mail.to.clear();
+        let err = try_build_fixed(&mail).expect_err("no recipients");
+        assert!(matches!(err, Error::InvalidInput(_)));
+
+        for bad in [
+            "",
+            "not-an-email",
+            "a b@example.com",
+            "@example.com",
+            "alice@",
+            "a@b@c",
+            "<a@example.com>",
+        ] {
+            let mut mail = base_mail();
+            mail.to = vec![bad.to_string()];
+            let err = try_build_fixed(&mail).expect_err(&format!("bad recipient {bad:?}"));
+            assert!(matches!(err, Error::InvalidInput(_)), "{bad:?}: {err:?}");
+        }
+
+        let mut mail = base_mail();
+        mail.bcc = vec!["bad-bcc".to_string()];
+        let err = try_build_fixed(&mail).expect_err("bad bcc");
+        assert!(matches!(err, Error::InvalidInput(_)));
+
+        let mut mail = base_mail();
+        mail.from = "bad-from".to_string();
+        let err = try_build_fixed(&mail).expect_err("bad from");
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn message_ids_are_unique_with_from_domain_and_fallback() {
+        let mail = base_mail();
+        let first = build_mail(&mail).expect("first");
+        let second = build_mail(&mail).expect("second");
+        let first_id = get_header(&first, "Message-ID").expect("id1");
+        let second_id = get_header(&second, "Message-ID").expect("id2");
+        assert!(first_id.starts_with('<') && first_id.ends_with('>'));
+        assert!(first_id.ends_with("@example.com>"), "{first_id}");
+        assert!(second_id.ends_with("@example.com>"), "{second_id}");
+        assert_ne!(first_id, second_id);
+        assert_crlf_only(&first);
+        assert_crlf_only(&second);
+
+        let mut fallback = base_mail();
+        fallback.from = "alice@例子.invalid".to_string();
+        let raw = build_mail(&fallback).expect("build fallback");
+        assert!(get_header(&raw, "Message-ID")
+            .expect("id")
+            .ends_with("@localhost>"));
+    }
+
+    #[test]
+    fn default_build_sets_current_date_and_mime_version() {
+        let raw = build_mail(&base_mail()).expect("build");
+        let date = get_header(&raw, "Date").expect("Date");
+        assert!(date.ends_with(" +0000"), "{date}");
+        assert!(date.contains("20"), "{date}");
+        assert_eq!(get_header(&raw, "MIME-Version").as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn parse_headers_unfolds_continuations() {
+        let raw = b"From: <a@example.com>\r\nSubject: =?utf-8?B?abc?=\r\n\t=?utf-8?B?def?=\r\nContent-Type: text/plain;\r\n charset=utf-8\r\n\r\nbody";
+        let headers = parse_headers(raw);
+        assert_eq!(
+            headers[0],
+            ("From".to_string(), "<a@example.com>".to_string())
+        );
+        assert_eq!(
+            headers[1],
+            (
+                "Subject".to_string(),
+                "=?utf-8?B?abc?= =?utf-8?B?def?=".to_string()
+            )
+        );
+        assert_eq!(
+            headers[2],
+            (
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn ascii_body_with_bare_cr_and_lf_is_normalized_to_crlf() {
+        let mut mail = base_mail();
+        mail.body = "a\nb\rc\r\nd".to_string();
+        let raw = build_fixed(&mail);
+        assert_crlf_only(&raw);
+        assert_eq!(body_after_headers(&raw), b"a\r\nb\r\nc\r\nd".as_ref());
+    }
+}

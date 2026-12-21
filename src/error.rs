@@ -11,6 +11,9 @@ pub enum Error {
     #[error("configuration error: {0}")]
     Config(String),
 
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
     #[error("authentication failed: {0}")]
     Auth(String),
 
@@ -40,7 +43,11 @@ impl Error {
     /// 退出码：0 成功；1 一般错误；2 用法错误（clap）；3 认证失败；4 网络错误；5 协议错误。
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::NotImplemented(_) | Self::Config(_) | Self::Io(_) | Self::Db(_) => 1,
+            Self::NotImplemented(_)
+            | Self::Config(_)
+            | Self::InvalidInput(_)
+            | Self::Io(_)
+            | Self::Db(_) => 1,
             Self::Auth(_) => 3,
             Self::Network(_) => 4,
             Self::Protocol(_) | Self::Wbxml(_) => 5,

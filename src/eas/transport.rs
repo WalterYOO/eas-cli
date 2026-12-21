@@ -31,7 +31,21 @@ impl CommandTransport for Transport {
         Transport::post(self, cmd, body, idempotent)
     }
 }
+
+/// raw MIME 发信传输抽象：service 层只依赖此 trait，便于离线 mock 测试。
+pub trait RawMailTransport {
+    /// 通过 `Cmd=SendMail` 发送完整 raw MIME；实现不得自动重试。
+    fn send_mail(&self, raw_mime: &[u8], save_in_sent_items: bool) -> Result<()>;
+}
+
+impl RawMailTransport for Transport {
+    fn send_mail(&self, raw_mime: &[u8], save_in_sent_items: bool) -> Result<()> {
+        Transport::send_mail(self, raw_mime, save_in_sent_items)
+    }
+}
 pub const WBXML_CONTENT_TYPE: &str = "application/vnd.ms-sync.wbxml";
+/// `SendMail` 的 raw MIME Content-Type。
+pub const RFC822_CONTENT_TYPE: &str = "message/rfc822";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(500);
@@ -229,6 +243,22 @@ impl Transport {
         Err(last_error.unwrap_or_else(|| Error::Network("HTTP request failed".to_string())))
     }
 
+    /// `SendMail`：以 raw MIME（`Content-Type: message/rfc822`）发送邮件（DESIGN.md §4.1 / §4.3）。
+    ///
+    /// - URL 查询串在 `DeviceType` 之后追加 `SaveInSentItems=1`（仅在 `save_in_sent_items == true` 时）；
+    /// - **不自动重试**：SendMail 非幂等，只发起一次请求；
+    /// - 成功判据：HTTP 200（空/非空响应 body 都视为成功，body 不读取展示）；
+    /// - 3xx 不跟随；4xx/5xx 复用现有 [`map_http_status`] / [`map_redirect_status`] 脱敏错误路径。
+    pub fn send_mail(&self, raw_mime: &[u8], save_in_sent_items: bool) -> Result<()> {
+        let mut url = self.post_url("SendMail");
+        if save_in_sent_items {
+            url.push_str("&SaveInSentItems=1");
+        }
+        let authorization = self.authorization_header();
+        self.attempt_send_mail(&url, &authorization, raw_mime)
+            .map_err(attempt_error_to_error)
+    }
+
     /// 发送 HTTP `OPTIONS`（无 Authorization、无 body），返回协议版本/命令集信息。
     pub fn options(&self) -> Result<ServerOptions> {
         let attempts = self.config.max_retries.saturating_add(1);
@@ -327,6 +357,46 @@ impl Transport {
         }
     }
 
+    fn attempt_send_mail(
+        &self,
+        url: &str,
+        authorization: &str,
+        raw_mime: &[u8],
+    ) -> std::result::Result<(), AttemptError> {
+        let secrets = self.secrets(Some(authorization));
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let result = self
+            .agent
+            .post(url)
+            .set("Authorization", authorization)
+            .set("Content-Type", RFC822_CONTENT_TYPE)
+            .set("MS-ASProtocolVersion", PROTOCOL_VERSION)
+            .send_bytes(raw_mime);
+
+        match result {
+            Ok(response) => {
+                let status = response.status();
+                if status == 200 {
+                    // 成功判据是 HTTP 200；响应 body 不参与结果也不打印，读掉以便连接复用。
+                    let _ = std::io::copy(&mut response.into_reader(), &mut std::io::sink());
+                    Ok(())
+                } else {
+                    Err(response_to_attempt_error(status, response, &secret_refs))
+                }
+            }
+            Err(ureq::Error::Status(status, response)) => {
+                Err(response_to_attempt_error(status, response, &secret_refs))
+            }
+            Err(ureq::Error::Transport(transport)) => {
+                let message =
+                    sanitize_text(&transport.to_string(), &secret_refs, ERROR_SNIPPET_LIMIT);
+                Err(AttemptError::Fatal(Error::Network(format!(
+                    "SendMail request failed: {message}"
+                ))))
+            }
+        }
+    }
+
     fn attempt_options(&self) -> std::result::Result<ServerOptions, AttemptError> {
         let secrets = self.secrets(None);
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -357,6 +427,13 @@ impl Transport {
                 ))))
             }
         }
+    }
+}
+
+/// `SendMail` 不重试：无论可重试/致命分类，都直接把底层 [`Error`] 返回给调用方。
+fn attempt_error_to_error(err: AttemptError) -> Error {
+    match err {
+        AttemptError::Fatal(error) | AttemptError::Retryable(error) => error,
     }
 }
 
@@ -967,6 +1044,114 @@ mod tests {
 
         let err = transport.post("SendMail", b"raw mime", false).unwrap_err();
         assert!(matches!(err, Error::Protocol(_)));
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[test]
+    fn send_mail_posts_raw_mime_with_save_in_sent_items() {
+        let server = MockServer::start(vec![MockResponse::ok(Vec::new())]);
+        let transport = test_transport(&server, Duration::from_secs(2), 3);
+        let raw =
+            b"From: <alice@example.com>\r\nTo: <bob@example.com>\r\nSubject: hi\r\n\r\nhello\r\n"
+                .to_vec();
+
+        transport.send_mail(&raw, true).expect("send ok");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.target,
+            "/Microsoft-Server-ActiveSync?Cmd=SendMail&User=alice%40example.com&DeviceId=eascli-3f9a2c1d&DeviceType=eascli&SaveInSentItems=1"
+        );
+        let auth = expected_auth();
+        assert_eq!(request.header("Authorization"), Some(auth.as_str()));
+        assert_eq!(request.header("Content-Type"), Some("message/rfc822"));
+        assert_eq!(request.header("MS-ASProtocolVersion"), Some("12.0"));
+        assert_eq!(request.body, raw);
+    }
+
+    #[test]
+    fn send_mail_without_save_in_sent_items_omits_query_parameter() {
+        let server = MockServer::start(vec![MockResponse::ok(Vec::new())]);
+        let transport = test_transport(&server, Duration::from_secs(2), 3);
+
+        transport.send_mail(b"raw mime", false).expect("send ok");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].target,
+            "/Microsoft-Server-ActiveSync?Cmd=SendMail&User=alice%40example.com&DeviceId=eascli-3f9a2c1d&DeviceType=eascli"
+        );
+        assert!(!requests[0].target.contains("SaveInSentItems"));
+        assert_eq!(requests[0].body, b"raw mime");
+    }
+
+    #[test]
+    fn send_mail_accepts_http_200_with_non_empty_body() {
+        let server = MockServer::start(vec![MockResponse::ok(
+            b"<response>ignored</response>".to_vec(),
+        )]);
+        let transport = test_transport(&server, Duration::from_secs(2), 3);
+
+        transport.send_mail(b"raw mime", true).expect("200 ok");
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[test]
+    fn send_mail_5xx_does_not_retry_and_redacts_secrets() {
+        let auth = expected_auth();
+        let token = auth
+            .strip_prefix("Basic ")
+            .expect("basic auth prefix")
+            .to_string();
+        let leaked = format!("send failed secret={TEST_PASSWORD} auth={auth} token={token}");
+        let server = MockServer::start(vec![
+            MockResponse::status(500, leaked),
+            MockResponse::ok(Vec::new()),
+        ]);
+        let transport = test_transport(&server, Duration::from_secs(2), 3);
+
+        let err = transport.send_mail(b"raw mime", true).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("500"));
+        assert!(message.contains("***"));
+        assert!(!message.contains(TEST_PASSWORD));
+        assert!(!message.contains(&token));
+        assert!(!message.contains("Basic "));
+        assert!(!message.contains("Authorization"));
+        assert_eq!(server.request_count(), 1, "SendMail must not retry");
+    }
+
+    #[test]
+    fn send_mail_redirect_is_not_followed() {
+        let server = MockServer::start(vec![
+            MockResponse::status(302, "moved").header("Location", "http://127.0.0.1/elsewhere"),
+            MockResponse::ok(Vec::new()),
+        ]);
+        let transport = test_transport(&server, Duration::from_secs(2), 3);
+
+        let err = transport.send_mail(b"raw mime", true).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("302"));
+        assert!(message.contains("redirect not followed"));
+        assert!(message.contains("127.0.0.1/elsewhere"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "3xx must not be followed");
+        assert!(requests[0].target.contains("Cmd=SendMail"));
+        assert!(!requests[0].target.contains("/elsewhere"));
+    }
+
+    #[test]
+    fn send_mail_401_maps_to_auth_error() {
+        let server = MockServer::start(vec![MockResponse::status(401, "denied")]);
+        let transport = test_transport(&server, Duration::from_secs(2), 3);
+
+        let err = transport.send_mail(b"raw mime", true).unwrap_err();
+        assert!(matches!(err, Error::Auth(_)), "got {err:?}");
+        assert!(err.to_string().contains("401"));
         assert_eq!(server.request_count(), 1);
     }
 

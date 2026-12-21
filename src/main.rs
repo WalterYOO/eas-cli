@@ -1,8 +1,7 @@
-// DESIGN.md §3.2 规划的 MIME 依赖在 P5+ 才会实际使用；Cargo 1.100 的
-// `cargo::unused_dependencies` lint 默认会告警，这里用 `as _` 占位引用保留依赖，
-// 避免恢复 `[lints.cargo]` 配置。P3 已实际使用 chrono / rusqlite，故移除对应占位行。
+// DESIGN.md §3.2 规划的 anyhow 目前仅用 `as _` 占位引用保留依赖，避免触发
+// Cargo 1.100 的 `cargo::unused_dependencies` lint；错误类型统一走 error.rs（thiserror）。
+// chrono / rusqlite / mail-builder 已分别由 P3 / P5 实际使用。
 use anyhow as _;
-use mail_builder as _;
 
 mod cli;
 mod config;
@@ -15,9 +14,9 @@ mod smime;
 mod store;
 mod wbxml;
 
-use std::io::{BufRead, ErrorKind, IsTerminal, Write};
+use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -32,6 +31,7 @@ use crate::eas::transport::{Transport, TransportConfig};
 use crate::error::{Error, Result};
 use crate::service::attachments as attachments_service;
 use crate::service::read as read_service;
+use crate::service::send as send_service;
 use crate::service::sync as sync_service;
 use crate::store::{Store, StoredAttachment, StoredMessage};
 
@@ -74,6 +74,33 @@ fn run(cli: Cli) -> Result<()> {
             attach_id,
             output,
         } => run_download(&config_path, &id, &attach_id, output.as_deref(), cli.json),
+        Command::Send {
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+            body_file,
+            html,
+            attach,
+            dry_run,
+            no_save_sent,
+        } => run_send(
+            &config_path,
+            SendInput {
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+                body_file,
+                html,
+                attach,
+                dry_run,
+                no_save_sent,
+            },
+            cli.json,
+        ),
     }
 }
 
@@ -342,6 +369,198 @@ struct DownloadOutput<'a> {
     warning: Option<&'a str>,
     #[serde(flatten)]
     attachment: &'a StoredAttachment,
+}
+
+/// `send` 子命令的参数集合（从 clap 提取，便于 `--dry-run` 等路径单测）。
+#[derive(Debug, Default)]
+struct SendInput {
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc: Vec<String>,
+    subject: String,
+    body: Option<String>,
+    body_file: Option<PathBuf>,
+    html: bool,
+    attach: Vec<PathBuf>,
+    dry_run: bool,
+    no_save_sent: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct MimeHeader {
+    name: String,
+    value: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SendOutput {
+    sent: bool,
+    dry_run: bool,
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc_count: usize,
+    subject: String,
+    attachments: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headers: Option<Vec<MimeHeader>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_bytes: Option<usize>,
+}
+
+fn run_send(config_path: &Path, input: SendInput, json: bool) -> Result<()> {
+    let text = execute_send(config_path, &input, json)?;
+    print!("{text}");
+    Ok(())
+}
+
+/// 执行发信（返回将打印到 stdout 的文本）：
+/// - `--dry-run`：只构造 MIME、打印头/摘要，不解析密码、不创建 transport、不联网；
+/// - 否则解析凭据、创建 [`Transport`] 并通过 `SendMail` 发送（不自动重试）。
+fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<String> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let body_text = resolve_body_text(input.body.as_deref(), input.body_file.as_deref())?;
+    let params = send_service::SendParams {
+        from: account.email.clone(),
+        to: split_addresses(&input.to),
+        cc: split_addresses(&input.cc),
+        bcc: split_addresses(&input.bcc),
+        subject: input.subject.clone(),
+        body: body_text,
+        html: input.html,
+        attachments: input.attach.clone(),
+    };
+
+    let output = if input.dry_run {
+        let prepared = send_service::dry_run(&params)?;
+        send_output_from_prepared(&prepared, false, true)
+    } else {
+        let (_source, password) = keychain::resolve_password(&account.email)?;
+        let transport = Transport::new(TransportConfig::from_account(account, &password));
+        let prepared = send_service::send_message(&transport, &params, !input.no_save_sent)?;
+        send_output_from_prepared(&prepared, true, false)
+    };
+    render_send_output(&output, json)
+}
+
+fn render_send_output(output: &SendOutput, json: bool) -> Result<String> {
+    if json {
+        Ok(format!("{}\n", to_json(output)?))
+    } else {
+        Ok(format_send_output(output))
+    }
+}
+
+/// 构造 CLI 输出。EAS raw `SendMail` 没有独立信封参数，raw MIME 必须带 `Bcc` 头才能由
+/// 服务器路由 Bcc 收件人；但 CLI 的用户可见输出不展示 Bcc 地址：dry-run 头摘要里把
+/// `Bcc` 头的值脱敏为 `(N recipients)`，JSON 只给 `bcc_count`。
+fn send_output_from_prepared(
+    prepared: &send_service::PreparedMail,
+    sent: bool,
+    include_headers: bool,
+) -> SendOutput {
+    let mail = &prepared.mail;
+    let bcc_count = mail.bcc.len();
+    let headers = if include_headers {
+        Some(
+            crate::mime::parse_headers(&prepared.raw_mime)
+                .into_iter()
+                .map(|(name, value)| {
+                    let value = if name.eq_ignore_ascii_case("Bcc") {
+                        format!("({bcc_count} recipients)")
+                    } else {
+                        value
+                    };
+                    MimeHeader { name, value }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+    SendOutput {
+        sent,
+        dry_run: !sent,
+        to: mail.to.clone(),
+        cc: mail.cc.clone(),
+        bcc_count,
+        subject: mail.subject.clone(),
+        attachments: mail
+            .attachments
+            .iter()
+            .map(|attachment| attachment.file_name.clone())
+            .collect(),
+        headers,
+        mime_bytes: if include_headers {
+            Some(prepared.raw_mime.len())
+        } else {
+            None
+        },
+    }
+}
+
+fn format_send_output(output: &SendOutput) -> String {
+    let mut out = String::new();
+    if output.dry_run {
+        out.push_str("dry run: MIME built, not sent\n");
+        if let Some(headers) = &output.headers {
+            for header in headers {
+                out.push_str(&format!("{}: {}\n", header.name, header.value));
+            }
+        }
+        if output.attachments.is_empty() {
+            out.push_str("Attachments: 0\n");
+        } else {
+            out.push_str(&format!(
+                "Attachments: {} ({})\n",
+                output.attachments.len(),
+                output.attachments.join(", ")
+            ));
+        }
+        out.push_str(&format!(
+            "MIME size: {} bytes\n",
+            output.mime_bytes.unwrap_or(0)
+        ));
+    } else {
+        let total = output.to.len() + output.cc.len() + output.bcc_count;
+        out.push_str(&format!("sent: 1 message (to {total} recipients)\n"));
+    }
+    out
+}
+
+/// 把 clap 收到的重复/逗号分隔地址展开为去空白、去空项的列表。
+fn split_addresses(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 解析正文来源：`--body TEXT` 或 `--body-file PATH`（`-` 读 stdin）。
+fn resolve_body_text(body: Option<&str>, body_file: Option<&Path>) -> Result<String> {
+    match (body, body_file) {
+        (Some(text), None) => Ok(text.to_string()),
+        (None, Some(path)) if path == Path::new("-") => {
+            let mut text = String::new();
+            std::io::stdin().lock().read_to_string(&mut text)?;
+            Ok(text)
+        }
+        (None, Some(path)) => std::fs::read_to_string(path).map_err(|err| {
+            Error::InvalidInput(format!(
+                "failed to read body file {}: {err}",
+                path.display()
+            ))
+        }),
+        (None, None) => Err(Error::InvalidInput(
+            "either --body or --body-file is required".to_string(),
+        )),
+        (Some(_), Some(_)) => Err(Error::InvalidInput(
+            "--body and --body-file cannot be used together".to_string(),
+        )),
+    }
 }
 
 /// 解析凭据并在需要时 Fetch 正文；Fetch 所需的凭据解析遇到 Auth 错误且本地已有正文时
@@ -1778,5 +1997,210 @@ mod tests {
         assert_eq!(value["display_name"], "报告.pdf");
         assert_eq!(value["file_reference"], "1:abc:1");
         assert_eq!(value["local_path"], "/tmp/报告.pdf");
+    }
+
+    #[test]
+    fn cli_parses_send_subcommand_from_main_tests() {
+        let cli = Cli::try_parse_from([
+            "eas-cli",
+            "send",
+            "--to",
+            "a@example.com,b@example.com",
+            "--to",
+            "c@example.com",
+            "--subject",
+            "s",
+            "--body",
+            "hi",
+        ])
+        .expect("parse send");
+        match cli.command {
+            Command::Send {
+                to,
+                subject,
+                body,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(to, vec!["a@example.com", "b@example.com", "c@example.com"]);
+                assert_eq!(subject, "s");
+                assert_eq!(body.as_deref(), Some("hi"));
+                assert!(!dry_run);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+
+    fn write_send_test_config(name: &str) -> PathBuf {
+        let path = temp_config_path(name);
+        let config = config::AppConfig {
+            account: Some(AccountConfig {
+                email: "alice@example.com".to_string(),
+                server: "mail.example.com".to_string(),
+                device_id: "eascli-3f9a2c1d".to_string(),
+                device_type: "eascli".to_string(),
+            }),
+            sync: SyncConfig::default(),
+        };
+        config::save(&config, &path).expect("save test config");
+        path
+    }
+
+    #[test]
+    fn send_dry_run_prints_mime_headers_without_bcc_address() {
+        let path = write_send_test_config("send_dry_run");
+        let dir = path.parent().unwrap().to_path_buf();
+        let attachment = dir.join("报告.txt");
+        std::fs::write(&attachment, b"attachment bytes").expect("write attachment");
+
+        let input = SendInput {
+            to: vec!["bob@example.com".to_string()],
+            cc: vec!["carol@example.com".to_string()],
+            bcc: vec!["hidden-bcc@example.com".to_string()],
+            subject: "eas-cli 测试".to_string(),
+            body: Some("hello from rust".to_string()),
+            body_file: None,
+            html: false,
+            attach: vec![attachment],
+            dry_run: true,
+            no_save_sent: false,
+        };
+
+        // dry-run 不解析凭据、不联网：即使 EAS_PASSWORD/PATH 无关也必须成功。
+        let output = execute_send(&path, &input, false).expect("dry run");
+        assert!(output.contains("From: <alice@example.com>"), "{output}");
+        assert!(output.contains("To: <bob@example.com>"), "{output}");
+        assert!(output.contains("Cc: <carol@example.com>"), "{output}");
+        assert!(output.contains("Subject: =?utf-8?"), "{output}");
+        assert!(output.contains("MIME-Version: 1.0"), "{output}");
+        assert!(output.contains("multipart/mixed"), "{output}");
+        assert!(output.contains("Bcc: (1 recipients)"), "{output}");
+        assert!(output.contains("报告.txt"), "{output}");
+        assert!(output.contains("Attachments: 1"), "{output}");
+        assert!(!output.contains("hidden-bcc@example.com"), "{output}");
+        assert!(!output.contains("Basic "), "{output}");
+        assert!(!output.contains("base64,"), "must not dump attachment data");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_dry_run_json_has_summary_and_no_bcc_address() {
+        let path = write_send_test_config("send_dry_run_json");
+        let dir = path.parent().unwrap().to_path_buf();
+        let input = SendInput {
+            to: vec!["bob@example.com".to_string()],
+            cc: Vec::new(),
+            bcc: vec!["hidden-bcc@example.com".to_string()],
+            subject: "测试".to_string(),
+            body: Some("body".to_string()),
+            body_file: None,
+            html: true,
+            attach: Vec::new(),
+            dry_run: true,
+            no_save_sent: false,
+        };
+
+        let output = execute_send(&path, &input, true).expect("dry run json");
+        assert!(!output.contains("hidden-bcc@example.com"));
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["sent"], false);
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["to"][0], "bob@example.com");
+        assert_eq!(value["bcc_count"], 1);
+        assert_eq!(value["subject"], "测试");
+        assert_eq!(value["attachments"].as_array().unwrap().len(), 0);
+        let headers = value["headers"].as_array().expect("headers array");
+        assert!(headers
+            .iter()
+            .any(|header| header["name"] == "From" && header["value"] == "<alice@example.com>"));
+        assert!(headers.iter().any(|header| header["name"] == "Subject"));
+        let bcc_headers: Vec<_> = headers
+            .iter()
+            .filter(|header| header["name"] == "Bcc")
+            .collect();
+        assert_eq!(bcc_headers.len(), 1);
+        assert_eq!(bcc_headers[0]["value"], "(1 recipients)");
+        assert!(headers
+            .iter()
+            .all(|header| header["value"] != "hidden-bcc@example.com"));
+        assert!(value["mime_bytes"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_success_output_mentions_bcc_only_as_count() {
+        let output = SendOutput {
+            sent: true,
+            dry_run: false,
+            to: vec!["bob@example.com".to_string()],
+            cc: Vec::new(),
+            bcc_count: 2,
+            subject: "s".to_string(),
+            attachments: Vec::new(),
+            headers: None,
+            mime_bytes: None,
+        };
+        let text = format_send_output(&output);
+        assert_eq!(text, "sent: 1 message (to 3 recipients)\n");
+    }
+
+    #[test]
+    fn send_service_raw_mime_keeps_bcc_header_for_routing() {
+        // raw MIME 交给服务器的字节必须包含 Bcc 头（EAS raw SendMail 无独立信封参数）。
+        let params = send_service::SendParams {
+            from: "alice@example.com".to_string(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: vec!["hidden-bcc@example.com".to_string()],
+            subject: "s".to_string(),
+            body: "body".to_string(),
+            html: false,
+            attachments: Vec::new(),
+        };
+        let prepared = send_service::dry_run(&params).expect("dry run");
+        let headers = crate::mime::parse_headers(&prepared.raw_mime);
+        let bcc = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Bcc"))
+            .map(|(_, value)| value.clone());
+        assert_eq!(bcc.as_deref(), Some("<hidden-bcc@example.com>"));
+    }
+
+    #[test]
+    fn send_dry_run_without_body_or_body_file_errors() {
+        let path = write_send_test_config("send_missing_body");
+        let dir = path.parent().unwrap().to_path_buf();
+        let input = SendInput {
+            to: vec!["bob@example.com".to_string()],
+            subject: "s".to_string(),
+            dry_run: true,
+            ..SendInput::default()
+        };
+        let err = execute_send(&path, &input, false).expect_err("missing body");
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        assert!(err.to_string().contains("--body"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_body_text_reads_body_file_and_reports_io_errors() {
+        assert_eq!(
+            resolve_body_text(Some("inline"), None).expect("inline body"),
+            "inline"
+        );
+        let path = temp_config_path("send_body_file").with_file_name("body.txt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "file body").unwrap();
+        assert_eq!(
+            resolve_body_text(None, Some(&path)).expect("file body"),
+            "file body"
+        );
+        let missing = path.with_file_name("missing.txt");
+        let err = resolve_body_text(None, Some(&missing)).expect_err("missing file");
+        assert!(matches!(err, Error::InvalidInput(_)));
+        assert!(err.to_string().contains("missing.txt"));
+        assert!(resolve_body_text(None, None).is_err());
+        assert!(resolve_body_text(Some("x"), Some(&path)).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

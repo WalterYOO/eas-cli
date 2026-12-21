@@ -385,6 +385,7 @@ fn with_context(err: Error, context: &str) -> Error {
         Error::Network(message) => Error::Network(format!("{context}: {message}")),
         Error::Auth(message) => Error::Auth(format!("{context}: {message}")),
         Error::Config(message) => Error::Config(format!("{context}: {message}")),
+        Error::InvalidInput(message) => Error::InvalidInput(format!("{context}: {message}")),
         Error::Db(message) => Error::Db(format!("{context}: {message}")),
         Error::Wbxml(err) => Error::Protocol(format!("{context}: {err}")),
         Error::Io(err) => Error::Io(std::io::Error::new(err.kind(), format!("{context}: {err}"))),

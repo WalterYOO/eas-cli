@@ -113,6 +113,54 @@ pub enum Command {
         #[arg(short = 'o', long = "output", value_name = "PATH")]
         output: Option<PathBuf>,
     },
+
+    /// 通过 EAS 12.0 SendMail 发送邮件（raw MIME）
+    #[command(group(
+        clap::ArgGroup::new("body_source")
+            .required(true)
+            .args(["body", "body_file"])
+    ))]
+    Send {
+        /// 收件人地址（可重复，或用逗号分隔多个）
+        #[arg(long = "to", value_name = "ADDR", value_delimiter = ',')]
+        to: Vec<String>,
+
+        /// 抄送地址（可重复，或用逗号分隔多个）
+        #[arg(long = "cc", value_name = "ADDR", value_delimiter = ',')]
+        cc: Vec<String>,
+
+        /// 密送地址（可重复，或用逗号分隔多个）；写入 MIME 的 Bcc 头供服务器路由，CLI 输出只显示数量不展示地址
+        #[arg(long = "bcc", value_name = "ADDR", value_delimiter = ',')]
+        bcc: Vec<String>,
+
+        /// 邮件主题
+        #[arg(long = "subject", value_name = "TEXT")]
+        subject: String,
+
+        /// 正文文本（与 --body-file 二选一）
+        #[arg(long = "body", value_name = "TEXT", conflicts_with = "body_file")]
+        body: Option<String>,
+
+        /// 从文件读取正文（UTF-8；`-` 表示标准输入；与 --body 二选一）
+        #[arg(long = "body-file", value_name = "PATH", conflicts_with = "body")]
+        body_file: Option<PathBuf>,
+
+        /// 正文按 text/html 发送（默认 text/plain）
+        #[arg(long = "html")]
+        html: bool,
+
+        /// 添加附件（可重复）
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
+
+        /// 只构造并打印 MIME 头/摘要，不联网、不取密码
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// 不要求服务器保存已发送副本（默认 SaveInSentItems=1）
+        #[arg(long = "no-save-sent")]
+        no_save_sent: bool,
+    },
 }
 
 #[cfg(test)]
@@ -390,6 +438,115 @@ mod tests {
     fn unknown_subcommand_is_error() {
         assert!(parse(&["eas-cli", "frobnicate"]).is_err());
     }
+    #[test]
+    fn parses_send_with_body_and_default_flags() {
+        let cli = parse(&[
+            "eas-cli",
+            "send",
+            "--to",
+            "bob@example.com",
+            "--subject",
+            "hello",
+            "--body",
+            "body text",
+        ])
+        .expect("parse send");
+        assert_eq!(
+            cli.command,
+            Command::Send {
+                to: vec!["bob@example.com".to_string()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "hello".to_string(),
+                body: Some("body text".to_string()),
+                body_file: None,
+                html: false,
+                attach: Vec::new(),
+                dry_run: false,
+                no_save_sent: false,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_send_repeated_and_comma_separated_lists_and_flags() {
+        let cli = parse(&[
+            "eas-cli",
+            "send",
+            "--to",
+            "a@example.com,b@example.com",
+            "--to",
+            "c@example.com",
+            "--cc",
+            "d@example.com,e@example.com",
+            "--bcc",
+            "f@example.com",
+            "--subject",
+            "测试",
+            "--body-file",
+            "body.txt",
+            "--html",
+            "--attach",
+            "a.txt",
+            "--attach",
+            "b.pdf",
+            "--dry-run",
+            "--no-save-sent",
+        ])
+        .expect("parse send flags");
+        assert_eq!(
+            cli.command,
+            Command::Send {
+                to: vec![
+                    "a@example.com".to_string(),
+                    "b@example.com".to_string(),
+                    "c@example.com".to_string(),
+                ],
+                cc: vec!["d@example.com".to_string(), "e@example.com".to_string()],
+                bcc: vec!["f@example.com".to_string()],
+                subject: "测试".to_string(),
+                body: None,
+                body_file: Some(PathBuf::from("body.txt")),
+                html: true,
+                attach: vec![PathBuf::from("a.txt"), PathBuf::from("b.pdf")],
+                dry_run: true,
+                no_save_sent: true,
+            }
+        );
+    }
+
+    #[test]
+    fn send_requires_subject_and_exactly_one_body_source() {
+        assert!(parse(&["eas-cli", "send", "--to", "a@example.com", "--body", "x"]).is_err());
+        assert!(parse(&["eas-cli", "send", "--to", "a@example.com", "--subject", "s"]).is_err());
+        assert!(parse(&[
+            "eas-cli",
+            "send",
+            "--subject",
+            "s",
+            "--body",
+            "x",
+            "--body-file",
+            "f"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn send_allows_empty_body_text() {
+        let cli = parse(&["eas-cli", "send", "--subject", "s", "--body", ""])
+            .expect("empty body is still a body");
+        match cli.command {
+            Command::Send {
+                body, body_file, ..
+            } => {
+                assert_eq!(body.as_deref(), Some(""));
+                assert!(body_file.is_none());
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+
     #[test]
     fn list_search_help_matches_searchable_fields() {
         let err = parse(&["eas-cli", "list", "--help"]).expect_err("help exits");
