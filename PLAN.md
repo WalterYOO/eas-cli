@@ -13,7 +13,7 @@
 | P0 | 协议 spike（Python） | ✅ 已完成 2026-12-21 | FolderSync / Sync / ItemOperations / SendMail 全部通 |
 | P1 | 工程骨架 + WBXML codec | ✅ 已完成 2026-12-22 | `cargo test` 用 spike 夹具解码通过 + 编码字节比对 |
 | P2 | HTTP transport + FolderSync | ✅ 已完成 2026-12-22 | `eas-cli folders` 列出 7 个文件夹 |
-| P3 | Sync + 本地库 + `list`/`read` | 待开始 | `sync` 同步 Inbox 200 封左右；`list` / `read` 正常显示 |
+| P3 | Sync + 本地库 + `list`/`read` | ✅ 已完成 2026-12-22 | `sync` 同步 Inbox 200 封左右；`list` / `read` 正常显示 |
 | P4 | 附件（列表 + 下载） | 待开始 | 下载附件字节数与服务器一致、PKCS7 魔数正确 |
 | P5 | 发信（raw MIME + 附件） | 待开始 | `send` 给自己发信，Inbox 同步可见 |
 | P6 | 邮件状态变更（已读/移动/删除） | 待开始 | 三种操作后服务器侧同步回读验证 |
@@ -100,13 +100,13 @@ eas-cli folders --json   # JSON 可 jq 解析
 **目标**：把邮箱同步到本地 SQLite 并浏览、读正文。
 
 任务：
-- [ ] `store/schema.rs`：按 DESIGN.md §5.1 建表；打开/迁移
-- [ ] `eas/sync.rs`：编码 Sync 请求（SyncKey / CollectionId / WindowSize / Options: FilterType, MIMESupport, BodyPreference）；解析响应（SyncKey、MoreAvailable、Commands.Add/Change/Delete、ApplicationData 字段、AirSyncBase.Body/Attachments）
-- [ ] `service/sync.rs`：bootstrap（key=0 → 新 key）→ 循环翻页（上限 `max_pages`）→ upsert message/attachment → 每页先存 SyncKey；处理 key 失效重 bootstrap
-- [ ] `service/read.rs`：`read <id>` → 若 `body_state != full` 且截断 → ItemOperations Fetch 全文（TruncationSize 50000）→ 更新 DB → 输出
-- [ ] `store` 查询：`list`（folder、unread、limit、search LIKE、排序 received_at DESC）
-- [ ] `cli.rs`：`sync`（`-f`/`--all`）、`list`、`read`
-- [ ] 测试：sync 请求编码字节比对（对 spike 请求）；store upsert 幂等单测
+- [x] `store/schema.rs`：按 DESIGN.md §5.1 建表；打开/迁移
+- [x] `eas/sync.rs`：编码 Sync 请求（SyncKey / CollectionId / WindowSize / Options: FilterType, MIMESupport, BodyPreference）；解析响应（SyncKey、MoreAvailable、Commands.Add/Change/Delete、ApplicationData 字段、AirSyncBase.Body/Attachments）
+- [x] `service/sync.rs`：bootstrap（key=0 → 新 key）→ 循环翻页（上限 `max_pages`）→ upsert message/attachment → 每页先存 SyncKey；处理 key 失效重 bootstrap
+- [x] `service/read.rs`：`read <id>` → 若 `body_state != full` 且截断 → ItemOperations Fetch 全文（TruncationSize 50000）→ 更新 DB → 输出
+- [x] `store` 查询：`list`（folder、unread、limit、search LIKE、排序 received_at DESC）
+- [x] `cli.rs`：`sync`（`-f`/`--all`）、`list`、`read`
+- [x] 测试：sync 请求编码字节比对（对 spike 请求）；store upsert 幂等单测
 
 **验收**：
 ```
@@ -118,6 +118,8 @@ eas-cli read <id>            # 打印 From/To/Subject/Date + 正文；截断的�
 ```
 - 连续两次 `sync`：第二次 `adds` 应为 0 或极少（增量）
 - 校验：随机挑 3 封，与网页/手机端内容一致（只看标题和正文开头）
+
+**验收记录（2026-12-22，主控实测，隔离 HOME + 独立 DB）**：`sync` 首次 `收件箱 (1): adds=202 updates=0 deletes=0 pages=9 sync_key=109`；二次 `adds=0 pages=1 sync_key=109`；`list -n 20`、`list --unread`、`list --json | jq` 正常；`read` 全文直接显示，部分正文（id 3：2809→3496 字符）自动 Fetch 补全；S/MIME 邮件 `read` 给出加密提示且不再误标 full/不再自动联网 Fetch（修复后行为）。202 封中 93 封缺正文全部为 `smime.p7m`（S/MIME 加密），属预期。独立审查两轮：第一轮 1 blocker（Change 部分字段覆盖丢数据）+ 4 should-fix，已修复（PresentFields 合并、full 不降级、截断/空 Data 标记、重 bootstrap 握手、合成原始夹具与回滚测试）；复审通过（156 tests）。
 
 **风险**：HTML-only 邮件正文为空（Spike 中空正文均为 S/MIME 加密，普通 HTML 邮件尚未专测）→ 本阶段专门挑一封 HTML 邮件验证，必要时加 `Type=2`(HTML) 或 `MIMESupport` 回退。
 
