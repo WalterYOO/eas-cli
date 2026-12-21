@@ -30,6 +30,7 @@ use crate::eas::models::Folder;
 use crate::eas::transport::{Transport, TransportConfig};
 use crate::error::{Error, Result};
 use crate::service::attachments as attachments_service;
+use crate::service::mutate as mutate_service;
 use crate::service::read as read_service;
 use crate::service::send as send_service;
 use crate::service::sync as sync_service;
@@ -101,6 +102,11 @@ fn run(cli: Cli) -> Result<()> {
             },
             cli.json,
         ),
+        Command::Mark { id, read, unread } => {
+            run_mark(&config_path, &id, read && !unread, cli.json)
+        }
+        Command::Move { id, folder } => run_move(&config_path, &id, &folder, cli.json),
+        Command::Delete { id, permanent } => run_delete(&config_path, &id, permanent, cli.json),
     }
 }
 
@@ -359,6 +365,231 @@ fn run_download(
         print!("{}", format_download_outcome(&outcome));
     }
     Ok(())
+}
+
+fn run_mark(config_path: &Path, id: &str, read: bool, json: bool) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    // 先做本地校验（消息解析 / 本地 SyncKey / 请求编码），再解析凭据，避免白问密码。
+    let prepared = mutate_service::prepare_mark(&store, id, read)?;
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+    let outcome = mutate_service::execute_mark(&transport, &store, prepared)?;
+    if json {
+        let output = MarkOutput::from_outcome(&outcome);
+        println!("{}", to_json(&output)?);
+    } else {
+        print!("{}", format_mark_outcome(&outcome));
+    }
+    Ok(())
+}
+
+fn run_move(config_path: &Path, id: &str, folder: &str, json: bool) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    // 先做本地校验（消息解析 / 目标文件夹 / 请求编码），再解析凭据。
+    let prepared = mutate_service::prepare_move(&store, id, folder)?;
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+    let outcome = mutate_service::execute_move(&transport, &store, prepared)?;
+    if json {
+        let output = MoveOutput::from_outcome(&outcome);
+        println!("{}", to_json(&output)?);
+    } else {
+        print!("{}", format_move_outcome(&outcome));
+    }
+    Ok(())
+}
+
+fn run_delete(config_path: &Path, id: &str, permanent: bool, json: bool) -> Result<()> {
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    // 先做本地校验（消息解析 / 本地 SyncKey / 请求编码），再解析凭据。
+    let prepared = mutate_service::prepare_delete(&store, id, permanent)?;
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+    let outcome = mutate_service::execute_delete(&transport, &store, prepared)?;
+    if json {
+        let output = DeleteOutput::from_outcome(&outcome);
+        println!("{}", to_json(&output)?);
+    } else {
+        print!("{}", format_delete_outcome(&outcome));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct MarkOutput<'a> {
+    operation: &'static str,
+    message_id: i64,
+    server_id: &'a str,
+    read: bool,
+    sync_key: Option<&'a str>,
+    item_status: u8,
+}
+
+impl<'a> MarkOutput<'a> {
+    fn from_outcome(outcome: &'a mutate_service::MarkOutcome) -> Self {
+        Self {
+            operation: "mark",
+            message_id: outcome.message.id,
+            server_id: &outcome.message.server_id,
+            read: outcome.read,
+            sync_key: outcome.sync_key.as_deref(),
+            item_status: outcome.item_status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct MoveOutput<'a> {
+    operation: &'static str,
+    message_id: i64,
+    server_id: &'a str,
+    src_folder: &'a str,
+    src_folder_server_id: &'a str,
+    dest_folder: &'a str,
+    dest_folder_id: i64,
+    dest_folder_server_id: &'a str,
+    dst_server_id: &'a str,
+    local_update: &'static str,
+    kept_message_id: Option<i64>,
+}
+
+impl<'a> MoveOutput<'a> {
+    fn from_outcome(outcome: &'a mutate_service::MoveMessageOutcome) -> Self {
+        let (local_update, kept_message_id) = relocate_local_update_detail(&outcome.local_update);
+        Self {
+            operation: "move",
+            message_id: outcome.message_id,
+            server_id: &outcome.src_msg_id,
+            src_folder: &outcome.src_folder.name,
+            src_folder_server_id: &outcome.src_folder.server_id,
+            dest_folder: &outcome.dest_folder.name,
+            dest_folder_id: outcome.dest_folder.id,
+            dest_folder_server_id: &outcome.dest_folder.server_id,
+            dst_server_id: &outcome.dst_msg_id,
+            local_update,
+            kept_message_id,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DeleteOutput<'a> {
+    operation: &'static str,
+    message_id: i64,
+    server_id: &'a str,
+    permanent: bool,
+    new_server_id: Option<&'a str>,
+    local_update: &'static str,
+    local_message_id: Option<i64>,
+    sync_key: Option<&'a str>,
+    item_status: u8,
+}
+
+impl<'a> DeleteOutput<'a> {
+    fn from_outcome(outcome: &'a mutate_service::DeleteOutcome) -> Self {
+        let (local_update, local_message_id) = delete_local_update_detail(&outcome.local_update);
+        Self {
+            operation: "delete",
+            message_id: outcome.message.id,
+            server_id: &outcome.message.server_id,
+            permanent: outcome.permanent,
+            new_server_id: outcome.new_server_id.as_deref(),
+            local_update,
+            local_message_id,
+            sync_key: outcome.sync_key.as_deref(),
+            item_status: outcome.item_status,
+        }
+    }
+}
+
+fn relocate_local_update_detail(
+    outcome: &crate::store::RelocateOutcome,
+) -> (&'static str, Option<i64>) {
+    match outcome {
+        crate::store::RelocateOutcome::Moved => ("moved", None),
+        crate::store::RelocateOutcome::Merged { target_message_id } => {
+            ("merged", Some(*target_message_id))
+        }
+        crate::store::RelocateOutcome::NotFound => ("not_found", None),
+    }
+}
+
+fn delete_local_update_detail(
+    update: &mutate_service::DeleteLocalUpdate,
+) -> (&'static str, Option<i64>) {
+    match update {
+        mutate_service::DeleteLocalUpdate::Relocated { message_id, .. } => {
+            ("relocated", Some(*message_id))
+        }
+        mutate_service::DeleteLocalUpdate::Merged { kept_message_id } => {
+            ("merged", Some(*kept_message_id))
+        }
+        mutate_service::DeleteLocalUpdate::Deleted => ("deleted", None),
+        mutate_service::DeleteLocalUpdate::NotFound => ("not_found", None),
+    }
+}
+
+fn format_mark_outcome(outcome: &mutate_service::MarkOutcome) -> String {
+    let state = if outcome.read { "read" } else { "unread" };
+    let mut line = format!(
+        "marked message {} ({}) as {state}",
+        outcome.message.id,
+        sanitize_cell(&outcome.message.server_id)
+    );
+    if let Some(key) = &outcome.sync_key {
+        line.push_str(&format!(", sync_key={}", sanitize_cell(key)));
+    }
+    line.push('\n');
+    line
+}
+
+fn format_move_outcome(outcome: &mutate_service::MoveMessageOutcome) -> String {
+    let (label, kept_message_id) = relocate_local_update_detail(&outcome.local_update);
+    let mut line = format!(
+        "moved message {} ({}) to {} [server_id={}], dst_server_id={}, local {label}",
+        outcome.message_id,
+        sanitize_cell(&outcome.src_msg_id),
+        sanitize_cell(&outcome.dest_folder.name),
+        sanitize_cell(&outcome.dest_folder.server_id),
+        sanitize_cell(&outcome.dst_msg_id)
+    );
+    if let Some(kept) = kept_message_id {
+        line.push_str(&format!(" (message {kept})"));
+    }
+    line.push('\n');
+    line
+}
+
+fn format_delete_outcome(outcome: &mutate_service::DeleteOutcome) -> String {
+    let (label, local_message_id) = delete_local_update_detail(&outcome.local_update);
+    let scope = if outcome.permanent {
+        "permanently"
+    } else {
+        "to deleted items"
+    };
+    let mut line = format!(
+        "deleted message {} ({}) {scope}",
+        outcome.message.id,
+        sanitize_cell(&outcome.message.server_id)
+    );
+    if let Some(new_id) = &outcome.new_server_id {
+        line.push_str(&format!(", new_server_id={}", sanitize_cell(new_id)));
+    }
+    line.push_str(&format!(", local {label}"));
+    if let Some(id) = local_message_id {
+        line.push_str(&format!(" (message {id})"));
+    }
+    if let Some(key) = &outcome.sync_key {
+        line.push_str(&format!(", sync_key={}", sanitize_cell(key)));
+    }
+    line.push('\n');
+    line
 }
 
 #[derive(Debug, Serialize)]
@@ -2202,5 +2433,294 @@ mod tests {
         assert!(resolve_body_text(None, None).is_err());
         assert!(resolve_body_text(Some("x"), Some(&path)).is_err());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn cli_parses_mark_move_delete_subcommands_from_main_tests() {
+        let cli = Cli::try_parse_from(["eas-cli", "mark", "42", "--read"]).expect("parse mark");
+        assert_eq!(
+            cli.command,
+            Command::Mark {
+                id: "42".to_string(),
+                read: true,
+                unread: false,
+            }
+        );
+        assert!(Cli::try_parse_from(["eas-cli", "mark", "42"]).is_err());
+        assert!(Cli::try_parse_from(["eas-cli", "mark", "42", "--read", "--unread"]).is_err());
+
+        let cli = Cli::try_parse_from(["eas-cli", "--json", "move", "1:abc", "垃圾邮件"])
+            .expect("parse move");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Move {
+                id: "1:abc".to_string(),
+                folder: "垃圾邮件".to_string(),
+            }
+        );
+        assert!(Cli::try_parse_from(["eas-cli", "move", "42"]).is_err());
+
+        let cli =
+            Cli::try_parse_from(["eas-cli", "delete", "42", "--permanent"]).expect("parse delete");
+        assert_eq!(
+            cli.command,
+            Command::Delete {
+                id: "42".to_string(),
+                permanent: true,
+            }
+        );
+        assert!(Cli::try_parse_from(["eas-cli", "delete"]).is_err());
+    }
+
+    #[test]
+    fn mark_move_delete_outputs_serialize_and_format() {
+        // mark
+        let mut message = sample_stored_message(7);
+        message.server_id = "1:abc".to_string();
+        message.read = true;
+        let mark = mutate_service::MarkOutcome {
+            message,
+            read: true,
+            sync_key: Some("102".to_string()),
+            item_status: 1,
+        };
+        let output = MarkOutput::from_outcome(&mark);
+        let json = to_json(&output).expect("mark json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+        assert_eq!(value["operation"], "mark");
+        assert_eq!(value["message_id"], 7);
+        assert_eq!(value["server_id"], "1:abc");
+        assert_eq!(value["read"], true);
+        assert_eq!(value["sync_key"], "102");
+        assert_eq!(value["item_status"], 1);
+        assert_eq!(
+            format_mark_outcome(&mark),
+            "marked message 7 (1:abc) as read, sync_key=102\n"
+        );
+
+        // move
+        let src_folder = crate::store::StoredFolder {
+            id: 1,
+            account_id: 1,
+            server_id: "1".to_string(),
+            parent_id: "0".to_string(),
+            name: "收件箱".to_string(),
+            folder_type: 2,
+            last_sync: None,
+        };
+        let dest_folder = crate::store::StoredFolder {
+            id: 2,
+            account_id: 1,
+            server_id: "5".to_string(),
+            parent_id: "0".to_string(),
+            name: "垃圾邮件".to_string(),
+            folder_type: 12,
+            last_sync: None,
+        };
+        let move_outcome = mutate_service::MoveMessageOutcome {
+            message_id: 7,
+            src_msg_id: "1:abc".to_string(),
+            dst_msg_id: "5:abc".to_string(),
+            src_folder,
+            dest_folder,
+            local_update: crate::store::RelocateOutcome::Moved,
+        };
+        let output = MoveOutput::from_outcome(&move_outcome);
+        let json = to_json(&output).expect("move json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+        assert_eq!(value["operation"], "move");
+        assert_eq!(value["message_id"], 7);
+        assert_eq!(value["server_id"], "1:abc");
+        assert_eq!(value["src_folder"], "收件箱");
+        assert_eq!(value["dest_folder"], "垃圾邮件");
+        assert_eq!(value["dest_folder_id"], 2);
+        assert_eq!(value["dest_folder_server_id"], "5");
+        assert_eq!(value["dst_server_id"], "5:abc");
+        assert_eq!(value["local_update"], "moved");
+        assert!(value["kept_message_id"].is_null());
+        assert_eq!(
+            format_move_outcome(&move_outcome),
+            "moved message 7 (1:abc) to 垃圾邮件 [server_id=5], dst_server_id=5:abc, local moved\n"
+        );
+
+        // delete（软删除 + relocate）
+        let mut message = sample_stored_message(7);
+        message.server_id = "1:abc".to_string();
+        let delete_outcome = mutate_service::DeleteOutcome {
+            message,
+            permanent: false,
+            new_server_id: Some("4:abc".to_string()),
+            local_update: mutate_service::DeleteLocalUpdate::Relocated {
+                message_id: 7,
+                folder_id: 4,
+                server_id: "4:abc".to_string(),
+            },
+            sync_key: Some("108".to_string()),
+            item_status: 1,
+        };
+        let output = DeleteOutput::from_outcome(&delete_outcome);
+        let json = to_json(&output).expect("delete json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+        assert_eq!(value["operation"], "delete");
+        assert_eq!(value["message_id"], 7);
+        assert_eq!(value["server_id"], "1:abc");
+        assert_eq!(value["permanent"], false);
+        assert_eq!(value["new_server_id"], "4:abc");
+        assert_eq!(value["local_update"], "relocated");
+        assert_eq!(value["local_message_id"], 7);
+        assert_eq!(value["sync_key"], "108");
+        assert_eq!(value["item_status"], 1);
+        assert_eq!(
+            format_delete_outcome(&delete_outcome),
+            "deleted message 7 (1:abc) to deleted items, new_server_id=4:abc, local relocated (message 7), sync_key=108\n"
+        );
+
+        // 永久删除
+        let permanent_outcome = mutate_service::DeleteOutcome {
+            message: delete_outcome.message.clone(),
+            permanent: true,
+            new_server_id: None,
+            local_update: mutate_service::DeleteLocalUpdate::Deleted,
+            sync_key: None,
+            item_status: 1,
+        };
+        assert_eq!(
+            format_delete_outcome(&permanent_outcome),
+            "deleted message 7 (1:abc) permanently, local deleted\n"
+        );
+    }
+
+    #[test]
+    fn mutation_human_output_sanitizes_control_chars() {
+        let mut message = sample_stored_message(7);
+        message.server_id = "1:evil\u{7}id\nnext".to_string();
+        let mark = mutate_service::MarkOutcome {
+            message,
+            read: false,
+            sync_key: Some("102\u{1B}[31m".to_string()),
+            item_status: 1,
+        };
+        let line = format_mark_outcome(&mark);
+        assert_eq!(line.matches('\n').count(), 1, "line={line:?}");
+        assert!(
+            line.starts_with("marked message 7 (1:evil id next) as unread"),
+            "{line:?}"
+        );
+        assert!(
+            !line.contains('\u{7}') && !line.contains('\u{1B}'),
+            "{line:?}"
+        );
+    }
+
+    #[test]
+    fn mark_service_updates_local_db_from_main_tests() {
+        use crate::eas::models::PresentFields;
+        use crate::eas::transport::CommandTransport;
+        use crate::store::NewMessage;
+        use std::cell::RefCell;
+
+        struct RecordingTransport {
+            requests: RefCell<Vec<(String, Vec<u8>, bool)>>,
+        }
+
+        impl CommandTransport for RecordingTransport {
+            fn post(&self, cmd: &str, body: &[u8], idempotent: bool) -> Result<Vec<u8>> {
+                self.requests
+                    .borrow_mut()
+                    .push((cmd.to_string(), body.to_vec(), idempotent));
+                let root = WbxmlNode::with_children(
+                    tokens::PAGE_AIRSYNC,
+                    "Sync",
+                    vec![WbxmlNode::with_children(
+                        tokens::PAGE_AIRSYNC,
+                        "Collections",
+                        vec![WbxmlNode::with_children(
+                            tokens::PAGE_AIRSYNC,
+                            "Collection",
+                            vec![
+                                WbxmlNode::text(tokens::PAGE_AIRSYNC, "SyncKey", "102"),
+                                WbxmlNode::text(tokens::PAGE_AIRSYNC, "CollectionId", "1"),
+                                WbxmlNode::text(tokens::PAGE_AIRSYNC, "Status", "1"),
+                                WbxmlNode::with_children(
+                                    tokens::PAGE_AIRSYNC,
+                                    "Responses",
+                                    vec![WbxmlNode::with_children(
+                                        tokens::PAGE_AIRSYNC,
+                                        "Change",
+                                        vec![
+                                            WbxmlNode::text(
+                                                tokens::PAGE_AIRSYNC,
+                                                "ServerId",
+                                                "1:abc",
+                                            ),
+                                            WbxmlNode::text(tokens::PAGE_AIRSYNC, "Status", "1"),
+                                        ],
+                                    )],
+                                ),
+                            ],
+                        )],
+                    )],
+                );
+                Ok(wbxml::encode(&root).expect("encode mutation response"))
+            }
+        }
+
+        let config_path = temp_config_path("mark_service");
+        let dir = config_path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("eas.db")).expect("open store");
+        let account_id = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-12345678",
+                "eascli",
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        let folder_id = folders[0].id;
+        store.save_sync_key(folder_id, "101").unwrap();
+        let id = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "1:abc".to_string(),
+                    subject: Some("s".to_string()),
+                    body_text: Some("b".to_string()),
+                    body_state: "full".to_string(),
+                    present: PresentFields::all(),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+
+        let transport = RecordingTransport {
+            requests: RefCell::new(Vec::new()),
+        };
+        let outcome =
+            mutate_service::mark_message(&transport, &store, "1:abc", true).expect("mark");
+        assert_eq!(outcome.message.id, id);
+        assert!(outcome.message.read);
+        assert!(store.get_message(id).unwrap().unwrap().read);
+        assert_eq!(
+            store.get_sync_key(folder_id).unwrap().as_deref(),
+            Some("102")
+        );
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "Sync");
+        assert!(!requests[0].2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,7 @@
 //! CLI 定义（clap derive）。
 //!
 //! 子命令：`login` / `whoami` / `folders`（P2）、`sync` / `list` / `read`（P3）、
-//! `attachments` / `download`（P4）；
+//! `attachments` / `download`（P4）、`send`（P5）、`mark` / `move` / `delete`（P6）；
 //! 全局 `--config PATH`、`--json`。
 
 use std::path::PathBuf;
@@ -160,6 +160,44 @@ pub enum Command {
         /// 不要求服务器保存已发送副本（默认 SaveInSentItems=1）
         #[arg(long = "no-save-sent")]
         no_save_sent: bool,
+    },
+
+    /// 标记邮件已读/未读（Sync Commands.Change）
+    #[command(group(
+        clap::ArgGroup::new("mark_state")
+            .required(true)
+            .args(["read", "unread"])
+    ))]
+    Mark {
+        /// 本地 message id 或 ServerId（唯一前缀）
+        id: String,
+
+        /// 标记为已读（与 --unread 二选一）
+        #[arg(long = "read", conflicts_with = "unread")]
+        read: bool,
+
+        /// 标记为未读（与 --read 二选一）
+        #[arg(long = "unread", conflicts_with = "read")]
+        unread: bool,
+    },
+
+    /// 移动邮件到指定文件夹（MoveItems）
+    Move {
+        /// 本地 message id 或 ServerId（唯一前缀）
+        id: String,
+
+        /// 目标文件夹（显示名如 垃圾邮件，或 server_id 如 5）
+        folder: String,
+    },
+
+    /// 删除邮件（默认移入已删除；--permanent 永久删除）
+    Delete {
+        /// 本地 message id 或 ServerId（唯一前缀）
+        id: String,
+
+        /// 永久删除（DeletesAsMoves=0），不进入已删除文件夹
+        #[arg(long = "permanent")]
+        permanent: bool,
     },
 }
 
@@ -556,5 +594,78 @@ mod tests {
             !help.contains("subject / from / body / to"),
             "help must not mention to_addrs search: {help}"
         );
+    }
+
+    #[test]
+    fn parses_mark_read_and_unread() {
+        let cli = parse(&["eas-cli", "mark", "42", "--read"]).expect("parse mark read");
+        assert_eq!(
+            cli.command,
+            Command::Mark {
+                id: "42".to_string(),
+                read: true,
+                unread: false,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "mark", "1:abc", "--unread", "--json"]).expect("mark unread");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Mark {
+                id: "1:abc".to_string(),
+                read: false,
+                unread: true,
+            }
+        );
+
+        // 必须二选一，且不能同时给出。
+        assert!(parse(&["eas-cli", "mark", "42"]).is_err());
+        assert!(parse(&["eas-cli", "mark", "42", "--read", "--unread"]).is_err());
+        assert!(parse(&["eas-cli", "mark", "--read"]).is_err());
+    }
+
+    #[test]
+    fn parses_move_and_delete() {
+        let cli = parse(&["eas-cli", "move", "42", "垃圾邮件"]).expect("parse move");
+        assert_eq!(
+            cli.command,
+            Command::Move {
+                id: "42".to_string(),
+                folder: "垃圾邮件".to_string(),
+            }
+        );
+
+        let cli = parse(&["eas-cli", "--json", "move", "1:abc", "5"]).expect("move server id");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Move {
+                id: "1:abc".to_string(),
+                folder: "5".to_string(),
+            }
+        );
+        assert!(parse(&["eas-cli", "move", "42"]).is_err());
+
+        let cli = parse(&["eas-cli", "delete", "42"]).expect("parse delete");
+        assert_eq!(
+            cli.command,
+            Command::Delete {
+                id: "42".to_string(),
+                permanent: false,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "delete", "42", "--permanent", "--json"])
+            .expect("parse permanent delete");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Delete {
+                id: "42".to_string(),
+                permanent: true,
+            }
+        );
+        assert!(parse(&["eas-cli", "delete"]).is_err());
     }
 }

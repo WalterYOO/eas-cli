@@ -105,6 +105,18 @@ pub enum MessageLookup {
     Ambiguous(Vec<StoredMessage>),
 }
 
+/// [`Store::relocate_message`] 的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelocateOutcome {
+    /// 源消息行已原地更新 `folder_id` / `server_id`（本地 id、正文与附件不变）。
+    Moved,
+    /// 目标文件夹已存在相同 `(folder_id, new_server_id)` 的消息行：
+    /// 保留目标行、删除源行（目标行及其附件/`local_path` 优先）。
+    Merged { target_message_id: i64 },
+    /// 找不到源消息行（未做任何修改）。
+    NotFound,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAttachment {
     pub display_name: Option<String>,
@@ -595,6 +607,95 @@ impl Store {
             message.attachments = attachments_for(&self.conn, message.id)?;
         }
         Ok(messages)
+    }
+
+    // ---- 状态变更（P6） ----
+
+    /// 更新消息已读状态。返回是否找到并更新该消息（0 行视为未找到）。
+    pub fn update_message_read(&self, message_id: i64, read: bool) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE message SET read = ?1 WHERE id = ?2",
+            params![read, message_id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// 把消息行移动到目标文件夹并更新 ServerId。
+    ///
+    /// 直接更新 `message.folder_id`/`server_id`（不删重建），因此本地 message id、
+    /// 正文、元数据与附件（含 `attachment.local_path`）都保持不变。
+    ///
+    /// - `new_server_id` 为空 → [`Error::InvalidInput`]；
+    /// - 目标 folder 不存在 → [`Error::InvalidInput`]；
+    /// - 源消息不存在 → [`RelocateOutcome::NotFound`]；
+    /// - 目标文件夹已存在相同 `(folder_id, new_server_id)` 的消息行 →
+    ///   保留目标行、删除源行（源行附件随外键级联删除），返回
+    ///   [`RelocateOutcome::Merged`]，不会触发 UNIQUE 冲突。
+    pub fn relocate_message(
+        &self,
+        message_id: i64,
+        dest_folder_id: i64,
+        new_server_id: &str,
+    ) -> Result<RelocateOutcome> {
+        let new_server_id = new_server_id.trim();
+        if new_server_id.is_empty() {
+            return Err(Error::InvalidInput(
+                "destination server_id must not be empty".to_string(),
+            ));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let folder_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM folder WHERE id = ?1)",
+            params![dest_folder_id],
+            |row| row.get(0),
+        )?;
+        if !folder_exists {
+            return Err(Error::InvalidInput(format!(
+                "destination folder not found: id {dest_folder_id}"
+            )));
+        }
+        let source_folder_id: Option<i64> = tx
+            .query_row(
+                "SELECT folder_id FROM message WHERE id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(_source_folder_id) = source_folder_id else {
+            return Ok(RelocateOutcome::NotFound);
+        };
+        let existing_target: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM message WHERE folder_id = ?1 AND server_id = ?2",
+                params![dest_folder_id, new_server_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let outcome = match existing_target {
+            Some(target_id) if target_id != message_id => {
+                tx.execute("DELETE FROM message WHERE id = ?1", params![message_id])?;
+                RelocateOutcome::Merged {
+                    target_message_id: target_id,
+                }
+            }
+            _ => {
+                tx.execute(
+                    "UPDATE message SET folder_id = ?1, server_id = ?2 WHERE id = ?3",
+                    params![dest_folder_id, new_server_id, message_id],
+                )?;
+                RelocateOutcome::Moved
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// 按本地 message id 删除消息（附件级联删除）。返回是否找到并删除。
+    pub fn delete_message_by_id(&self, message_id: i64) -> Result<bool> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM message WHERE id = ?1", params![message_id])?;
+        Ok(deleted > 0)
     }
 }
 
@@ -1862,5 +1963,282 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["old"]
         );
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+    use crate::eas::models::Folder;
+    use rusqlite::params;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDb {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new(name: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "eas-cli-store-mutation-test-{}-{}-{}",
+                std::process::id(),
+                id,
+                name
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let path = dir.join("eas.db");
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct Folders {
+        inbox: StoredFolder,
+        junk: StoredFolder,
+        deleted: StoredFolder,
+    }
+
+    fn setup(name: &str) -> (TempDb, Store, Folders) {
+        let db = TempDb::new(name);
+        let store = Store::open(&db.path).expect("open store");
+        let account_id = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-12345678",
+                "eascli",
+            )
+            .expect("upsert account");
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[
+                    Folder {
+                        server_id: "1".to_string(),
+                        parent_id: "0".to_string(),
+                        display_name: "收件箱".to_string(),
+                        folder_type: 2,
+                    },
+                    Folder {
+                        server_id: "5".to_string(),
+                        parent_id: "0".to_string(),
+                        display_name: "垃圾邮件".to_string(),
+                        folder_type: 12,
+                    },
+                    Folder {
+                        server_id: "4".to_string(),
+                        parent_id: "0".to_string(),
+                        display_name: "已删除".to_string(),
+                        folder_type: 4,
+                    },
+                ],
+            )
+            .expect("upsert folders");
+        let by_server = |server_id: &str| {
+            folders
+                .iter()
+                .find(|folder| folder.server_id == server_id)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing folder {server_id}"))
+        };
+        let folders = Folders {
+            inbox: by_server("1"),
+            junk: by_server("5"),
+            deleted: by_server("4"),
+        };
+        (db, store, folders)
+    }
+
+    fn message_with_attachment(server_id: &str) -> NewMessage {
+        NewMessage {
+            server_id: server_id.to_string(),
+            subject: Some("State change".to_string()),
+            from_addr: Some("Alice <alice@example.com>".to_string()),
+            to_addrs: vec!["bob@example.com".to_string()],
+            cc_addrs: vec!["carol@example.com".to_string()],
+            received_at: Some("2026-12-20T10:00:00.000Z".to_string()),
+            read: false,
+            importance: 2,
+            message_class: Some("IPM.Note".to_string()),
+            body_text: Some("body text".to_string()),
+            body_state: BODY_STATE_FULL.to_string(),
+            has_attachments: true,
+            smime: None,
+            attachments: vec![NewAttachment {
+                display_name: Some("report.pdf".to_string()),
+                file_reference: format!("{server_id}:1"),
+                size: Some(2048),
+                is_inline: false,
+                content_id: Some("cid-1".to_string()),
+            }],
+            present: PresentFields::all(),
+        }
+    }
+
+    #[test]
+    fn update_message_read_returns_found_flag() {
+        let (_db, store, folders) = setup("read");
+        let id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:abc"))
+            .unwrap();
+        assert!(!store.get_message(id).unwrap().unwrap().read);
+
+        assert!(store.update_message_read(id, true).unwrap());
+        assert!(store.get_message(id).unwrap().unwrap().read);
+        assert!(store.update_message_read(id, false).unwrap());
+        assert!(!store.get_message(id).unwrap().unwrap().read);
+
+        assert!(!store.update_message_read(999_999, true).unwrap());
+    }
+
+    #[test]
+    fn relocate_message_preserves_fields_and_attachments_local_path() {
+        let (_db, store, folders) = setup("relocate");
+        let id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:abc"))
+            .unwrap();
+        let original = store.get_message(id).unwrap().unwrap();
+        assert_eq!(original.attachments.len(), 1);
+        let att_id = original.attachments[0].id;
+        assert!(store
+            .update_attachment_local_path(att_id, "/tmp/attachments/report.pdf")
+            .unwrap());
+
+        let outcome = store
+            .relocate_message(id, folders.junk.id, "5:abc")
+            .unwrap();
+        assert_eq!(outcome, RelocateOutcome::Moved);
+
+        let moved = store.get_message(id).unwrap().unwrap();
+        assert_eq!(moved.id, id);
+        assert_eq!(moved.folder_id, folders.junk.id);
+        assert_eq!(moved.server_id, "5:abc");
+        assert_eq!(moved.subject.as_deref(), Some("State change"));
+        assert_eq!(
+            moved.from_addr.as_deref(),
+            Some("Alice <alice@example.com>")
+        );
+        assert_eq!(moved.to_addrs, vec!["bob@example.com".to_string()]);
+        assert_eq!(moved.cc_addrs, vec!["carol@example.com".to_string()]);
+        assert_eq!(
+            moved.received_at.as_deref(),
+            Some("2026-12-20T10:00:00.000Z")
+        );
+        assert!(!moved.read);
+        assert_eq!(moved.importance, 2);
+        assert_eq!(moved.message_class.as_deref(), Some("IPM.Note"));
+        assert_eq!(moved.body_text.as_deref(), Some("body text"));
+        assert_eq!(moved.body_state, BODY_STATE_FULL);
+        assert!(moved.has_attachments);
+        assert_eq!(moved.smime, None);
+        assert_eq!(moved.attachments.len(), 1);
+        assert_eq!(moved.attachments[0].id, att_id);
+        assert_eq!(
+            moved.attachments[0].display_name.as_deref(),
+            Some("report.pdf")
+        );
+        assert_eq!(
+            moved.attachments[0].local_path.as_deref(),
+            Some("/tmp/attachments/report.pdf")
+        );
+    }
+
+    #[test]
+    fn relocate_message_conflict_keeps_target_row() {
+        let (_db, store, folders) = setup("conflict");
+        let target_id = store
+            .upsert_message(folders.junk.id, &message_with_attachment("5:abc"))
+            .unwrap();
+        let source_id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:abc"))
+            .unwrap();
+        assert_ne!(target_id, source_id);
+
+        let outcome = store
+            .relocate_message(source_id, folders.junk.id, "5:abc")
+            .unwrap();
+        assert_eq!(
+            outcome,
+            RelocateOutcome::Merged {
+                target_message_id: target_id
+            }
+        );
+        assert!(store.get_message(source_id).unwrap().is_none());
+        let remaining: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM attachment WHERE message_id = ?1",
+                params![source_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+        let kept = store.get_message(target_id).unwrap().unwrap();
+        assert_eq!(kept.folder_id, folders.junk.id);
+        assert_eq!(kept.server_id, "5:abc");
+
+        // 同一行重复 relocate 到相同 folder/server_id 是 no-op Moved。
+        let outcome = store
+            .relocate_message(target_id, folders.junk.id, "5:abc")
+            .unwrap();
+        assert_eq!(outcome, RelocateOutcome::Moved);
+    }
+
+    #[test]
+    fn relocate_message_rejects_invalid_inputs_and_missing_message() {
+        let (_db, store, folders) = setup("relocate_err");
+        let id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:abc"))
+            .unwrap();
+
+        let err = store.relocate_message(id, folders.junk.id, "").unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = store
+            .relocate_message(id, folders.junk.id, "   ")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = store.relocate_message(id, 999_999, "5:abc").unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+
+        assert_eq!(
+            store
+                .relocate_message(999_999, folders.junk.id, "5:abc")
+                .unwrap(),
+            RelocateOutcome::NotFound
+        );
+        let still = store.get_message(id).unwrap().unwrap();
+        assert_eq!(still.folder_id, folders.inbox.id);
+        assert_eq!(still.server_id, "1:abc");
+    }
+
+    #[test]
+    fn delete_message_by_id_removes_row_and_attachments() {
+        let (_db, store, folders) = setup("delete");
+        let id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:abc"))
+            .unwrap();
+
+        assert!(store.delete_message_by_id(id).unwrap());
+        assert!(store.get_message(id).unwrap().is_none());
+        let remaining: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM attachment WHERE message_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(!store.delete_message_by_id(id).unwrap());
     }
 }

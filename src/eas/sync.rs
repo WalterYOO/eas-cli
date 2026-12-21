@@ -112,6 +112,289 @@ pub fn build_request(params: &SyncRequestParams<'_>) -> Result<Vec<u8>> {
     Ok(encode(&root)?)
 }
 
+/// Sync 变更操作类型（请求 `Commands` 与响应 `Responses` 共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationKind {
+    Change,
+    Delete,
+}
+
+impl MutationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Change => "Change",
+            Self::Delete => "Delete",
+        }
+    }
+}
+
+/// Sync 变更响应 `Responses/Change|Delete` 的逐项结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationItemResult {
+    pub kind: MutationKind,
+    pub server_id: String,
+    pub status: u8,
+}
+
+/// Sync 变更（标记已读/未读、删除）响应解析结果。
+///
+/// 结构：`Sync/Collections/Collection{SyncKey, CollectionId, Status, Responses{...}}`。
+/// 顶层 `Status`（若存在）与 `Collection/Status` 分别保留并都必须为 1；
+/// `SyncKey` 必须非空（成功后由上层持久化）。逐项 `Responses` 的 Status 保留给上层校验。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MutationResponse {
+    /// 生效状态（解析成功时恒为 1；保留该字段便于调用方统一判断）。
+    pub status: u8,
+    /// 顶层 `Sync/Status`（响应中未出现时为 None）。
+    pub top_level_status: Option<u8>,
+    /// `Collection/Status`（成功变更响应必须存在且为 1）。
+    pub collection_status: Option<u8>,
+    /// 响应中的新 SyncKey（必须非空）。
+    pub sync_key: String,
+    /// `Responses` 中逐项结果（缺失 `Responses` 时为空）。
+    pub item_results: Vec<MutationItemResult>,
+}
+
+impl MutationResponse {
+    /// 明确校验整体状态：顶层 `Status`（若存在）必须 == 1，
+    /// `Collection/Status` 必须存在且 == 1；否则返回可读 [`Error::Protocol`]。
+    pub fn validate_overall_status(&self) -> Result<()> {
+        if let Some(code) = self.top_level_status {
+            if code != status::STATUS_SUCCESS as u8 {
+                return Err(status::status_error("Sync", code as u16));
+            }
+        }
+        match self.collection_status {
+            Some(code) if code == status::STATUS_SUCCESS as u8 => Ok(()),
+            Some(code) => Err(status::status_error("Sync", code as u16)),
+            None => Err(Error::Protocol(
+                "Sync mutation response missing Collection Status".to_string(),
+            )),
+        }
+    }
+}
+
+fn ensure_non_empty(field: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        Err(Error::InvalidInput(format!("{field} must not be empty")))
+    } else {
+        Ok(())
+    }
+}
+
+/// 构造 Sync 变更请求（标记已读/未读或删除）的 WBXML 字节。
+///
+/// `<Sync><Collections><Collection>` 子元素顺序：
+/// `SyncKey`、`CollectionId`、`DeletesAsMoves`（0=永久/不移动，1=删除进已删除）、
+/// `GetChanges`（固定 0，避免顺带返回其它变更）、`Commands`。
+/// 请求不带 `Options` / `BodyPreference`。
+fn build_mutation_request(
+    sync_key: &str,
+    collection_id: &str,
+    deletes_as_moves: bool,
+    command: WbxmlNode,
+) -> Result<Vec<u8>> {
+    ensure_non_empty("SyncKey", sync_key)?;
+    ensure_non_empty("CollectionId", collection_id)?;
+    let commands = WbxmlNode::with_children(PAGE_AIRSYNC, "Commands", vec![command]);
+    let collection = WbxmlNode::with_children(
+        PAGE_AIRSYNC,
+        "Collection",
+        vec![
+            WbxmlNode::text(PAGE_AIRSYNC, "SyncKey", sync_key),
+            WbxmlNode::text(PAGE_AIRSYNC, "CollectionId", collection_id),
+            WbxmlNode::text(
+                PAGE_AIRSYNC,
+                "DeletesAsMoves",
+                if deletes_as_moves { "1" } else { "0" },
+            ),
+            WbxmlNode::text(PAGE_AIRSYNC, "GetChanges", "0"),
+            commands,
+        ],
+    );
+    let root = WbxmlNode::with_children(
+        PAGE_AIRSYNC,
+        "Sync",
+        vec![WbxmlNode::with_children(
+            PAGE_AIRSYNC,
+            "Collections",
+            vec![collection],
+        )],
+    );
+    Ok(encode(&root)?)
+}
+
+/// 构造标记已读/未读请求：`Commands/Change{ServerId, ApplicationData{Email.Read=1/0}}`。
+///
+/// `deletes_as_moves` 用 0（仅改读状态，不移动/删除）。
+pub fn build_change_read_request(
+    sync_key: &str,
+    collection_id: &str,
+    server_id: &str,
+    read: bool,
+    deletes_as_moves: bool,
+) -> Result<Vec<u8>> {
+    ensure_non_empty("ServerId", server_id)?;
+    let application_data = WbxmlNode::with_children(
+        PAGE_AIRSYNC,
+        "ApplicationData",
+        vec![WbxmlNode::text(
+            PAGE_EMAIL,
+            "Read",
+            if read { "1" } else { "0" },
+        )],
+    );
+    let change = WbxmlNode::with_children(
+        PAGE_AIRSYNC,
+        "Change",
+        vec![
+            WbxmlNode::text(PAGE_AIRSYNC, "ServerId", server_id),
+            application_data,
+        ],
+    );
+    build_mutation_request(sync_key, collection_id, deletes_as_moves, change)
+}
+
+/// 构造删除请求：`Commands/Delete{ServerId}`。
+///
+/// `deletes_as_moves=true` 表示软删除（进已删除文件夹），`false` 表示永久删除。
+pub fn build_delete_request(
+    sync_key: &str,
+    collection_id: &str,
+    server_id: &str,
+    deletes_as_moves: bool,
+) -> Result<Vec<u8>> {
+    ensure_non_empty("ServerId", server_id)?;
+    let delete = WbxmlNode::with_children(
+        PAGE_AIRSYNC,
+        "Delete",
+        vec![WbxmlNode::text(PAGE_AIRSYNC, "ServerId", server_id)],
+    );
+    build_mutation_request(sync_key, collection_id, deletes_as_moves, delete)
+}
+
+fn parse_u8_status_node(node: Option<&WbxmlNode>, context: &str) -> Result<Option<u8>> {
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    let text = node.text_value().unwrap_or("").trim();
+    let code = text
+        .parse::<u8>()
+        .map_err(|_| Error::Protocol(format!("{context} has invalid Status value: {:?}", text)))?;
+    Ok(Some(code))
+}
+
+/// 解析 Sync 变更响应（标记已读/未读、删除）。
+///
+/// - 空 body / 非法 WBXML / 缺 `Sync` / 缺 `Collections/Collection` → 可读 [`Error::Protocol`]；
+/// - 明确校验整体状态：顶层 `Status`（若存在）必须 == 1，`Collection/Status` 必须存在且 == 1；
+/// - 成功响应必须含非空 `SyncKey`（优先 Collection 内，缺失回退顶层），否则 [`Error::Protocol`]；
+/// - 逐项 `Responses/Change|Delete` 解析为 [`MutationItemResult`]，缺失 `Responses` 时列表为空；
+///   逐项 `Status` 保留原始状态码，由上层校验。
+pub fn parse_mutation_response(bytes: &[u8]) -> Result<MutationResponse> {
+    if bytes.is_empty() {
+        return Err(Error::Protocol(
+            "Sync mutation response is empty".to_string(),
+        ));
+    }
+    let nodes = decode(bytes)
+        .map_err(|err| Error::Protocol(format!("invalid Sync WBXML mutation response: {err}")))?;
+    let root = nodes
+        .iter()
+        .find(|node| node.page == PAGE_AIRSYNC && node.name == Some("Sync"))
+        .ok_or_else(|| {
+            Error::Protocol("Sync mutation response missing Sync element".to_string())
+        })?;
+
+    let top_status = parse_u8_status_node(
+        root.child_named(PAGE_AIRSYNC, "Status"),
+        "Sync mutation response",
+    )?;
+    let top_sync_key = child_text(root, PAGE_AIRSYNC, "SyncKey").map(str::to_string);
+
+    let collection = root
+        .child_named(PAGE_AIRSYNC, "Collections")
+        .and_then(|collections| {
+            collections
+                .children
+                .iter()
+                .find(|child| child.page == PAGE_AIRSYNC && child.name == Some("Collection"))
+        })
+        .ok_or_else(|| {
+            Error::Protocol(
+                "Sync mutation response missing Collections/Collection element".to_string(),
+            )
+        })?;
+
+    let collection_status = parse_u8_status_node(
+        collection.child_named(PAGE_AIRSYNC, "Status"),
+        "Sync mutation response Collection",
+    )?;
+    let collection_sync_key = child_text(collection, PAGE_AIRSYNC, "SyncKey").map(str::to_string);
+    let status = collection_status
+        .or(top_status)
+        .unwrap_or(status::STATUS_SUCCESS as u8);
+    let sync_key = collection_sync_key
+        .filter(|key| !key.trim().is_empty())
+        .or_else(|| top_sync_key.filter(|key| !key.trim().is_empty()))
+        .map(|key| key.trim().to_string());
+
+    let mut response = MutationResponse {
+        status,
+        top_level_status: top_status,
+        collection_status,
+        sync_key: String::new(),
+        item_results: Vec::new(),
+    };
+    response.validate_overall_status()?;
+    response.sync_key = sync_key.ok_or_else(|| {
+        Error::Protocol("Sync mutation response missing non-empty SyncKey".to_string())
+    })?;
+
+    let responses = collection
+        .child_named(PAGE_AIRSYNC, "Responses")
+        .or_else(|| root.child_named(PAGE_AIRSYNC, "Responses"));
+    if let Some(responses) = responses {
+        for child in &responses.children {
+            if child.page != PAGE_AIRSYNC {
+                continue;
+            }
+            let kind = match child.name {
+                Some("Change") => MutationKind::Change,
+                Some("Delete") => MutationKind::Delete,
+                _ => continue,
+            };
+            let server_id = child_text(child, PAGE_AIRSYNC, "ServerId")
+                .map(str::trim)
+                .unwrap_or("");
+            if server_id.is_empty() {
+                continue;
+            }
+            let status_text = child_text(child, PAGE_AIRSYNC, "Status").ok_or_else(|| {
+                Error::Protocol(format!(
+                    "Sync mutation response {} entry for ServerId {:?} missing Status",
+                    kind.as_str(),
+                    server_id
+                ))
+            })?;
+            let item_status: u8 = status_text.trim().parse().map_err(|_| {
+                Error::Protocol(format!(
+                    "Sync mutation response {} entry has invalid Status value: {:?}",
+                    kind.as_str(),
+                    status_text
+                ))
+            })?;
+            response.item_results.push(MutationItemResult {
+                kind,
+                server_id: server_id.to_string(),
+                status: item_status,
+            });
+        }
+    }
+
+    Ok(response)
+}
+
 /// 解析 Sync 响应字节。
 ///
 /// - 空 body → [`SyncResponse::empty`]（不当作 WBXML 错误）。
@@ -1106,5 +1389,442 @@ mod tests {
             vec!["bob@example.com"]
         );
         assert_eq!(parse_display_to("Bob; Carol"), vec!["Bob", "Carol"]);
+    }
+}
+
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+
+    fn change_read_request_golden(read_byte: u8) -> Vec<u8> {
+        vec![
+            0x03, 0x01, 0x6A, 0x00, // WBXML header
+            0x45, // Sync
+            0x5C, // Collections
+            0x4F, // Collection
+            0x4B, 0x03, b'1', b'0', b'1', 0x00, 0x01, // SyncKey "101"
+            0x52, 0x03, b'1', 0x00, 0x01, // CollectionId "1"
+            0x5E, 0x03, b'0', 0x00, 0x01, // DeletesAsMoves "0"
+            0x53, 0x03, b'0', 0x00, 0x01, // GetChanges "0"
+            0x56, // Commands
+            0x48, // Change
+            0x4D, 0x03, b'1', b':', b'a', b'b', b'c', 0x00, 0x01, // ServerId "1:abc"
+            0x5D, // ApplicationData
+            0x00, 0x02, // SWITCH_PAGE Email (2)
+            0x55, 0x03, read_byte, 0x00, 0x01, // Read "1"/"0"
+            0x01, // END ApplicationData
+            0x01, // END Change
+            0x01, // END Commands
+            0x01, // END Collection
+            0x01, // END Collections
+            0x01, // END Sync
+        ]
+    }
+
+    fn delete_request_golden(deletes_as_moves: u8) -> Vec<u8> {
+        vec![
+            0x03,
+            0x01,
+            0x6A,
+            0x00, // WBXML header
+            0x45, // Sync
+            0x5C, // Collections
+            0x4F, // Collection
+            0x4B,
+            0x03,
+            b'1',
+            b'0',
+            b'1',
+            0x00,
+            0x01, // SyncKey "101"
+            0x52,
+            0x03,
+            b'1',
+            0x00,
+            0x01, // CollectionId "1"
+            0x5E,
+            0x03,
+            deletes_as_moves,
+            0x00,
+            0x01, // DeletesAsMoves "1"/"0"
+            0x53,
+            0x03,
+            b'0',
+            0x00,
+            0x01, // GetChanges "0"
+            0x56, // Commands
+            0x49, // Delete
+            0x4D,
+            0x03,
+            b'1',
+            b':',
+            b'a',
+            b'b',
+            b'c',
+            0x00,
+            0x01, // ServerId "1:abc"
+            0x01, // END Delete
+            0x01, // END Commands
+            0x01, // END Collection
+            0x01, // END Collections
+            0x01, // END Sync
+        ]
+    }
+
+    // ---- 硬编码 WBXML 字节夹具（合成数据，非真实邮件） ----
+
+    /// `Sync/Collections/Collection{SyncKey="101", CollectionId="1", Status="1",
+    /// Responses{Change{ServerId="1:abc", Status="1"}, Delete{ServerId="1:old", Status="1"}}}`。
+    const RESPONSE_CHANGE_DELETE_SUCCESS: &[u8] = &[
+        0x03, 0x01, 0x6A, 0x00, // header
+        0x45, // Sync
+        0x5C, // Collections
+        0x4F, // Collection
+        0x4B, 0x03, b'1', b'0', b'1', 0x00, 0x01, // SyncKey "101"
+        0x52, 0x03, b'1', 0x00, 0x01, // CollectionId "1"
+        0x4E, 0x03, b'1', 0x00, 0x01, // Status "1"
+        0x46, // Responses
+        0x48, // Change
+        0x4D, 0x03, b'1', b':', b'a', b'b', b'c', 0x00, 0x01, // ServerId "1:abc"
+        0x4E, 0x03, b'1', 0x00, 0x01, // Status "1"
+        0x01, // END Change
+        0x49, // Delete
+        0x4D, 0x03, b'1', b':', b'o', b'l', b'd', 0x00, 0x01, // ServerId "1:old"
+        0x4E, 0x03, b'1', 0x00, 0x01, // Status "1"
+        0x01, // END Delete
+        0x01, // END Responses
+        0x01, // END Collection
+        0x01, // END Collections
+        0x01, // END Sync
+    ];
+
+    /// 整体 Status=1，但 Change 逐项 Status="2"。
+    const RESPONSE_ITEM_STATUS_ERROR: &[u8] = &[
+        0x03, 0x01, 0x6A, 0x00, // header
+        0x45, // Sync
+        0x5C, // Collections
+        0x4F, // Collection
+        0x4B, 0x03, b'1', b'0', b'1', 0x00, 0x01, // SyncKey "101"
+        0x52, 0x03, b'1', 0x00, 0x01, // CollectionId "1"
+        0x4E, 0x03, b'1', 0x00, 0x01, // Status "1"
+        0x46, // Responses
+        0x48, // Change
+        0x4D, 0x03, b'1', b':', b'a', b'b', b'c', 0x00, 0x01, // ServerId "1:abc"
+        0x4E, 0x03, b'2', 0x00, 0x01, // Status "2"
+        0x01, // END Change
+        0x01, // END Responses
+        0x01, // END Collection
+        0x01, // END Collections
+        0x01, // END Sync
+    ];
+
+    /// Collection/Status="2"。
+    const RESPONSE_COLLECTION_STATUS_ERROR: &[u8] = &[
+        0x03, 0x01, 0x6A, 0x00, // header
+        0x45, // Sync
+        0x5C, // Collections
+        0x4F, // Collection
+        0x4B, 0x03, b'1', b'0', b'1', 0x00, 0x01, // SyncKey "101"
+        0x52, 0x03, b'1', 0x00, 0x01, // CollectionId "1"
+        0x4E, 0x03, b'2', 0x00, 0x01, // Status "2"
+        0x01, // END Collection
+        0x01, // END Collections
+        0x01, // END Sync
+    ];
+
+    /// 顶层 `Sync/Status="5"`，Collection 内无 Status。
+    const RESPONSE_TOP_LEVEL_STATUS_ERROR: &[u8] = &[
+        0x03, 0x01, 0x6A, 0x00, // header
+        0x45, // Sync
+        0x4E, 0x03, b'5', 0x00, 0x01, // Status "5"
+        0x5C, // Collections
+        0x4F, // Collection
+        0x4B, 0x03, b'1', b'0', b'1', 0x00, 0x01, // SyncKey "101"
+        0x52, 0x03, b'1', 0x00, 0x01, // CollectionId "1"
+        0x01, // END Collection
+        0x01, // END Collections
+        0x01, // END Sync
+    ];
+
+    /// 无 Responses（SyncKey=101，Collection Status=1）。
+    const RESPONSE_NO_RESPONSES: &[u8] = &[
+        0x03, 0x01, 0x6A, 0x00, // header
+        0x45, // Sync
+        0x5C, // Collections
+        0x4F, // Collection
+        0x4B, 0x03, b'1', b'0', b'1', 0x00, 0x01, // SyncKey "101"
+        0x52, 0x03, b'1', 0x00, 0x01, // CollectionId "1"
+        0x4E, 0x03, b'1', 0x00, 0x01, // Status "1"
+        0x01, // END Collection
+        0x01, // END Collections
+        0x01, // END Sync
+    ];
+
+    /// 只有 Sync/Status，缺 Collections/Collection。
+    const RESPONSE_MISSING_COLLECTION: &[u8] = &[
+        0x03, 0x01, 0x6A, 0x00, // header
+        0x45, // Sync
+        0x4E, 0x03, b'1', 0x00, 0x01, // Status "1"
+        0x01, // END Sync
+    ];
+
+    #[test]
+    fn build_change_read_request_matches_golden_bytes() {
+        assert_eq!(
+            build_change_read_request("101", "1", "1:abc", true, false).expect("build mark read"),
+            change_read_request_golden(b'1')
+        );
+        assert_eq!(
+            build_change_read_request("101", "1", "1:abc", false, false)
+                .expect("build mark unread"),
+            change_read_request_golden(b'0')
+        );
+        // DeletesAsMoves=1 时字段文本随之变化，其余结构一致。
+        let expected = {
+            let mut bytes = change_read_request_golden(b'1');
+            // DeletesAsMoves 元素（0x5E）后的 STR_I 文本位于偏移 21。
+            assert_eq!(bytes[19], 0x5E);
+            assert_eq!(bytes[21], b'0');
+            bytes[21] = b'1';
+            bytes
+        };
+        assert_eq!(
+            build_change_read_request("101", "1", "1:abc", true, true).expect("build with moves"),
+            expected
+        );
+    }
+
+    #[test]
+    fn build_delete_request_matches_golden_bytes() {
+        assert_eq!(
+            build_delete_request("101", "1", "1:abc", true).expect("build soft delete"),
+            delete_request_golden(b'1')
+        );
+        assert_eq!(
+            build_delete_request("101", "1", "1:abc", false).expect("build permanent delete"),
+            delete_request_golden(b'0')
+        );
+    }
+
+    #[test]
+    fn mutation_requests_validate_required_fields() {
+        let err = build_change_read_request("", "1", "1:abc", true, false).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = build_change_read_request("   ", "1", "1:abc", true, false).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = build_change_read_request("101", "1", "", true, false).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = build_change_read_request("101", "1", "  ", true, false).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = build_change_read_request("101", "", "1:abc", true, false).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+
+        let err = build_delete_request("", "1", "1:abc", true).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = build_delete_request("101", "1", " ", true).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    fn mutation_raw(
+        top_status: Option<&str>,
+        collection_sync_key: Option<&str>,
+        collection_status: Option<&str>,
+        items: Vec<WbxmlNode>,
+    ) -> Vec<u8> {
+        let mut collection_children = Vec::new();
+        if let Some(key) = collection_sync_key {
+            collection_children.push(WbxmlNode::text(PAGE_AIRSYNC, "SyncKey", key));
+        }
+        collection_children.push(WbxmlNode::text(PAGE_AIRSYNC, "CollectionId", "1"));
+        if let Some(status) = collection_status {
+            collection_children.push(WbxmlNode::text(PAGE_AIRSYNC, "Status", status));
+        }
+        if !items.is_empty() {
+            collection_children.push(WbxmlNode::with_children(PAGE_AIRSYNC, "Responses", items));
+        }
+        let mut root_children = Vec::new();
+        if let Some(status) = top_status {
+            root_children.push(WbxmlNode::text(PAGE_AIRSYNC, "Status", status));
+        }
+        root_children.push(WbxmlNode::with_children(
+            PAGE_AIRSYNC,
+            "Collections",
+            vec![WbxmlNode::with_children(
+                PAGE_AIRSYNC,
+                "Collection",
+                collection_children,
+            )],
+        ));
+        encode(&WbxmlNode::with_children(
+            PAGE_AIRSYNC,
+            "Sync",
+            root_children,
+        ))
+        .expect("encode Sync response")
+    }
+
+    fn response_item(kind: &'static str, server_id: &str, status: &str) -> WbxmlNode {
+        WbxmlNode::with_children(
+            PAGE_AIRSYNC,
+            kind,
+            vec![
+                WbxmlNode::text(PAGE_AIRSYNC, "ServerId", server_id),
+                WbxmlNode::text(PAGE_AIRSYNC, "Status", status),
+            ],
+        )
+    }
+
+    #[test]
+    fn parse_mutation_response_success_fixture() {
+        let response = parse_mutation_response(RESPONSE_CHANGE_DELETE_SUCCESS)
+            .expect("parse mutation success fixture");
+        assert_eq!(response.status, 1);
+        assert_eq!(response.top_level_status, None);
+        assert_eq!(response.collection_status, Some(1));
+        assert_eq!(response.sync_key, "101");
+        assert_eq!(
+            response.item_results,
+            vec![
+                MutationItemResult {
+                    kind: MutationKind::Change,
+                    server_id: "1:abc".to_string(),
+                    status: 1,
+                },
+                MutationItemResult {
+                    kind: MutationKind::Delete,
+                    server_id: "1:old".to_string(),
+                    status: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_mutation_response_preserves_item_status_errors() {
+        let response =
+            parse_mutation_response(RESPONSE_ITEM_STATUS_ERROR).expect("parse item error fixture");
+        assert_eq!(response.status, 1);
+        assert_eq!(response.sync_key, "101");
+        assert_eq!(response.item_results.len(), 1);
+        assert_eq!(response.item_results[0].kind, MutationKind::Change);
+        assert_eq!(response.item_results[0].server_id, "1:abc");
+        assert_eq!(response.item_results[0].status, 2);
+    }
+
+    #[test]
+    fn parse_mutation_response_rejects_overall_status_errors() {
+        let err = parse_mutation_response(RESPONSE_COLLECTION_STATUS_ERROR)
+            .expect_err("collection status 2 must fail");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("Status=2"), "{err}");
+
+        let err = parse_mutation_response(RESPONSE_TOP_LEVEL_STATUS_ERROR)
+            .expect_err("top-level status 5 must fail");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("Status=5"), "{err}");
+    }
+
+    #[test]
+    fn parse_mutation_response_checks_top_and_collection_status_explicitly() {
+        // 顶层缺失 + Collection=1 成功。
+        let raw = mutation_raw(None, Some("101"), Some("1"), vec![]);
+        let response = parse_mutation_response(&raw).expect("missing top-level status is fine");
+        assert_eq!(response.status, 1);
+        assert_eq!(response.top_level_status, None);
+        assert_eq!(response.collection_status, Some(1));
+        assert_eq!(response.sync_key, "101");
+
+        // 顶层 Status=2 + Collection Status=1：不得被 Collection 的 1 吞掉。
+        let raw = mutation_raw(
+            Some("2"),
+            Some("101"),
+            Some("1"),
+            vec![response_item("Change", "1:abc", "1")],
+        );
+        let err = parse_mutation_response(&raw).expect_err("top-level status 2 must fail");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("Status=2"), "{err}");
+
+        // 顶层 Status=1 + Collection Status=2：Collection 失败必须报错。
+        let raw = mutation_raw(
+            Some("1"),
+            Some("101"),
+            Some("2"),
+            vec![response_item("Change", "1:abc", "1")],
+        );
+        let err = parse_mutation_response(&raw).expect_err("collection status 2 must fail");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("Status=2"), "{err}");
+
+        // Collection Status 缺失也视为失败。
+        let raw = mutation_raw(Some("1"), Some("101"), None, vec![]);
+        let err = parse_mutation_response(&raw).expect_err("missing collection status must fail");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("missing Collection Status"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parse_mutation_response_requires_non_empty_sync_key() {
+        let raw = mutation_raw(None, None, Some("1"), vec![]);
+        let err = parse_mutation_response(&raw).expect_err("missing SyncKey must fail");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("SyncKey"), "{err}");
+
+        let raw = mutation_raw(None, Some(""), Some("1"), vec![]);
+        let err = parse_mutation_response(&raw).expect_err("empty SyncKey must fail");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("SyncKey"), "{err}");
+
+        let raw = mutation_raw(None, Some("   "), Some("1"), vec![]);
+        let err = parse_mutation_response(&raw).expect_err("blank SyncKey must fail");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("SyncKey"), "{err}");
+    }
+
+    #[test]
+    fn parse_mutation_response_allows_missing_responses() {
+        let response =
+            parse_mutation_response(RESPONSE_NO_RESPONSES).expect("parse without responses");
+        assert_eq!(response.status, 1);
+        assert_eq!(response.sync_key, "101");
+        assert!(response.item_results.is_empty());
+    }
+
+    #[test]
+    fn parse_mutation_response_rejects_empty_invalid_and_missing_collection() {
+        let err = parse_mutation_response(&[]).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("empty"));
+
+        let err = parse_mutation_response(b"not wbxml").unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("WBXML"));
+
+        let err = parse_mutation_response(&RESPONSE_CHANGE_DELETE_SUCCESS[..12]).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+
+        let err = parse_mutation_response(RESPONSE_MISSING_COLLECTION).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("Collection"));
+    }
+
+    #[test]
+    fn parse_mutation_response_rejects_missing_sync_root() {
+        let root = WbxmlNode::with_children(
+            crate::wbxml::tokens::PAGE_FOLDER_HIERARCHY,
+            "FolderSync",
+            vec![WbxmlNode::text(
+                crate::wbxml::tokens::PAGE_FOLDER_HIERARCHY,
+                "Status",
+                "1",
+            )],
+        );
+        let raw = encode(&root).expect("encode non-Sync response");
+        let err = parse_mutation_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("Sync element"));
     }
 }
