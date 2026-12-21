@@ -12,7 +12,7 @@
 |---|---|---|---|
 | P0 | 协议 spike（Python） | ✅ 已完成 2026-12-21 | FolderSync / Sync / ItemOperations / SendMail 全部通 |
 | P1 | 工程骨架 + WBXML codec | ✅ 已完成 2026-12-22 | `cargo test` 用 spike 夹具解码通过 + 编码字节比对 |
-| P2 | HTTP transport + FolderSync | 待开始 | `eas-cli folders` 列出 7 个文件夹 |
+| P2 | HTTP transport + FolderSync | ✅ 已完成 2026-12-22 | `eas-cli folders` 列出 7 个文件夹 |
 | P3 | Sync + 本地库 + `list`/`read` | 待开始 | `sync` 同步 Inbox 200 封左右；`list` / `read` 正常显示 |
 | P4 | 附件（列表 + 下载） | 待开始 | 下载附件字节数与服务器一致、PKCS7 魔数正确 |
 | P5 | 发信（raw MIME + 附件） | 待开始 | `send` 给自己发信，Inbox 同步可见 |
@@ -73,13 +73,15 @@
 **目标**：CLI 能跑通「配置 → OPTIONS → FolderSync → 打印文件夹」。
 
 任务：
-- [ ] `config.rs`：读写 `~/.config/eas-cli/config.toml`（email/server/device_id/device_type/sync 参数）；首次生成 device_id
-- [ ] `keychain.rs`：读密码（`EAS_PASSWORD` env → Keychain）；`login` 时写入 Keychain（密码输入不回显，或 `--password-stdin`）
-- [ ] `eas/transport.rs`：POST（query 参数、headers、Basic auth、超时、幂等重试）；OPTIONS
-- [ ] `eas/status.rs`：Status 码枚举 + 可读错误（先覆盖 1 与常见错误，未知原样打印）
-- [ ] `eas/folder_sync.rs`：编码请求 + 解析响应 → `Vec<Folder>`
-- [ ] `cli.rs`：`login` / `whoami` / `folders` 子命令（含 `--json`）
-- [ ] 错误信息脱敏（不打印 Authorization）
+- [x] `config.rs`：读写 `~/.config/eas-cli/config.toml`（email/server/device_id/device_type/sync 参数）；首次生成 device_id
+- [x] `keychain.rs`：读密码（`EAS_PASSWORD` env → Keychain）；`login` 时写入 Keychain（密码输入不回显，或 `--password-stdin`）
+- [x] `eas/transport.rs`：POST（query 参数、headers、Basic auth、超时、幂等重试）；OPTIONS
+- [x] `eas/status.rs`：Status 码枚举 + 可读错误（先覆盖 1 与常见错误，未知原样打印）
+- [x] `eas/folder_sync.rs`：编码请求 + 解析响应 → `Vec<Folder>`
+- [x] `cli.rs`：`login` / `whoami` / `folders` 子命令（含 `--json`）
+- [x] 错误信息脱敏（不打印 Authorization）
+
+**验收记录（2026-12-22，主控实测）**：`login`（stdin 传密码，写 Keychain+config）、`whoami`、`folders`（7 行）、`folders --json | jq` 均通过；ureq 2 默认 webpki-roots 即可验证公司网关证书链（无需 native-certs）。独立审查两轮（无 blocker/should-fix）。
 
 **验收**：
 ```
