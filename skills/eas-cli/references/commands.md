@@ -47,8 +47,8 @@
     必须使用 `EAS_PASSWORD`；
   - 错误文案中的凭据库名称：非 Windows 为 `Keychain`（含 Linux 占位后端），Windows 为
     `Windows Credential Manager`。
-  `security cms` 只用于非 Windows 未配置 pfx 时的 S/MIME 收信（仅 macOS 可用；Linux 需配置
-  `[smime] pfx_path`），不是登录凭据存储。
+  `security cms` 只用于 macOS 未配置 pfx 时的 S/MIME 收信（Linux 没有该命令，未配置 pfx 时会
+  尝试 `security cms` 并失败，需显式配置 `[smime] pfx_path` + OpenSSL），不是登录凭据存储。
 - **账号与 DB 共用**：同一数据目录下所有账号共用同一个 `eas.db`；`--config PATH` 只切换配置/账号，
   不隔离 DB。`--id`（本地数字 message id 优先，否则当前账号内 ServerId 唯一前缀）在**当前账号范围**
   解析且忽略 `-f`；其他账号的消息视为未找到。使用前用当前账号的 `list --json`/`search --json`/
@@ -172,16 +172,20 @@
     同时强制刷新纯文本与 HTML。`html_state == full` 且非 `--fetch` 时不 Fetch、不取凭据。已知加密
     邮件在需要 Fetch 且自动（非 `--fetch`）时跳过 HTML Fetch，保留 HTML 状态并写
     **`html_fetch_warning`**（不是普通 `fetch_warning`）；`--fetch` 会强制请求。
-  - Fetch 失败/截断/空 Data：保留本地内容并在 stderr 打 `eas-cli: warning: ...`，不失败（退出 0）；
-    截断内容只标记 `partial`。
+  - Fetch 失败（网络、协议/解析，以及 Fetch 期间 HTTP 401/403 映射的 `Error::Auth`）/截断/空 Data：
+    不论本地有无内容都不失败（退出 0），在 stderr 打 `eas-cli: warning: ...`（JSON 为 `fetch_warning` /
+    `html_fetch_warning`）；保留本地已有内容，本地无内容时可能展示空正文或回退到本地 HTML。截断
+    内容只标记 `partial`。`--fetch` 强制 Fetch 与自动 Fetch 走同一降级逻辑。
 - 凭据与离线条件（两条独立路径，**正文阶段先执行**）：
-  1. 正文/HTML 阶段：仅在需要 Fetch 时解析密码并联网；Auth 失败但本地已有内容（非空 `body_text`、
-     已缓存 `body_html` 或本地可读 S/MIME 附件）时降级为 warning 并展示本地内容（退出 0）。若本地
-     无任何内容且取不到凭据等，正文阶段直接报错（例如退出 3），**不会进入 S/MIME 附件处理**。
+  1. 正文/HTML 阶段：仅在需要 Fetch 时解析密码并联网；凭据解析阶段 `Error::Auth` 失败（不是 Fetch
+     期间 HTTP 401/403）时，本地有可展示内容（非空 `body_text`、已缓存 `body_html` 或本地可读
+     S/MIME 附件）则降级为 warning 并展示本地内容（退出 0）；本地无任何可展示内容时正文阶段直接
+     报错（退出 3），**不会进入 S/MIME 附件处理**。Fetch 期间 HTTP 401/403 已按上面的 Fetch 失败
+     降级为 warning + 退出 0（不是一般命令的退出 3）。
   2. S/MIME 附件：只有正文阶段通过后才处理。检测到 `smime.p7m`/`smime.p7s`（或消息 `smime` 字段）
      时，若本地 `local_path` 可读则不解析凭据、不联网；否则即使正文与 HTML 都已 `full`，也会解析
-     凭据并尝试 ItemOperations Fetch 附件。此阶段失败（凭据解析、Fetch 或身份复查错误）降级为
-     `smime.status=unverified` 并带 `smime.error`，退出 0。
+     凭据并尝试 ItemOperations Fetch 附件。此阶段失败（凭据解析、Fetch——含 Fetch 期间 401/403——
+     或身份复查错误）降级为 `smime.status=unverified` 并带 `smime.error`，退出 0。
   因此不能仅凭 `body_state=full`/`html_state=full` 断定 `read` 完全离线；严格离线用
   `show`/`list`/`search`/`attachments`，或用 `read` 前确认正文/HTML 与 S/MIME 附件都已本地缓存。
 - 身份复查：正文 Fetch 前后、S/MIME 附件本地读取/Fetch 前后会按完整消息/附件身份复查；消息删除、
@@ -288,7 +292,8 @@
 [--sign] [--encrypt] [--pfx PATH] [--pfx-password-stdin]`
 
 - 参数规则：`--subject` 必填；`--body` 与 `--body-file` 二选一且必填（clap 组，缺失/同给退出 2）；
-  `--body-file -` 读 stdin，且不能与 `--pfx-password-stdin` 同用（退出 1）。收件人
+  `--body-file -` 读 stdin，且不能与 `--pfx-password-stdin` 同用（`invalid input`，
+  退出 1，不是 clap 退出 2）。收件人
   `--to`/`--cc`/`--bcc` 可重复、可用逗号分隔；三者合计至少一个（MIME 校验，退出 1）。地址不得含
   空白/控制字符/`<>,`，须形如 `local@domain`。主题/附件名不能含 CR/LF/NUL 等控制字符。
 - 正文：默认 `text/plain; charset=utf-8`；`--html` 为 `text/html; charset=utf-8`。有 `--attach`
@@ -318,7 +323,8 @@
 
 ## mark / move / delete
 
-三者都先做本地校验（目标/文件夹/本地 SyncKey/请求编码），再取凭据联网；网络请求均为非幂等、不重试。
+三者都先做各自所需的本地校验（目标/文件夹；`mark`/`delete` 还需本地 SyncKey；请求编码），再取
+凭据联网；网络请求均为非幂等、不重试。
 `--id` 在当前账号范围解析本地 message id / ServerId 唯一前缀且忽略 `-f`，其他账号消息视为未找到；
 同数据目录共享 DB、`--config` 不隔离，变更前仍用当前账号 `list`/`search`/`show` 核对目标归属。
 本地状态变化与失败分类：

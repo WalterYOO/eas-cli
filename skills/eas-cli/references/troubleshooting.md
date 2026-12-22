@@ -24,14 +24,20 @@
 
 | 码 | 含义 | 常见原因 | agent 处理 |
 | --- | --- | --- | --- |
-| 0 | 成功 | 含部分降级（Fetch 失败但有本地内容；正文阶段通过后 S/MIME 附件失败——含此阶段身份复查错误——返回 `unverified` + `error`；`--once` 无变化） | 继续；检查 JSON 中 warning/error/`smime` |
-| 1 | 一般/配置/输入/数据库/I/O 错误 | 未登录、配置缺失、非法 target、本地无数据、缺 SyncKey、身份复查失败（目标解析/正文阶段、`download`）、heartbeat 越界、无收件人、缺证书 | 修正输入/先 `login`/先 `sync`；不要盲目重试 |
-| 2 | 用法错误（clap） | 未知子命令、缺必填参数、冲突参数（`-f`+`--all`、`--body`+`--body-file`、`--pfx-password-stdin`+`--body-file -`）、空 search query | 读 stderr 与 `--help` 修正命令 |
-| 3 | 认证失败 | `EAS_PASSWORD` 未设且系统凭据库无凭据或读取失败（macOS Keychain / Windows Credential Manager；Linux/其他非 Windows 非 macOS 无可用系统凭据库，需 `EAS_PASSWORD`）、HTTP 401/403 | 提示用户 `login` 或检查 `EAS_PASSWORD`；不要打印密码 |
+| 0 | 成功 | 含部分降级（正文/HTML Fetch 失败——含 Fetch 期间 HTTP 401/403，无论本地有无内容——或凭据解析 Auth 失败但本地有可展示内容：warning + 退出 0；正文阶段通过后 S/MIME 附件失败——含凭据解析、Fetch（含 Fetch 期间 401/403）与身份复查错误——返回 `unverified` + `error`；`--once` 无变化） | 继续；检查 JSON 中 warning/error/`smime` |
+| 1 | 一般/配置/输入/数据库/I/O 错误 | 未登录、配置缺失、非法 target、本地无数据、缺 SyncKey、身份复查失败（目标解析/正文阶段、`download`）、heartbeat 越界、无收件人、缺证书、`--pfx-password-stdin` 与 `--body-file -` 同用（`invalid input`） | 修正输入/先 `login`/先 `sync`；不要盲目重试 |
+| 2 | 用法错误（clap） | 未知子命令、缺必填参数、冲突参数（`-f`+`--all`、`--body`+`--body-file`）、空 search query | 读 stderr 与 `--help` 修正命令 |
+| 3 | 认证失败 | `EAS_PASSWORD` 未设且系统凭据库无凭据或读取失败（macOS Keychain / Windows Credential Manager；Linux/其他非 Windows 非 macOS 无可用系统凭据库，需 `EAS_PASSWORD`）、HTTP 401/403（`read`/`smime show` 正文 Fetch 期间除外，见下） | 提示用户 `login` 或检查 `EAS_PASSWORD`；不要打印密码 |
 | 4 | 网络错误 | 连接失败、超时重试耗尽（幂等命令最多 4 次尝试） | 检查网络后重试；`send`/状态变更非幂等不会自动重试；`watch` 循环对 Ping 网络错误会退避重试 |
 | 5 | 协议/服务器错误 | HTTP 4xx 非 401/403、5xx、3xx 重定向、WBXML/Status 错误、响应校验失败、Ping 5xx/非法心跳 | 读具体 Status；不要立即重试非幂等命令 |
 | 130/143 | 信号中断（Unix） | SIGINT（130）/SIGTERM（143）：`watch`、交互登录等 | 视为被用户中断 |
 | 130 | 信号中断（Windows） | Ctrl-C / Ctrl-Break；Windows 无 SIGTERM | 视为被用户中断；交互登录会先恢复终端回显 |
+
+- 退出码 3 的例外：`read`/`smime show` 正文/HTML Fetch 期间的 HTTP 401/403 被 Fetch 捕获并降级为
+  warning + 退出 0（`fetch_warning`/`html_fetch_warning`）；S/MIME 附件阶段的凭据解析/Fetch 失败
+  （含 Fetch 期间 401/403）在正文阶段通过后降级为 `smime.status=unverified` + `error`、退出 0；
+  凭据解析阶段的 Auth 失败在本地有可展示内容时 warning + 退出 0，本地无可展示内容时仍退出 3。
+  一般命令的 HTTP 401/403 仍退出 3。
 
 ## 常见报错对照
 
@@ -65,10 +71,12 @@
 ### 本地缓存与目标解析
 
 - `configuration error: no local mailbox data for <email>; run \`eas-cli sync\` first`
-  - `list`/`search`/`read`/`show`/`attachments`/`download`/`mark`/`move`/`delete` 等找不到本地账号数据。
-  - 这些本地命令仅访问本地数据、不发网络请求；但空 `HOME` 下 `list`/`search`/`show`/`attachments`
-    会先创建 SQLite 数据库（打开 DB 也可能初始化/迁移 schema），再因无当前账号数据退出 1。
-    `whoami`/`version` 不依赖 DB。
+  - `list`/`search`/`read`/`show`/`attachments`/`download`/`mark`/`move`/`delete` 等找不到本地账号
+    数据时都会在进入网络阶段前因 `configuration error` 退出 1；本地数据缺失只是提前失败，不改变
+    命令本身是否联网（`download`/`mark`/`move`/`delete` 等仍是联网命令）。
+  - 真正完全不联网的只有 `list`/`search`/`show`/`attachments`（`read` 可在满足条件时纯本地）；
+    空 `HOME` 下这四个本地命令会先创建 SQLite 数据库（打开 DB 也可能初始化/迁移 schema），再因
+    无当前账号数据退出 1。`whoami`/`version` 不依赖 DB。
 - `configuration error: no local SyncKey for folder "<name>" (server_id <id>); run \`eas-cli sync\` first`
   - `mark`/`delete` 需要源文件夹的本地 SyncKey；先对该文件夹 `sync`。
 - `configuration error: folder not found: <query>; available folders: ... (run \`eas-cli sync\` to
@@ -148,6 +156,7 @@
 - `invalid input: at least one recipient (to/cc/bcc) is required`（退出 1）
 - `invalid input: failed to read body file <path>: ...` / `failed to read attachment <path>: ...`
 - `invalid input: --pfx-password-stdin cannot be combined with --body-file - (both read stdin)`
+  （退出 1，`invalid input`，不是 clap 退出 2）
 - `invalid input: missing or invalid S/MIME certificate(s): ...`（退出 1，不发送、不降级明文）。
   隐藏 Bcc 地址已替换为 `[redacted]`（含可见收件人原因与 GAL 直接错误）；可见收件人地址/原因
   仍可能显示。
@@ -197,14 +206,20 @@
   再强制取 HTML。已知 S/MIME 加密邮件的自动路径（非 `--fetch`）跳过相应 Fetch：默认路径写
   `fetch_warning`（或 `html_fetch_warning` 若 HTML 阶段），`--html` 自动路径写
   `html_fetch_warning`（不是普通 `fetch_warning`）。
-- Fetch 网络/协议失败或凭据 Auth 失败（但本地已有正文/HTML/本地可读 S/MIME 附件等本地内容）：
-  stderr 出现 `eas-cli: warning: ...`，命令仍退出 0 并展示本地内容（JSON 中 `fetch_warning` /
-  `html_fetch_warning`）。凭据解析失败（Auth）且本地**无**可展示内容时返回错误（退出 3）。
-- **S/MIME 阶段在正文阶段之后**：`read`/`smime show` 先执行正文 Fetch；若正文阶段就返回错误
-  （例如无本地内容又无凭据，退出 3），不会进入 S/MIME 附件降级。只有正文阶段通过后，S/MIME 附件
-  Fetch/凭据失败才会降级为 `smime.status=unverified` + `smime.error`、退出 0。本地已有可读
-  `smime.p7m`/`p7s` 时不解析凭据、不联网。严格离线只用 `show`/`list`/`search`/`attachments`（或确认
-  本地已有可读 S/MIME 附件时用 `smime show`）。
+- 正文/HTML Fetch 失败（网络、协议/解析，以及 Fetch 期间 HTTP 401/403 映射的 `Error::Auth`）：
+  不论本地有无内容，都只在 stderr 写 `eas-cli: warning: ...` 并退出 0，JSON 中为 `fetch_warning` /
+  `html_fetch_warning`；本地无内容时可能展示空正文或回退到已缓存 HTML。`--fetch` 强制 Fetch 与自动
+  Fetch 走同一降级逻辑。这不是一般命令的 HTTP 401/403 → 退出 3。
+- 凭据解析阶段 Auth 失败（解析密码/系统凭据库）：本地有可展示内容（非空正文、已缓存 HTML 或本地
+  可读 S/MIME 附件）时降级为 warning + 退出 0 并展示本地内容；本地**无**任何可展示内容时返回错误
+  （退出 3）。
+- **S/MIME 阶段在正文阶段之后**：`read`/`smime show` 先执行正文 Fetch；若正文阶段直接返回错误
+  （例如凭据解析 Auth 失败且无本地可展示内容，退出 3；或目标解析/正文阶段身份复查失败，退出 1），
+  不会进入 S/MIME 附件降级。只有正文阶段通过后，S/MIME 附件的凭据解析失败、Fetch 失败（含 Fetch
+  期间 HTTP 401/403）或身份复查错误才会降级为 `smime.status=unverified` + `smime.error`、退出 0。
+  S/MIME 附件本地已有可读 `smime.p7m`/`p7s` 时不解析凭据、不联网。严格离线只用
+  `show`/`list`/`search`/`attachments`（或确认正文/HTML 无需 Fetch 且本地已有可读 S/MIME 附件时用
+  `smime show`）。
 - `... fetched body ... is truncated ... keeping partial content`：`truncated=true`，正文标记
   `partial`，不会标记 `full`，保留本地已有内容。
 - `... is S/MIME encrypted; skipping body fetch ...` / `skipping HTML body fetch ...`：自动路径不请求
@@ -285,8 +300,9 @@
   Linux/其他非 Windows 非 macOS 无可用系统凭据库（占位后端读取固定失败、写入报仅 macOS 可用），必须用
   `EAS_PASSWORD`；官方完整支持平台为 macOS/Windows，Linux 仅有限路径可用（`EAS_PASSWORD` + 显式
   `[smime] pfx_path` + OpenSSL）。
-  `EAS_PASSWORD` 为空串视为未设置；不要把它当长期存储。`security cms` 仅用于非 Windows 未配置 pfx 时的
-  S/MIME 收信（实际仅 macOS 可用），与登录凭据路径无关。不要在命令行拼接密码或内联设置 pfx 密码环境变量。
+  `EAS_PASSWORD` 为空串视为未设置；不要把它当长期存储。`security cms` 仅用于 macOS 未配置 pfx 时的
+  S/MIME 收信（Linux 未配置 pfx 时会尝试执行 `security cms` 并失败，需显式配置 `pfx_path` + OpenSSL），
+  与登录凭据路径无关。不要在命令行拼接密码或内联设置 pfx 密码环境变量。
 - **状态变更失败**：网络超时/响应校验失败等不确定情况不要盲目重试；服务器成功但本地更新失败时
   SyncKey/服务器状态可能已变，先 `sync`/核对（详见上文“状态变更失败与结果不确定”）。
 - **输出通道例外**：clap 退出 2 是 `error:` 格式（`Usage:` 可能缺省）；`watch --json` 可能先输出

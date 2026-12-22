@@ -93,19 +93,24 @@ description: >-
        同时刷新纯文本与 HTML；`html_state=full` 且非 `--fetch` 时不 Fetch、不取凭据。已知加密邮件在
        需要 Fetch 且自动（非 `--fetch`）时跳过 HTML Fetch，保留现状态并写 **`html_fetch_warning`**
        （不是普通 `fetch_warning`）。
-     - 正文/HTML Fetch 失败或凭据 Auth 失败但本地已有内容（非空正文、已缓存 HTML 或本地可读 S/MIME
-       附件）时，只打 warning 并展示本地内容（退出 0）；本地无任何内容且取不到凭据等会直接报错
-       （如退出 3）。
+     - 正文/HTML Fetch 失败（网络、协议/解析，以及 Fetch 期间 HTTP 401/403 映射的 `Error::Auth`）：
+       不论本地有无内容都只写 warning（`fetch_warning`/`html_fetch_warning`）并退出 0；本地无内容时
+       可能展示空正文或回退到本地 HTML。`--fetch` 强制 Fetch 与自动 Fetch 走同一降级逻辑。
+     - 凭据解析阶段 `Error::Auth` 失败（解析密码/系统凭据库，不是 Fetch 期间 HTTP 401/403）：本地有
+       可展示内容（非空正文、已缓存 HTML 或本地可读 S/MIME 附件）时 warning + 退出 0；本地无内容时
+       直接报错（退出 3）。
   2. S/MIME 附件：**只有正文阶段通过后**才处理。检测到 `smime.p7m`/`smime.p7s` 后，若该附件本地
      `local_path` 可读则纯本地解密/验签，不取凭据、不联网；否则即使正文/HTML 已完整缓存，也会解析
-     凭据并尝试 ItemOperations Fetch 附件。此阶段失败（凭据解析、Fetch 或身份复查错误）才降级为
-     `smime.status=unverified` 并带 `smime.error`，退出 0；若正文阶段已直接返回错误（例如缺内容且
-     无凭据，退出 3；或目标解析/正文阶段身份复查失败，退出 1），不会进入附件降级。
+     凭据并尝试 ItemOperations Fetch 附件。此阶段失败（凭据解析、Fetch——含 Fetch 期间 HTTP 401/403
+     ——或身份复查错误）才降级为 `smime.status=unverified` 并带 `smime.error`，退出 0；若正文阶段
+     已直接返回错误（例如凭据解析 Auth 失败且本地无可展示内容，退出 3；或目标解析/正文阶段身份
+     复查失败，退出 1），不会进入附件降级。
   - 要严格离线/不取凭据：用 `show`/`list`/`search`/`attachments`；要用 `read` 纯本地，需确认
-    正文/HTML 与 S/MIME 附件都已本地缓存（否则可能触发 Fetch 或因正文阶段错误失败）。
-- `smime show`：先解析消息并按读信逻辑执行正文阶段（需要时 Fetch；正文阶段错误直接失败，不进入
-  S/MIME 降级）；通过后 S/MIME 附件本地可读时不联网，否则解析凭据并 Fetch（失败降级
-  `unverified`、退出 0）。`read` 检测到 S/MIME 时也会自动走该管线。
+    正文/HTML 与 S/MIME 附件都已本地缓存（否则可能触发 Fetch 或因正文阶段直接错误失败）。
+- `smime show`：先解析消息并按读信逻辑执行正文阶段（需要时 Fetch；Fetch 失败按读信规则降级 warning
+  并继续，只有凭据解析 Auth 失败且无本地内容等正文阶段直接错误才失败、不进入 S/MIME 降级）；通过后
+  S/MIME 附件本地可读时不联网，否则解析凭据并 Fetch（凭据解析、Fetch（含 Fetch 期间 401/403）或
+  身份复查失败均降级 `unverified`、退出 0）。`read` 检测到 S/MIME 时也会自动走该管线。
 - `watch`：先在本地校验心跳、配置和目标文件夹（需已有本地库），再取凭据联网。
 - `certs`：始终解析凭据并构造 Transport；缓存全部命中时不实际发 GAL 请求；未命中或
   `--refresh` 会查 GAL。
@@ -188,7 +193,8 @@ printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-fil
 
 - 必须 `--subject` + (`--body` 或 `--body-file`，二选一)；收件人至少一个（`--to/--cc/--bcc`
   可重复或用逗号分隔）；地址须为 `local@domain`，不能含空白/控制字符/`<>,`。
-- `--body-file -` 读 stdin，不能与 `--pfx-password-stdin` 同用。
+- `--body-file -` 读 stdin，不能与 `--pfx-password-stdin` 同用（`invalid input`，
+  退出 1，不是 clap 退出 2）。
 - Bcc 地址写入提交给服务器的 raw MIME `Bcc` 头供路由；**成功输出（human/JSON）、`--dry-run` 摘要
   与 MIME 摘要**只显示数量（`bcc_count` / `Bcc: (N recipients)`），不展示地址；S/MIME 内层 payload
   不含 Bcc 头。错误路径中，隐藏 Bcc（不在 To/Cc/From 中可见的 Bcc）在证书查找/校验相关错误
@@ -277,10 +283,10 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
   - human 模式 `sync` 的摘要与 `max_pages` 警告写 stdout（`--quiet` 会一并抑制；`--json` 看
     `hit_max_pages` 字段）。
 - 退出码：
-  - `0` 成功（含部分降级：Fetch 失败但有本地内容、正文阶段通过后的 S/MIME 失败/身份复查错误返回 `unverified` + `error`、`--once` 无变化）。
-  - `1` 一般/配置/输入/数据库错误（未登录、非法 target、缺本地数据、语义校验失败如 heartbeat 越界、无收件人；目标解析/正文阶段及 `download` 的身份复查失败）。
+  - `0` 成功（含部分降级：正文/HTML Fetch 失败——含 Fetch 期间 HTTP 401/403，无论本地有无内容——以及凭据解析 Auth 失败但本地有可展示内容时：warning + 退出 0；正文阶段通过后的 S/MIME 失败/身份复查错误返回 `unverified` + `error`；`--once` 无变化）。
+  - `1` 一般/配置/输入/数据库错误（未登录、非法 target、缺本地数据、语义校验失败如 heartbeat 越界、无收件人、`--pfx-password-stdin` 与 `--body-file -` 同用；目标解析/正文阶段及 `download` 的身份复查失败）。
   - `2` 用法错误（clap：未知子命令、缺必填参数、冲突参数如 `-f`+`--all`、空 search query）。
-  - `3` 认证失败（Keychain / Windows Credential Manager 无凭据或读取失败、HTTP 401/403；Linux/其他非 Windows 非 macOS 无可用系统凭据库，未设 `EAS_PASSWORD` 也归此类）。
+  - `3` 认证失败（Keychain / Windows Credential Manager 无凭据或读取失败、HTTP 401/403；Linux/其他非 Windows 非 macOS 无可用系统凭据库，未设 `EAS_PASSWORD` 也归此类）。**例外**：`read`/`smime show` 正文/HTML Fetch 期间的 HTTP 401/403 被降级为 warning + 退出 0（`fetch_warning`/`html_fetch_warning`）；S/MIME 附件阶段的凭据/Fetch 失败（含 Fetch 期间 401/403）在正文阶段通过后降级为 `unverified` + `error`、退出 0；凭据解析阶段 Auth 失败在本地无可展示内容时仍退出 3。
   - `4` 网络错误（连接失败/超时耗尽）。
   - `5` 协议/服务器 Status/WBXML 错误（含 HTTP 5xx、3xx 重定向、Sync/ItemOperations Status 非成功）。
   - `130`/`143` 被 SIGINT/SIGTERM 中断（Unix）；Windows 为 Ctrl-C/Ctrl-Break 的 `130`（无 SIGTERM）。
@@ -343,8 +349,9 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
   原因仍可能显示；向用户汇报时按需最小化地址。
 - **`read` 的离线条件**：正文/HTML 阶段先执行且可能与 S/MIME 附件 Fetch 独立；正文为空但 HTML
   已完整缓存可本地转换（不联网不取凭据）；缺本地可读 `smime.p7m`/`p7s` 时即使正文/HTML 已 `full`
-  仍可能解析凭据并 Fetch（仅正文阶段通过后才可能降级 `unverified`、退出 0；正文阶段错误如缺内容
-  且无凭据会退出 3 而不降级）；严格离线用 `show`/`list`/`search`/`attachments`。
+  仍可能解析凭据并 Fetch（仅正文阶段通过后才可能降级 `unverified`、退出 0；正文/HTML Fetch 失败
+  ——含 Fetch 期间 401/403——一律降级 warning + 退出 0，而凭据解析 Auth 失败且本地无可展示内容这类
+  正文阶段直接错误会退出 3、不进入附件降级）；严格离线用 `show`/`list`/`search`/`attachments`。
 - **默认收件箱不固定 server_id**：省略 `-f` 按 type=2 解析（`1` 只是常见示例）；不要硬编码
   `-f 1`。
 - **跨平台路径/凭据**：官方完整支持 macOS / Windows；Linux 仅有限路径可用（`EAS_PASSWORD` +

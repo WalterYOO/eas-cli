@@ -24,8 +24,9 @@ cert_thumbprint = "AA:BB:CC:..."                # 可选；Windows 原生证书�
   pfx_password_env` 指定的变量）为值（会覆盖已有环境变量并写入 shell 历史）；预先在环境中设置
   或走 stdin。
 - `pfx_path` 已配置但对应环境变量未设置/为空时返回明确配置错误（**不静默回退系统证书库**）；
-  错误提示会提示可 unset `pfx_path`：非 Windows 为 `use the macOS keychain (security cms)`（实际仅
-  macOS 可用；Linux 仍需配置 pfx），Windows 为 `use the Windows certificate store`。
+  错误提示会提示可 unset `pfx_path`：非 Windows（含 Linux）的提示文案为
+  `use the macOS keychain (security cms)`（实际仅 macOS 可用；Linux 未配置 pfx 时仍会尝试执行
+  `security cms` 并失败，必须配置 pfx），Windows 为 `use the Windows certificate store`。
 - `cert_thumbprint` 仅用于 Windows 原生证书库 `CurrentUser\My` 身份消歧：接受大小写与冒号/空格/
   连字符分隔的 40 位十六进制 SHA-1 指纹；配置后只按该指纹定位，仍要求证书满足可用性条件。
 - 临时文件：Unix 临时目录权限 0700、文件 0600；Windows 没有 POSIX mode，依赖当前用户 ACL
@@ -60,13 +61,15 @@ ServerId 唯一前缀（忽略 `-f`，其他账号消息视为未找到）。`sm
    attachments 目录**，不修改 `attachment.local_path`）。
 
 处理顺序：`read`/`smime show` 先按该命令模式执行正文/HTML 阶段（Fetch 条件见 `commands.md`
-的 `read` 章节；默认模式下纯文本为空但 HTML 已完整缓存时可本地转换，不联网、不取凭据）。**正文
-阶段返回错误时命令直接失败，不会进入 S/MIME 附件降级**（例如本地无内容且凭据失败可退出 3）。
-只有正文阶段通过后，S/MIME 附件的凭据解析失败、Fetch 失败或身份复查错误才降级为
-`smime.status=unverified` 并带 `smime.error`，命令仍退出 0。两步与正文 Fetch 相互独立：即使 `body_state=full` 且
-`html_state=full`，只要 S/MIME 附件没有可读的本地 `local_path`，仍可能解析凭据并尝试 Fetch 附件
-（需要联网）。严格离线请确认正文/HTML 与 S/MIME 附件的本地缓存都可用，或改用
-`show`/`list`/`search`/`attachments`。
+的 `read` 章节；默认模式下纯文本为空但 HTML 已完整缓存时可本地转换，不联网、不取凭据）。正文/HTML
+阶段的 Fetch 失败（网络、协议/解析，以及 Fetch 期间 HTTP 401/403）按读信规则降级为 warning +
+退出 0，不会中止命令；凭据解析阶段的 Auth 失败在本地有可展示内容（含本地可读 S/MIME 附件）时
+也是 warning + 退出 0，本地无内容时命令直接失败（退出 3），**不会进入 S/MIME 附件降级**。
+只有正文阶段通过后，S/MIME 附件的凭据解析失败、Fetch 失败（含 Fetch 期间 HTTP 401/403）或身份
+复查错误才降级为 `smime.status=unverified` 并带 `smime.error`，命令仍退出 0。两步与正文 Fetch
+相互独立：即使 `body_state=full` 且 `html_state=full`，只要 S/MIME 附件没有可读的本地
+`local_path`，仍可能解析凭据并尝试 Fetch 附件（需要联网）。严格离线请确认正文/HTML 与 S/MIME
+附件的本地缓存都可用，或改用 `show`/`list`/`search`/`attachments`。
 
 本地读取、Fetch 前后会按完整消息/附件身份复查；消息或附件被删除、替换或 id 被复用时，错误提示
 `message <id> no longer exists or has changed locally; run \`eas-cli sync\` and retry` 或
@@ -81,9 +84,10 @@ human 显示 `S/MIME error: configuration error: ...`，命令仍退出 0；目�
 - 配置了 `[smime] pfx_path`：跨平台优先用 `openssl pkcs12` 提取临时 key/cert（默认
   失败自动回退 `-legacy`）+ `openssl cms -decrypt`。
 - 未配置 `pfx_path`：
-  - 非 Windows 走 `security cms -D -i <file>`：macOS 上使用登录钥匙串里的 S/MIME 身份，
-    **首次/钥匙串锁定时可能弹授权框**（无人值守或锁屏会等待，超时 90s）；Linux 没有该命令，
-    需显式配置 `pfx_path` + OpenSSL。
+  - macOS 未配置 `pfx_path` 时走 `security cms -D -i <file>`：使用登录钥匙串里的 S/MIME 身份，
+    **首次/钥匙串锁定时可能弹授权框**（无人值守或锁屏会等待，超时 90s）。Linux 没有该命令，
+    必须显式配置 `pfx_path` + OpenSSL（当前源码在 Linux 未配置 pfx 时仍会尝试执行 `security cms`
+    并失败，不能使用）。
   - Windows：用原生证书库 `CurrentUser\My`（CryptoAPI，私钥不导出、不落临时文件；可能触发
     智能卡/PIN 系统提示）。身份要求有私钥、当前有效、EKU 含 `emailProtection`（或无 EKU）、
     证书邮箱与当前账号匹配；多张有效时取 `NotAfter` 最新，仍不唯一时用 `[smime]
@@ -109,7 +113,8 @@ human 显示 `S/MIME error: configuration error: ...`，命令仍退出 0；目�
 
 - **解密明文不会写回 DB**（不改 `message.body_text` / `body_state` / `local_path`）。
 - 正文阶段通过后的 S/MIME 处理失败不崩溃：`read`/`smime show` 仍输出状态与脱敏错误，退出码 0
-  （消息本身找不到/不是 S/MIME/正文阶段失败等前置错误除外）。
+  （消息本身找不到/不是 S/MIME/正文阶段直接错误如凭据解析 Auth 失败且本地无可展示内容等前置错误除外；
+  正文/HTML Fetch 失败本身按 warning 降级、退出 0）。
 - human 输出增加一行：`S/MIME: <encrypted|signed>; <status>; signer: <subject 或 email>`
   状态文案：`decrypted; signature valid`（decrypted_and_verified）、`decrypted`、`signature valid`、
   `signature verification failed`、`unverified`；有 warning/error 时下一行
@@ -158,7 +163,7 @@ human 显示 `S/MIME error: configuration error: ...`，命令仍退出 0；目�
   Linux 仅有限支持）签名必须能定位 pfx；Windows 未配置 pfx 且未传 `--pfx` 时签名使用原生证书库
   身份（多张匹配可用 `[smime] cert_thumbprint` 指定）。
 - 密码来源：`--pfx-password-stdin`（从 stdin 读一行，不能为空；不能与 `--body-file -`
-  同用）优先；否则读 `[smime] pfx_password_env` 指定的环境变量（默认
+  同用，冲突时 `invalid input` 退出 1，不是 clap 退出 2）优先；否则读 `[smime] pfx_password_env` 指定的环境变量（默认
   `EAS_PFX_PASSWORD`）。环境变量未设置/为空时报配置错误（不静默回退系统证书库）。
 - `--dry-run` 不读 pfx/证书，只构造外层 MIME 预览（空 payload）并输出 `Mode:` 与头摘要。
 - Windows 未配置 pfx 时签名使用 `CryptSignMessage`（SHA-256、opaque attached）、加密使用
