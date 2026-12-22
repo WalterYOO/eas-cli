@@ -131,12 +131,18 @@
 
 ### 下载
 
-- `configuration error: invalid output path ...`（尾部 `/`、含 `..`、非 UTF-8、无文件名）；空 `-o`（`-o ''`）由 clap 作为用法错误拒绝（`error: a value is required for '--output <PATH>' but none was supplied`，退出 2）
+- `-o/--output` 路径校验（均在 Fetch 前失败，退出 1）：
+  `configuration error: invalid output path: <path>`（无文件名，如 `/`、`..`）、
+  `configuration error: invalid output path (must not end with a path separator): <path>`（尾部 `/`，
+  Windows 尾部 `\` 同拒）、`configuration error: invalid output path (must not contain '..'): <path>`、
+  `configuration error: output path is not valid UTF-8: <path>`；空 `-o`（`-o ''`）由 clap 作为用法
+  错误拒绝（`error: a value is required for '--output <PATH>' but none was supplied`，退出 2）
 - `configuration error: refusing to use attachment directory that is not a real directory (symlink,
   junction, reparse point, or non-directory): <path>`
-  - 该检查只适用于**默认附件目录** `attachments_dir` 及其 server_id 子目录（Windows 拒绝
-    junction/reparse point）。显式 `-o` 只校验路径后直接 `create_dir_all` 创建父目录，**不**做同样的
-    symlink/junction/reparse 检查；使用 `-o` 前应确认父目录和已存在目标可信且在用户授权范围内。
+  - 该检查适用于**默认附件目录** `attachments_dir`、其 server_id 子目录，以及显式 `-o` 的父目录；
+    Windows 上还会检查已存在的祖先目录。已存在目录在联网 Fetch 前校验，缺失目录在取回字节后
+    创建并复查。已存在目标文件本身不做该检查（覆盖前先备份）；使用 `-o` 前仍应确认父目录和已存在
+    目标可信且在用户授权范围内。
 - 默认重下同一附件时，只有在候选默认路径与当前 `local_path` 相同（通常此前就是按默认路径下载）
   才复用该路径；此前用 `-o` 指到默认目录之外的 `local_path` 不保证在下次默认下载时复用。其他
   兄弟附件的 `local_path` 与大小写不敏感冲突会走 `-2`/`-3` 去重。
@@ -232,6 +238,9 @@
   warning。
 - `read --html` 看起来内容很少或为空：可能是纯图片/无文字 HTML，转文本为空；用 `read --html`
   查看原始 HTML 本身（或 `read --json` 看 `body_html`/`html_state`）。
+- `read --html` 未显示缓存 HTML：opaque signedData 或成功解密的内层载荷为权威正文时，human
+  输出（含 `--html`）只显示 `smime.body_text`，为空显示 `(empty body)`，不回退缓存正文/HTML；
+  JSON 顶层 `body_html`/`body_text` 仍是本地缓存值。
 
 ### 目录/数据库
 
@@ -244,10 +253,12 @@
   继承的 `XDG_DATA_HOME`，未设置时随 `HOME` 到 `~/.local/share`），Windows 为 `%LOCALAPPDATA%\eas-cli`
   （缺失时回退平台本地数据目录）；`eas.db` 与 `attachments/` 位于其下。Windows 可能需要
   `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`。
-- `configuration error: cannot determine data directory (HOME unset?)` /
-  `cannot determine attachments directory (HOME unset?)`
+- `configuration error: cannot determine data directory (set HOME)` /
+  `cannot determine attachments directory (set HOME)`（Windows 为
+  `(set LOCALAPPDATA or USERPROFILE)`）
   - 非 Windows 需设置 `HOME`（测试/演练用隔离 `HOME`；Linux 同时把 `XDG_DATA_HOME` 指向临时目录或
-    显式 unset，避免打开/创建/迁移宿主机真实 `eas.db`）；Windows 检查 `LOCALAPPDATA`/用户目录环境变量。
+    显式 unset，避免打开/创建/迁移宿主机真实 `eas.db`）；Windows 检查非空 `LOCALAPPDATA`（缺失时
+    回退平台本地数据目录，依赖 `USERPROFILE`）。
 
 ## 已知限制（agent 需要知道）
 
@@ -255,8 +266,9 @@
   不要靠 sync 已发送确认发送成功（发送成功的依据是 `send` 退出 0 / `sent: 1 message`）。
 - **move 无 Sync 事件**：MoveItems 后服务器不会向源/目标文件夹下发 Sync 变更；客户端本地立即
   relocate。重新全量同步或在其他客户端查看前可能存在短暂不一致。
-- **detached 签名验签**：EAS `Body` 不是原始签名 MIME 实体，`smime.p7s` 验签常返回
-  `verification_failed`；不要把该状态当成签名内容可验证。
+- **detached 签名验签**：仅无内嵌 eContent 的 detached `smime.p7s` 才用缓存 `Body` 验签；EAS
+  `Body` 不是原始签名 MIME 实体，验签常返回 `verification_failed`，不要把该状态当成签名内容可
+  验证。opaque signedData 走内嵌 eContent 验签与正文（见 `smime.md`）。
 - **钥匙串/证书库授权提示**：macOS 未配置 `[smime] pfx_path` 时 `security cms` 访问登录钥匙串身份
   可能弹框并等待（锁屏/无人值守会卡住）；Windows 未配置 pfx 时原生证书库
   （`CurrentUser\My`，需有私钥、有效、EKU 为 emailProtection 或无 EKU、匹配邮箱；多张取 NotAfter

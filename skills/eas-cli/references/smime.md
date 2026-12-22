@@ -106,12 +106,22 @@ human 显示 `S/MIME error: configuration error: ...`，命令仍退出 0；目�
 ### 签名邮件（`smime.p7s`）
 
 - 从 p7s 提取签名者摘要（`subject` / `issuer` / `email`）。
-- EAS 同步下来的 `Body` 是服务器提取后的文本，不是原始签名 MIME 实体；detached 验签通常返回
-  `verification_failed`（不会冒充 valid）。若 `Body` 缺失则为 `unverified`。
+- **opaque signedData（内嵌 eContent）**：识别后以 eContent 解析出的 MIME 正文为权威（text/plain
+  优先，其次 text/html）；eContent 为空或仅附件时正文为空，不回退缓存 `Body`/HTML，也不对缓存
+  `Body` 做 detached 验签。验签后端与 `ca_file`/链校验失败回退正文规则同加密内层 signedData。
+  eContent MIME 解析失败时给 warning `failed to parse signed MIME content: ...`，与验签 warning
+  以 `; ` 合并。
+- **detached（无 eContent）**：用缓存 `Body` 的原样/换行归一化（LF/CRLF）候选验签；EAS 同步下来的
+  `Body` 是服务器提取后的文本，不是原始签名 MIME 实体，通常返回 `verification_failed`（不会冒充
+  valid）并仍展示缓存正文；`Body` 缺失时为 `unverified`（warning 说明没有可验原文）。
 
 ### 结果与输出
 
-- **解密明文不会写回 DB**（不改 `message.body_text` / `body_state` / `local_path`）。
+- **解密明文与 opaque signedData 的 eContent 正文不会写回 DB**（不改 `message.body_text` /
+  `body_state` / `local_path`）。
+- 权威正文（opaque signedData 或成功解密的内层载荷）展示时不回退消息缓存正文/HTML：`read`
+  （含 `--html`）与 `smime show` 的 human 正文只显示 `smime.body_text`（空则 `(empty body)`）；
+  JSON 顶层 message 字段仍为本地缓存值，内部标记 `body_authoritative` 不输出到 JSON。
 - 正文阶段通过后的 S/MIME 处理失败不崩溃：`read`/`smime show` 仍输出状态与脱敏错误，退出码 0
   （消息本身找不到/不是 S/MIME/正文阶段直接错误如凭据解析 Auth 失败且本地无可展示内容等前置错误除外；
   正文/HTML Fetch 失败本身按 warning 降级、退出 0）。

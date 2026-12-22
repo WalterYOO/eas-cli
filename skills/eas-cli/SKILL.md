@@ -174,8 +174,10 @@ eas-cli download 1 17 -o /tmp/file.bin --json
   前缀如含 shell 元字符要加引号。
 - 默认保存到 `attachments/<safe_server_id>/<safe_display_name>`；重名（或清洗后同名）自动
   `-2`/`-3`。**默认目录及 server_id 子目录**要求真实目录（拒绝 symlink/junction/reparse point/
-  非目录）；显式 `-o` 自动创建父目录，拒绝 `..`、空路径、尾部 `/`、非 UTF-8，但**不做**同样的
-  symlink 拒绝检查，使用前确认父目录与已存在目标可信/在授权范围内。
+  非目录；Windows 还检查已存在的祖先目录）。显式 `-o` 自动创建父目录，拒绝 `..`、空路径、尾部
+  路径分隔符（`/`，Windows 含 `\`）、非 UTF-8；其已存在的父目录（及 Windows 上已存在的祖先目录）
+  在联网前同样要求真实目录，已存在目标本身不做该检查（会先备份后覆盖）。使用前确认父目录与
+  已存在目标可信/在授权范围内。
 - 默认重下复用 `local_path` 的条件：候选默认路径与当前 `local_path` 相同（通常此前按默认路径
   下载）；此前用 `-o` 指到默认目录之外时，下次默认下载不保证复用该路径。
 - 成功取回字节后先备份（目标已存在时）→ 原子写（临时文件 + rename/replace）→ 更新 DB。DB 更新
@@ -336,8 +338,9 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
 
 - `SaveInSentItems=1` 在本服务器不生效：发出的信不会自动出现在「已发送」。
 - `move` 后服务器不下发 Sync 变更事件，本地即时 relocate；其他客户端/全量同步前可能不一致。
-- 签名邮件 `smime.p7s`（detached）因 EAS `Body` 不是原始签名 MIME，验签可能返回
-  `verification_failed`（不会冒充 valid）。
+- 签名邮件 `smime.p7s` 为 opaque signedData（内嵌 eContent）时以 eContent 正文为权威（不回退缓存
+  正文/HTML）；detached 签名因 EAS `Body` 不是原始签名 MIME，验签可能返回 `verification_failed`
+  （不会冒充 valid）。
 - macOS 未配置 pfx 时 `security cms` 走登录钥匙串可能弹授权框（锁屏/无人值守会等待）；Windows
   未配置 pfx 时原生证书库可能触发智能卡/PIN 提示；Linux/其他非 Windows 非 macOS 无 macOS 登录钥匙串
   或 Windows 证书库，需用 `EAS_PASSWORD` + 显式 `[smime] pfx_path` + OpenSSL，未配置 pfx 时不能解密/签名。

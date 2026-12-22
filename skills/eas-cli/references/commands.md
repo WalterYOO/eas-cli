@@ -200,10 +200,14 @@
     命令仍退出 0（S/MIME 附件错误文本为 `attachment ... in message ... no longer exists or has
     changed locally...`）。
 - S/MIME：自动尝试解密/验签，结果放入 `smime` 字段并影响 human 输出；正文阶段通过后的 S/MIME
-  处理失败（含身份复查错误）不使命令崩溃（详见 `smime.md`）。
+  处理失败（含身份复查错误）不使命令崩溃（详见 `smime.md`）。若 S/MIME 结果为权威正文（opaque
+  signedData 或成功解密的内层载荷），human 正文（含 `read --html`）只展示 `smime.body_text`，
+  为空时显示 `(empty body)`，不回退本地缓存正文/HTML；JSON 顶层 message 字段不变。
 - human：头 `ID (ServerId)`、From、To、Cc、Subject、Date（本地 `%Y-%m-%d %H:%M:%S %:z`）、
   Attachments（数量+名称），S/MIME 状态行/警告/错误（如适用），空行后正文或 `(empty body)`；
-  `--html` 时正文位置显示原始 HTML（无 HTML 时退回 S/MIME 正文或本地纯文本）。
+  `--html` 时正文位置显示原始 HTML；权威 S/MIME 正文（opaque signedData/成功解密的内层载荷）
+  例外，只显示 `smime.body_text`（空则 `(empty body)`，不回退缓存 HTML）；否则无 HTML 时退回
+  S/MIME 正文或本地纯文本。
 - JSON（对象，message 字段平铺）：
   - 消息字段：`id`, `folder_id`, `server_id`, `subject`, `from_addr`, `to_addrs`, `cc_addrs`,
     `received_at`, `read`, `importance`, `message_class`, `body_text`, `body_state`, `html_state`,
@@ -263,13 +267,15 @@
     替换 `_`，去首尾空白和点，`..`→`_`，空则 `attachment`，限制长度；重名/清洗后同名按大小写
     不敏感判断追加 `-2`、`-3`…（避开其他附件的 `local_path`）。默认附件目录及其 server_id 子目录
     必须是真实目录：拒绝 symlink、junction、reparse point 或普通文件（错误 `refusing to use
-    attachment directory that is not a real directory ...`），不存在时创建。
+    attachment directory that is not a real directory ...`；Windows 还检查已存在的祖先目录），
+    不存在时创建。
   - 默认重下同一附件复用 `local_path` 的条件：**候选默认路径与当前 `local_path` 相同**（通常此前
     就是按默认路径下载的）。此前用 `-o` 指到默认目录之外的 `local_path`，下一次默认下载不保证
     复用该路径（会按默认目录规则重新选路径并更新 `local_path`）。
-  - 显式 `-o`：写到指定路径，自动创建父目录；拒绝空、尾部 `/`、含 `..`、非 UTF-8。**不会**对父
-    目录/目标做默认目录那套 symlink/junction/reparse 拒绝检查；使用前先确认父目录和已存在目标
-    可信（在用户授权范围内）。`-o` 已存在目标会被覆盖。
+  - 显式 `-o`：写到指定路径，自动创建父目录；拒绝空、尾部路径分隔符（`/`，Windows 含 `\`）、
+    含 `..`、非 UTF-8。父目录在联网前按默认目录同样规则校验（拒绝 symlink/junction/reparse point/
+    非目录；Windows 还检查已存在的祖先目录），不存在时创建；已存在目标本身不做该检查（会先备份后
+    覆盖）。使用前先确认父目录和已存在目标可信（在用户授权范围内）。
 - 落盘与失败保证：Fetch/路径/解析校验失败不写文件、不改 DB；成功取回字节后：目标已存在时先备份
   （同目录隐藏 `.name.bak-...`）→ 同目录临时文件原子写（`create_new` + fsync + rename/replace）→
   更新 DB。DB 更新失败时：若覆盖了旧文件，仅当当前文件仍是本次写入内容才恢复旧备份；若当前文件
