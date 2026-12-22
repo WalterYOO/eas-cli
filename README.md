@@ -206,7 +206,7 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 
 - 目标服务器上 `SaveInSentItems=1` 不生效，发出的信不会自动出现在「已发送」。
 - 移动邮件（MoveItems）后服务器不会向源/目标文件夹下发 Sync 变更事件；客户端成功后本地 relocate 消息行/更新 ServerId。
-- EAS Body 对加密邮件为空、对签名邮件是提取后的文本，无法离线复现原始签名 MIME 实体，detached 验签可能为 `verification_failed`。
+- EAS Body 对加密邮件为空、对签名邮件是提取后的文本；opaque `signed-data`（`smime.p7s` 内嵌正文）会直接验签并提取正文，detached `multipart/signed` 若服务器不提供原始 MIME 实体则可能为 `verification_failed`。
 - `security cms` 访问钥匙串身份可能弹授权框；Windows 原生证书库可能触发智能卡/PIN 提示；自动化场景建议配置 `[smime] pfx_path` + 环境变量密码。
 - Windows 未配置 pfx 的收信解密/验签/签名不依赖 openssl；收件人证书元数据解析（`certs`、`send --encrypt` 的 GAL/缓存校验）仍需要 openssl。
 - Windows 原生 S/MIME 身份需要有效私钥（`CurrentUser\My`），私钥访问可能触发智能卡/PIN 系统提示；非交互网络登录会话下无法导入/使用私钥密钥容器。
@@ -234,6 +234,6 @@ $env:EAS_TEST_WINDOWS_CERT_STORE = "1"     # 可选：启用真实 CurrentUser\M
 cargo test --offline --locked
 ```
 
-`EAS_TEST_WINDOWS_CREDENTIALS=1` 可在交互式 Windows 桌面会话中启用 Credential Manager 真实往返测试。CI（`.github/workflows/ci.yml`）在 `macos-latest` 与 `windows-latest` 上运行 fmt、clippy、test 与 release build。
+`EAS_TEST_WINDOWS_CREDENTIALS=1` 可在交互式 Windows 桌面会话中启用 Credential Manager 真实往返测试；`EAS_TEST_WINDOWS_INTERACTIVE=1` 启用导入临时合成证书的 `CurrentUser\My` 原生签名/解密往返测试（测试自动清理证书与密钥容器）。CI（`.github/workflows/ci.yml`）在 `macos-latest` 与 `windows-latest` 上运行 fmt、clippy、test 与 release build。
 
 测试全部离线运行：使用 mock transport、临时目录与测试时生成的合成证书/密钥/消息，不含真实凭据、私钥或邮件内容。

@@ -2361,6 +2361,10 @@ mod tests {
         }
 
         fn make_test_pki(prefix: &str, email: &str) -> TestPki {
+            make_test_pki_days(prefix, email, "2")
+        }
+
+        fn make_test_pki_days(prefix: &str, email: &str, days: &str) -> TestPki {
             let dir = temp_dir(prefix);
             let ca_key = dir.join("ca.key");
             let ca_cert = dir.join("ca.pem");
@@ -2428,7 +2432,7 @@ mod tests {
                 "-out".into(),
                 path_str(&leaf_cert),
                 "-days".into(),
-                "2".into(),
+                days.into(),
                 "-extfile".into(),
                 path_str(&ext),
             ]);
@@ -2445,6 +2449,102 @@ mod tests {
                 leaf_cert,
                 leaf_key,
                 leaf_cert_der,
+            }
+        }
+
+        fn run_powershell(script: &str) -> bool {
+            Command::new("powershell")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    script,
+                ])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+
+        fn export_test_pfx(pki: &TestPki) -> PathBuf {
+            let pfx = pki.dir.join("leaf.p12");
+            run_openssl(&[
+                "pkcs12".into(),
+                "-export".into(),
+                "-out".into(),
+                path_str(&pfx),
+                "-inkey".into(),
+                path_str(&pki.leaf_key),
+                "-in".into(),
+                path_str(&pki.leaf_cert),
+                "-passout".into(),
+                "pass:test".into(),
+                "-keypbe".into(),
+                "PBE-SHA1-3DES".into(),
+                "-certpbe".into(),
+                "PBE-SHA1-3DES".into(),
+                "-macalg".into(),
+                "sha1".into(),
+            ]);
+            pfx
+        }
+
+        fn test_cert_thumbprint(pki: &TestPki) -> String {
+            let output = run_openssl(&[
+                "x509".into(),
+                "-in".into(),
+                path_str(&pki.leaf_cert),
+                "-noout".into(),
+                "-fingerprint".into(),
+                "-sha1".into(),
+            ]);
+            let text = String::from_utf8(output).expect("utf-8 fingerprint");
+            text.trim()
+                .rsplit('=')
+                .next()
+                .expect("fingerprint value")
+                .replace(':', "")
+                .to_ascii_uppercase()
+        }
+
+        fn import_pfx_into_store(pfx: &Path) {
+            let output = Command::new("certutil")
+                .args([
+                    "-user",
+                    "-importpfx",
+                    "-p",
+                    "test",
+                    "-f",
+                    path_str(pfx).as_str(),
+                ])
+                .output()
+                .expect("spawn certutil");
+            assert!(
+                output.status.success(),
+                "certutil importpfx failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        struct StoreIdentityGuard {
+            thumbprint: String,
+            dir: PathBuf,
+        }
+
+        impl Drop for StoreIdentityGuard {
+            fn drop(&mut self) {
+                let script = format!(
+                    "Remove-Item -Path 'Cert:\\CurrentUser\\My\\{}' -DeleteKey -Force -ErrorAction SilentlyContinue",
+                    self.thumbprint
+                );
+                let _ = run_powershell(&script);
+                let _ = Command::new("certutil")
+                    .args(["-user", "-delstore", "My", self.thumbprint.as_str()])
+                    .status();
+                let _ = fs::remove_dir_all(&self.dir);
             }
         }
 
@@ -2711,6 +2811,129 @@ mod tests {
                 "err={err}"
             );
             assert!(message.contains("CurrentUser\\My"), "err={err}");
+        }
+
+        #[test]
+        fn interactive_store_identity_sign_decrypt_roundtrip_when_enabled() {
+            if std::env::var_os("EAS_TEST_WINDOWS_INTERACTIVE").is_none() {
+                eprintln!(
+                    "skipping: set EAS_TEST_WINDOWS_INTERACTIVE=1 in an interactive desktop session"
+                );
+                return;
+            }
+            if !openssl_available() {
+                eprintln!("skipping: openssl is unavailable");
+                return;
+            }
+            let email = format!("eas-win-e2e-{}@example.com", std::process::id());
+            let pki_old = make_test_pki_days("interactive-a", &email, "1");
+            let pki_new = make_test_pki_days("interactive-b", &email, "2");
+            let thumb_old = test_cert_thumbprint(&pki_old);
+            let thumb_new = test_cert_thumbprint(&pki_new);
+            import_pfx_into_store(&export_test_pfx(&pki_old));
+            let _guard_old = StoreIdentityGuard {
+                thumbprint: thumb_old.clone(),
+                dir: pki_old.dir.clone(),
+            };
+            import_pfx_into_store(&export_test_pfx(&pki_new));
+            let _guard_new = StoreIdentityGuard {
+                thumbprint: thumb_new.clone(),
+                dir: pki_new.dir.clone(),
+            };
+
+            let default_cfg = SmimeConfig::default();
+            let picked = identity_cert_der_native(&email, &default_cfg)
+                .expect("default identity lookup should pick newest matching certificate");
+            assert_eq!(
+                picked, pki_new.leaf_cert_der,
+                "default selection must pick the newer certificate (thumbprint {thumb_new})"
+            );
+
+            let old_cfg = SmimeConfig {
+                cert_thumbprint: Some(thumb_old.clone()),
+                ..SmimeConfig::default()
+            };
+            let picked_old = identity_cert_der_native(&email, &old_cfg)
+                .expect("thumbprint-selected identity lookup should succeed");
+            assert_eq!(
+                picked_old, pki_old.leaf_cert_der,
+                "cert_thumbprint must select the older matching certificate (thumbprint {thumb_old})"
+            );
+
+            let content =
+                b"Content-Type: text/plain; charset=utf-8\r\n\r\nWindows store interactive body\r\n";
+            let signed =
+                sign_native(content, &email, &old_cfg).expect("native sign should succeed");
+            let signed_path = pki_old.dir.join("signed.der");
+            let verified_path = pki_old.dir.join("verified.bin");
+            fs::write(&signed_path, &signed).expect("write signed");
+            run_openssl(&[
+                "cms".into(),
+                "-verify".into(),
+                "-binary".into(),
+                "-inform".into(),
+                "DER".into(),
+                "-in".into(),
+                path_str(&signed_path),
+                "-CAfile".into(),
+                path_str(&pki_old.ca_cert),
+                "-out".into(),
+                path_str(&verified_path),
+            ]);
+            assert_eq!(
+                fs::read(&verified_path).expect("read openssl verified content"),
+                content
+            );
+
+            let native_verify =
+                verify_opaque_native(&signed, &config_with_ca(Some(pki_old.ca_cert.clone())));
+            assert_eq!(native_verify.outcome.status, SmimeVerifyStatus::Valid);
+            assert!(
+                native_verify.outcome.warning.is_none(),
+                "warning={:?}",
+                native_verify.outcome.warning
+            );
+            assert!(native_verify.outcome.error.is_none());
+            assert_eq!(native_verify.content.as_deref(), Some(&content[..]));
+            assert_eq!(
+                native_verify
+                    .outcome
+                    .signer
+                    .as_ref()
+                    .and_then(|signer| signer.email.as_deref()),
+                Some(email.as_str())
+            );
+
+            let native_encrypted =
+                encrypt_native(content, std::slice::from_ref(&pki_new.leaf_cert_der))
+                    .expect("native encrypt should succeed");
+            let native_decrypted =
+                decrypt_p7m_native(&native_encrypted).expect("native decrypt should succeed");
+            assert_eq!(native_decrypted.bytes, content);
+            assert_eq!(native_decrypted.backend, SmimeBackend::WindowsStore);
+
+            let content_path = pki_new.dir.join("content.bin");
+            let openssl_encrypted_path = pki_new.dir.join("openssl-encrypted.der");
+            fs::write(&content_path, content).expect("write content");
+            run_openssl(&[
+                "cms".into(),
+                "-encrypt".into(),
+                "-binary".into(),
+                "-aes-128-cbc".into(),
+                "-in".into(),
+                path_str(&content_path),
+                "-out".into(),
+                path_str(&openssl_encrypted_path),
+                "-outform".into(),
+                "DER".into(),
+                path_str(&pki_new.leaf_cert),
+            ]);
+            let openssl_encrypted =
+                fs::read(&openssl_encrypted_path).expect("read openssl encrypted");
+            let openssl_decrypted = decrypt_p7m_native(&openssl_encrypted)
+                .expect("native decrypt of openssl envelope should succeed");
+            assert_eq!(openssl_decrypted.bytes, content);
+            assert_eq!(openssl_decrypted.backend, SmimeBackend::WindowsStore);
         }
     }
 }

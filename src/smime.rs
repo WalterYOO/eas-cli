@@ -1178,6 +1178,78 @@ fn is_der_signed_data(bytes: &[u8]) -> bool {
     value_end == rest.len() && value_len > 0
 }
 
+fn der_child_tlvs(bytes: &[u8], mut offset: usize) -> Option<Vec<(u8, &[u8])>> {
+    let mut children = Vec::new();
+    while offset < bytes.len() {
+        let tag = *bytes.get(offset)?;
+        let (value_start, value_len) = der_length(bytes, offset + 1)?;
+        let value_end = value_start.checked_add(value_len)?;
+        if value_end > bytes.len() {
+            return None;
+        }
+        children.push((tag, &bytes[value_start..value_end]));
+        offset = value_end;
+    }
+    Some(children)
+}
+
+/// 判断 PKCS#7 signedData DER 是否内嵌了 eContent（opaque signed-data）。
+///
+/// `EncapsulatedContentInfo ::= SEQUENCE { eContentType OID, eContent [0] EXPLICIT OCTET STRING OPTIONAL }`。
+/// detached 签名（如 multipart/signed 的 `smime.p7s`）没有 eContent，需要外部原文。
+fn der_sequence_children(bytes: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    if bytes.first() != Some(&0x30) {
+        return None;
+    }
+    let (start, len) = der_length(bytes, 1)?;
+    let end = start.checked_add(len)?;
+    if end != bytes.len() {
+        return None;
+    }
+    der_child_tlvs(&bytes[start..end], 0)
+}
+
+fn signed_data_has_embedded_content(der: &[u8]) -> bool {
+    let Some(ci_children) = der_sequence_children(der) else {
+        return false;
+    };
+    if ci_children.len() != 2
+        || ci_children[0].0 != 0x06
+        || ci_children[0].1 != &DER_SIGNED_DATA_OID[2..]
+        || ci_children[1].0 != 0xa0
+    {
+        return false;
+    }
+    let Some(sd_seq) = der_child_tlvs(ci_children[1].1, 0) else {
+        return false;
+    };
+    if sd_seq.len() != 1 || sd_seq[0].0 != 0x30 {
+        return false;
+    }
+    let Some(sd_children) = der_child_tlvs(sd_seq[0].1, 0) else {
+        return false;
+    };
+    let Some((0x30, encap)) = sd_children.get(2) else {
+        return false;
+    };
+    let Some(encap_children) = der_child_tlvs(encap, 0) else {
+        return false;
+    };
+    match encap_children.get(1) {
+        Some((0xa0, explicit)) => matches!(
+            der_child_tlvs(explicit, 0).and_then(|children| children.first().map(|(tag, _)| *tag)),
+            Some(0x04 | 0x24)
+        ),
+        _ => false,
+    }
+}
+
+/// 若 `bytes` 是内嵌内容的 opaque signedData，返回规范化后的 DER；detached/畸形返回 `None`。
+pub(crate) fn opaque_signed_data_der(bytes: &[u8]) -> Option<Vec<u8>> {
+    let der = normalize_der_bytes(bytes).ok()?;
+    signed_data_has_embedded_content(&der).then_some(der)
+}
+
 fn normalize_der_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
     if bytes.is_empty() {
         return Err("signature data is empty".to_string());
@@ -1378,7 +1450,7 @@ pub(crate) struct OpaqueVerify {
     pub(crate) content: Option<Vec<u8>>,
 }
 
-fn verify_opaque_signed_data(
+pub(crate) fn verify_opaque_signed_data(
     der: &[u8],
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
@@ -2108,7 +2180,7 @@ pub fn parse_mime_body_text(bytes: &[u8]) -> std::result::Result<Option<String>,
     extract_entity_text(&entity, 0)
 }
 
-fn body_text_from_content(bytes: &[u8]) -> std::result::Result<Option<String>, String> {
+pub(crate) fn body_text_from_content(bytes: &[u8]) -> std::result::Result<Option<String>, String> {
     if bytes.is_empty() {
         return Ok(None);
     }

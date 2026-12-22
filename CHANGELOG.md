@@ -17,11 +17,16 @@
   - S/MIME JSON 结果新增可选 `backend` 字段（`openssl_pfx` / `openssl` / `security_cms` / `windows_store`）；Windows 错误/帮助文案平台化。
   - `.github/workflows/ci.yml` 增加 `macos-latest` / `windows-latest` 矩阵（fmt、clippy、test、release build）。
 
+### 修复
+
+- S/MIME 收信：仅签名发出的 opaque attached `smime.p7s`（`signed-data` 内嵌 eContent）在没有外部正文候选时，现检测 signedData 内嵌内容并走 opaque 验签、提取内嵌正文，不再误标为 `unverified`。
+
 ### 验证
 
-- 2026-12-22 macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 489 + CLI 11）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
-- 2026-12-22 4090-1win（Windows 11 Pro，Rust 1.98.1 MSVC）：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 492 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿；运行时验证原生 AES-CBC 加密、attached/detached 验签、`ca_file` 链校验、`CurrentUser\My` 只读查找错误路径（测试临时合成证书，无证书/私钥入库）。
-- 限制：4090-1win 仅有 SSH 网络登录会话，Credential Manager 写入/读回返回 1312 `ERROR_NO_SUCH_LOGON_SESSION`，私钥密钥容器创建被拒（`NTE_BAD_KEYSET`/`NTE_PERM`），因此真实联网 `login`/`folders`/`sync`/`send` 与 Windows 原生 `sign`/`decrypt` 真实邮件端到端联调待在交互式桌面会话复验；CI workflow 已添加但尚未 push 运行。
+- 2026-12-22 macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 490 + CLI 11）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
+- 2026-12-22 4090-1win（Windows 11 Pro，Rust 1.98.1 MSVC）：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 494 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿；运行时验证原生 AES-CBC 加密、attached/detached 验签、`ca_file` 链校验、`CurrentUser\My` 只读查找错误路径（测试临时合成证书，无证书/私钥入库）。
+- 2026-12-22 4090-1win 交互式桌面会话：Credential Manager 往返测试与原生证书库签名/解密运行时测试通过；真实联网 `login`/`folders`/`sync`/`list`、明文带附件 `send`→回取/下载/删除，以及 `sign`（`verified`）、`encrypt`（`decrypted`）、`sign --encrypt`（`decrypted_and_verified`）自发自收全部通过，`backend = windows_store`，测试信与临时合成证书已清理（`CERT_AFTER=0`）。
+- Windows CI workflow 已添加，按约定未 push，尚未在远端实际运行。
 
 ## [0.1.1] - 2026-12-22
 

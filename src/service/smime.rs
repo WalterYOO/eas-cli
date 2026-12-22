@@ -293,11 +293,38 @@ fn handle_signed(
         }
     };
     let candidates = body_candidates(message.body_text.as_deref());
-    let verify = smime::verify_detached_p7s_candidates(&bytes, &candidates, config, runner);
+    let mut body_text = message.body_text.clone();
+    let mut parse_warning: Option<String> = None;
+    let has_body_candidate = candidates.iter().any(|candidate| !candidate.is_empty());
+    let verify = if !has_body_candidate {
+        match smime::opaque_signed_data_der(&bytes) {
+            Some(der) => {
+                let opaque = smime::verify_opaque_signed_data(&der, config, runner);
+                if let Some(content) = &opaque.content {
+                    match smime::body_text_from_content(content) {
+                        Ok(text) => body_text = text,
+                        Err(message) => {
+                            parse_warning =
+                                Some(format!("failed to parse signed MIME content: {message}"));
+                        }
+                    }
+                }
+                opaque.outcome
+            }
+            None => smime::verify_detached_p7s_candidates(&bytes, &candidates, config, runner),
+        }
+    } else {
+        smime::verify_detached_p7s_candidates(&bytes, &candidates, config, runner)
+    };
     let status = match verify.status {
         SmimeVerifyStatus::Valid => SmimeStatus::Verified,
         SmimeVerifyStatus::Invalid => SmimeStatus::VerificationFailed,
         SmimeVerifyStatus::Unverified => SmimeStatus::Unverified,
+    };
+    let warning = match (parse_warning, verify.warning) {
+        (Some(parse), Some(verify_warning)) => Some(format!("{parse}; {verify_warning}")),
+        (Some(parse), None) => Some(parse),
+        (None, verify_warning) => verify_warning,
     };
     SmimeOutcome {
         result: SmimeResult {
@@ -305,8 +332,8 @@ fn handle_signed(
             status,
             backend: Some(smime::verify_backend(config)),
             signer: verify.signer,
-            body_text: message.body_text.clone(),
-            warning: verify.warning,
+            body_text,
+            warning,
             error: verify.error,
         },
         fetched,
@@ -948,6 +975,84 @@ mod tests {
         // 原样正文作为第一个候选。
         assert_eq!(seen_content.borrow()[0], b"Signed body line1\nline2");
         assert_eq!(store.get_message(id).unwrap().unwrap(), before);
+    }
+
+    #[test]
+    fn signed_message_with_opaque_p7s_verifies_and_extracts_body() {
+        fn der_node(tag: u8, value: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            assert!(value.len() < 0x80);
+            out.push(value.len() as u8);
+            out.extend_from_slice(value);
+            out
+        }
+        let opaque_content = b"Content-Type: text/plain\r\n\r\nOpaque signed body\r\n";
+        let oid_data = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ];
+        let econtent = der_node(0xa0, &der_node(0x04, opaque_content));
+        let mut encap_body = oid_data.to_vec();
+        encap_body.extend_from_slice(&econtent);
+        let encap = der_node(0x30, &encap_body);
+        let mut signed_data_body = vec![0x02, 0x01, 0x01, 0x31, 0x00];
+        signed_data_body.extend_from_slice(&encap);
+        signed_data_body.extend_from_slice(&[0x31, 0x00]);
+        let explicit = der_node(0xa0, &der_node(0x30, &signed_data_body));
+        let mut content_info_body = vec![
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+        ];
+        content_info_body.extend_from_slice(&explicit);
+        let p7s = der_node(0x30, &content_info_body);
+
+        let (db, store, folder_id) = setup("signed_opaque");
+        let p7s_path = db.dir.join("smime.p7s");
+        fs::write(&p7s_path, &p7s).unwrap();
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:signed-opaque",
+            None,
+            Some("signed"),
+            vec![attachment("smime.p7s", "ref-p7s", Some(p7s.len() as u32))],
+        );
+        store
+            .update_attachment_local_path(
+                store.get_message(id).unwrap().unwrap().attachments[0].id,
+                &p7s_path.to_string_lossy(),
+            )
+            .unwrap();
+        let message = store.get_message(id).unwrap().unwrap();
+        let runner = MockRunner::new(|_program, args| {
+            if args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=CA\n".to_vec(),
+                ));
+            }
+            fs::write(arg_value(args, "-out").unwrap(), opaque_content).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let transport = MockTransport::new(vec![]);
+        let outcome = decrypt_message(
+            &store,
+            &transport,
+            &message,
+            &openssl_verify_config(),
+            &runner,
+        )
+        .expect("verify opaque signed");
+        assert!(!outcome.fetched);
+        assert_eq!(outcome.result.kind, SmimeKind::Signed);
+        assert_eq!(outcome.result.status, SmimeStatus::Verified);
+        assert_eq!(
+            outcome.result.body_text.as_deref(),
+            Some("Opaque signed body\r\n")
+        );
+        assert_eq!(
+            outcome.result.signer.unwrap().email.as_deref(),
+            Some("alice@example.com")
+        );
+        assert!(outcome.result.warning.unwrap().contains("not verified"));
+        assert!(transport.requests().is_empty());
     }
 
     #[test]

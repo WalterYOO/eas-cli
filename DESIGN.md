@@ -697,7 +697,7 @@ Response.To / Response.Status
 4. 外层 MIME：`Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"` + `Content-Transfer-Encoding: base64`（+ `Content-Disposition: attachment; filename="smime.p7m"`）
 5. 作为 SendMail 的 raw MIME body 发出（与普通发信完全相同）
 6. Bcc：作为 CMS recipient 参与加密；EAS raw SendMail 无信封参数，因此外层提交给服务器的 MIME 仍需带 `Bcc` 头供服务器路由（服务器投递时按常规剥离）；CLI 输出不展示 Bcc 地址
-7. 只签名不加密时：`multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256`（或 opaque-signed `application/pkcs7-mime; smime-type=signed-data`）
+7. 只签名不加密时：实现使用 opaque attached `application/pkcs7-mime; smime-type=signed-data`（`smime.p7s`，内嵌 eContent；亦兼容 `multipart/signed` detached 验签）
 
 实测结果（2026-12-22，`~/scratch/2026-12-21-eas-spike/spike7b.py`）：
 - 发给 `alice@example.com` + `bob@example.com`，两位收件人证书均从 GAL 拿到（后者为 2026-11-28~2031-11-27 新证书，OU 示例公司）
@@ -732,7 +732,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
   - 加密：`CryptEncryptMessage`（AES-128-CBC `szOID_NIST_AES128_CBC`，收件人证书沿用 `cert_cache`/GAL）
   - 私钥只通过系统 store/CNG 使用，不导出、不落临时文件；可能触发智能卡/PIN 系统弹窗，需在文档说明
 - **分平台抽象**：证书选择、错误映射、pipeline 衔接通过 trait 封装以便离线 mock 单测；CryptoAPI 调用保持薄封装；不提交任何测试证书/私钥（Windows CI 运行时生成临时证书并清理）。
-- **实现/验证（2026-12-22）**：`src/smime_windows.rs` 已实现上述后端与 `cert_thumbprint` 消歧；Windows 真机验证了原生加密、attached/detached 验签、`ca_file` 链校验、`CurrentUser\My` 身份查找错误映射及配置/状态 JSON 的 `backend` 字段。因 4090-1win 仅有 SSH 网络登录会话无法导入私钥密钥容器，真实邮件签名/解密端到端联调待交互式桌面会话复验（详见 PLAN 10c 验收记录）。
+- **实现/验证（2026-12-22）**：`src/smime_windows.rs` 已实现上述后端与 `cert_thumbprint` 消歧；Windows 真机验证了原生加密、attached/detached 验签、`ca_file` 链校验、`CurrentUser\My` 身份查找错误映射及配置/状态 JSON 的 `backend` 字段。交互式桌面会话中完成私钥导入与真实联网端到端：`send --sign`/`--encrypt`/`--sign --encrypt` 自发自收回取分别为 `verified`/`decrypted`/`decrypted_and_verified`（`backend = windows_store`，无 warning，正文与主题一致）；仅签名 opaque `smime.p7s` 无外部 `body_text` 时按 signedData 内嵌 eContent 显式验签并提取正文（详见 PLAN 10c 验收记录）。
 
 ---
 
@@ -759,7 +759,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | `security cms -S` / `openssl cms -encrypt` 组合的互操作性（算法、编码） | 对方客户端解不开 | 已实测（2026-12-22）：真实公司 pfx 经 eas-cli `send --sign --encrypt` 自发自收，回取附件经钥匙串解密+内层验签得 `decrypted_and_verified`，临时 `ca_file` 验证 EXAMPLE-CA 链通过；Apple Mail/对方客户端实际打开未单独执行 |
 | EAS 12.0 是 2007 年代协议，某些服务器行为不标准（例如 `MoreAvailable`、空响应） | 兼容性 | spike 抓包作回归夹具；改动前后跑 decode 测试 |
 | 文件夹 server_id 可能变化（如服务器重建） | 本地 folder 映射错 | `sync --folders` 刷新；按 name 可查 |
-| Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | **已实现并部分真机验证（2026-12-22）**：4090-1win 验证原生 AES-128-CBC 加密、attached/detached 验签、`ca_file` 链校验与错误路径；私钥导入后的真实邮件签名/解密端到端联调待交互式桌面会话复验；失败可回退 `pfx_path` + openssl |
+| Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | **已真机验证（2026-12-22）**：4090-1win 交互式桌面会话验证原生 AES-128-CBC 加密、attached/detached 验签、`ca_file` 链校验与错误路径，以及真实联网 `sign`/`encrypt`/`sign+encrypt` 自发自收全链路；失败可回退 `pfx_path` + openssl |
 | Windows 证书库多身份 / 无身份 / 智能卡 PIN 弹窗 / 非交互会话 | 选错身份、挂起或无法访问私钥 | 按邮箱 + 有效期选最新；`[smime] cert_thumbprint` 消歧；文档说明交互式桌面会话要求与智能卡/PIN 提示 |
 | Windows 无 `openssl`（pfx 路径与部分验证依赖） | 工具链不完整 | 原生证书库作为默认后端，收信解密/验签与原生签名不依赖 openssl；pfx 路径与收件人证书元数据解析（`openssl x509`）仍需 openssl，错误提示安装 |
 
