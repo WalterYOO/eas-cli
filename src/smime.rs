@@ -11,13 +11,12 @@
 //! 所有子进程调用通过 [`CommandRunner`] 抽象，便于离线单测（mock runner）。
 //! 临时文件均位于 0700 临时目录、文件权限 0600，离开作用域自动清理。
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -458,49 +457,8 @@ struct TempWorkspace {
 
 impl TempWorkspace {
     fn new(prefix: &str) -> Result<Self> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let parent = std::env::temp_dir();
-        for _ in 0..32 {
-            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            let random = random_hex(8);
-            let dir = parent.join(format!(
-                "eas-cli-{prefix}-{}-{nanos}-{counter}-{random}",
-                std::process::id()
-            ));
-            match fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => {
-                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(
-                        |err| {
-                            Error::Io(std::io::Error::new(
-                                err.kind(),
-                                format!("failed to set permissions on {}: {err}", dir.display()),
-                            ))
-                        },
-                    )?;
-                    return Ok(Self { dir });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(Error::Io(std::io::Error::new(
-                        err.kind(),
-                        format!(
-                            "failed to create S/MIME temp directory in {}: {err}",
-                            parent.display()
-                        ),
-                    )))
-                }
-            }
-        }
-        Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "failed to create a unique S/MIME temp directory",
-        )))
+        let dir = crate::secure_fs::create_private_temp_dir(prefix)?;
+        Ok(Self { dir })
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -508,26 +466,8 @@ impl TempWorkspace {
     }
 
     fn write_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
         let path = self.dir.join(name);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        options.mode(0o600);
-        let mut file = options.open(&path).map_err(|err| {
-            Error::Io(std::io::Error::new(
-                err.kind(),
-                format!("failed to create temp file {}: {err}", path.display()),
-            ))
-        })?;
-        file.write_all(bytes).map_err(|err| {
-            Error::Io(std::io::Error::new(
-                err.kind(),
-                format!("failed to write temp file {}: {err}", path.display()),
-            ))
-        })?;
-        file.flush()?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        crate::secure_fs::write_private_file(&path, bytes)?;
         Ok(path)
     }
 }
@@ -545,25 +485,6 @@ fn path_to_string(path: &Path, label: &str) -> Result<String> {
             path.display()
         ))
     })
-}
-
-fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    if let Ok(mut file) = fs::File::open("/dev/urandom") {
-        if file.read_exact(&mut buf).is_ok() {
-            return buf.iter().map(|byte| format!("{byte:02x}")).collect();
-        }
-    }
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut hasher = RandomState::new().build_hasher();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    hasher.write_u128(nanos);
-    hasher.write_u32(std::process::id());
-    format!("{:016x}", hasher.finish())
 }
 
 fn run_checked(
@@ -808,13 +729,7 @@ fn decrypt_with_openssl_pfx(
 }
 
 fn tighten_file_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-        Error::Io(std::io::Error::new(
-            err.kind(),
-            format!("failed to tighten permissions on {}: {err}", path.display()),
-        ))
-    })
+    crate::secure_fs::tighten_file_permissions(path)
 }
 
 fn ensure_non_empty_file(path: &Path, label: &str) -> Result<()> {
@@ -1342,6 +1257,7 @@ pub fn verify_detached_p7s_candidates(
         let mut args = vec![
             "cms".to_string(),
             "-verify".to_string(),
+            "-binary".to_string(),
             "-inform".to_string(),
             "DER".to_string(),
             "-in".to_string(),
@@ -1472,6 +1388,7 @@ fn verify_opaque_signed_data(
         let mut args = vec![
             "cms".to_string(),
             "-verify".to_string(),
+            "-binary".to_string(),
             "-inform".to_string(),
             "DER".to_string(),
             "-in".to_string(),
@@ -2722,7 +2639,21 @@ pub fn extract_signer_cert_der_from_pfx(
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(unix)]
+    fn assert_mode(path: &Path, expected: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            expected,
+            "{} permissions",
+            path.display()
+        );
+    }
+
+    #[cfg(not(unix))]
+    fn assert_mode(_path: &Path, _expected: u32) {}
 
     #[derive(Debug, Clone)]
     struct Call {
@@ -3113,7 +3044,7 @@ Content-Transfer-Encoding: base64\r\n\
         fs::write(&pfx, b"fake-p12").unwrap();
         let plain = b"Content-Type: text/plain\r\n\r\nDecrypted body\r\n".to_vec();
         let plain_for_handler = plain.clone();
-        let seen: RefCell<Vec<(PathBuf, u32, u32)>> = RefCell::new(Vec::new());
+        let seen: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
         let seen_ref = &seen;
 
         let runner = MockRunner::new(move |call| {
@@ -3139,20 +3070,13 @@ Content-Transfer-Encoding: base64\r\n\
                 let input = PathBuf::from(arg_value(call, "-in").unwrap());
                 let key = PathBuf::from(arg_value(call, "-inkey").unwrap());
                 let recip = PathBuf::from(arg_value(call, "-recip").unwrap());
-                use std::os::unix::fs::PermissionsExt;
                 let dir = input.parent().unwrap();
-                let file_mode = fs::metadata(&input).unwrap().permissions().mode() & 0o777;
-                let dir_mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
                 // 所有临时文件都在同一 0700 目录中且 0600。
+                assert_mode(dir, 0o700);
                 for path in [&input, &key, &recip] {
-                    assert_eq!(
-                        fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                        0o600
-                    );
+                    assert_mode(path, 0o600);
                 }
-                seen_ref
-                    .borrow_mut()
-                    .push((dir.to_path_buf(), dir_mode, file_mode));
+                seen_ref.borrow_mut().push(dir.to_path_buf());
                 assert_eq!(fs::read(&input).unwrap(), b"p7m-der-bytes");
                 assert_eq!(call.env, Vec::<(String, String)>::new());
                 fs::write(&out, &plain_for_handler).unwrap();
@@ -3179,10 +3103,8 @@ Content-Transfer-Encoding: base64\r\n\
         }
         let seen = seen.borrow();
         assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].1, 0o700);
-        assert_eq!(seen[0].2, 0o600);
         // 临时目录在返回后已清理。
-        assert!(!seen[0].0.exists());
+        assert!(!seen[0].exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3351,11 +3273,7 @@ Content-Transfer-Encoding: base64\r\n\
             assert_eq!(call.args.first().map(String::as_str), Some("cms"));
             assert_eq!(call.args.get(1).map(String::as_str), Some("-D"));
             let path = PathBuf::from(arg_value(call, "-i").unwrap());
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            assert_mode(&path, 0o600);
             assert_eq!(fs::read(&path).unwrap(), b"enveloped-der");
             *captured_ref.borrow_mut() = Some(path.parent().unwrap().to_path_buf());
             Ok(CommandOutput::success(plain_clone.clone()))
@@ -4185,10 +4103,7 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
                 let out = arg_value(call, "-out").unwrap();
                 let out_path = PathBuf::from(out);
                 let dir_path = out_path.parent().unwrap().to_path_buf();
-                assert_eq!(
-                    fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
-                    0o700
-                );
+                assert_mode(&dir_path, 0o700);
                 *captured_ref.borrow_mut() = Some(dir_path);
                 assert_eq!(
                     call.env,
@@ -4229,11 +4144,7 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
                 // 进入 cms 阶段前所有提取出的临时文件都应是 0600。
                 for flag in ["-in", "-signer", "-inkey", "-certfile"] {
                     let path = arg_value(call, flag).unwrap();
-                    assert_eq!(
-                        fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                        0o600,
-                        "{flag} must be 0600"
-                    );
+                    assert_mode(Path::new(path), 0o600);
                 }
                 let out = arg_value(call, "-out").unwrap();
                 fs::write(out, expected_ref).unwrap();
@@ -4317,19 +4228,13 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
             let out = arg_value(call, "-out").unwrap();
             let out_path = PathBuf::from(out);
             let dir_path = out_path.parent().unwrap().to_path_buf();
-            assert_eq!(
-                fs::metadata(&dir_path).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
+            assert_mode(&dir_path, 0o700);
             *captured_ref.borrow_mut() = Some(dir_path);
             let recip = arg_value(call, "-recip").unwrap();
             assert!(fs::read_to_string(recip)
                 .unwrap()
                 .starts_with("-----BEGIN CERTIFICATE-----"));
-            assert_eq!(
-                fs::metadata(recip).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            assert_mode(Path::new(recip), 0o600);
             fs::write(out, expected_ref).unwrap();
             Ok(CommandOutput::success(Vec::new()))
         });
@@ -4470,6 +4375,7 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
             &[
                 "cms",
                 "-verify",
+                "-binary",
                 "-inform",
                 "DER",
                 "-noverify",
@@ -4490,6 +4396,7 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
             &[
                 "cms",
                 "-decrypt",
+                "-binary",
                 "-inform",
                 "DER",
                 "-in",
@@ -4513,6 +4420,7 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
             &[
                 "cms",
                 "-decrypt",
+                "-binary",
                 "-inform",
                 "DER",
                 "-in",
@@ -4531,6 +4439,7 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
             &[
                 "cms",
                 "-verify",
+                "-binary",
                 "-inform",
                 "DER",
                 "-noverify",

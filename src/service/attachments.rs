@@ -33,17 +33,45 @@ const MAX_DUPLICATE_SUFFIX: u32 = 10_000;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Windows 保留设备名（大小写不敏感，带任意扩展名时同样保留）。
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// 判断文件名是否命中 Windows 保留设备名（比较第一个点之前、去尾部空格的 stem）。
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("");
+    let stem = stem.trim_end_matches(|ch: char| ch.is_whitespace());
+    let upper = stem.to_ascii_uppercase();
+    WINDOWS_RESERVED_NAMES.contains(&upper.as_str())
+}
+
+/// 避免命中保留设备名：前缀 `_`，保持仍为单层文件名。
+fn avoid_windows_reserved_name(name: String) -> String {
+    if is_windows_reserved_name(&name) {
+        format!("_{name}")
+    } else {
+        name
+    }
+}
+
 /// 把服务器给的附件 display_name 清洗成安全的单层文件名。
 ///
-/// - `/`、`\`、NUL、控制字符替换为 `_`；
+/// 两平台使用同一套保守规则：
+/// - `/`、`\`、NUL、控制字符与 Windows 非法字符 `< > : " | ? *` 替换为 `_`；
 /// - 去掉 `..` 序列与首尾空白/点；
 /// - 保留中文/Unicode 正常字符；
+/// - Windows 保留名（`CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9`，含扩展名）前缀 `_`；
 /// - 空、纯点或清洗后为空 → [`FALLBACK_FILE_NAME`]；
 /// - 限制长度（字符数与 UTF-8 字节数）。
 pub fn sanitize_file_name(name: &str) -> String {
     let mut cleaned = String::with_capacity(name.len());
     for ch in name.chars() {
-        if ch == '\0' || ch.is_control() || ch == '/' || ch == '\\' {
+        if ch == '\0'
+            || ch.is_control()
+            || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        {
             cleaned.push('_');
         } else {
             cleaned.push(ch);
@@ -53,13 +81,13 @@ pub fn sanitize_file_name(name: &str) -> String {
     if trimmed.is_empty() {
         return FALLBACK_FILE_NAME.to_string();
     }
-    let trimmed = trimmed.replace("..", "_");
+    let trimmed = avoid_windows_reserved_name(trimmed.replace("..", "_"));
     let out = truncate_file_name(&trimmed);
     let out = out.trim_matches(|ch: char| ch.is_whitespace() || ch == '.');
     if out.is_empty() || out == "." || out == ".." {
         FALLBACK_FILE_NAME.to_string()
     } else {
-        out.to_string()
+        avoid_windows_reserved_name(out.to_string())
     }
 }
 
@@ -123,7 +151,7 @@ pub fn safe_server_id_dir(server_id: &str) -> String {
     if trimmed.is_empty() {
         FALLBACK_SERVER_DIR.to_string()
     } else {
-        trimmed.to_string()
+        avoid_windows_reserved_name(trimmed.to_string())
     }
 }
 
@@ -462,6 +490,32 @@ fn choose_unique_path(
 ) -> Result<PathBuf> {
     validate_single_component(base_name)?;
     let (stem, extension) = split_name(base_name);
+    // 两平台统一按大小写不敏感判断冲突（Windows 文件系统默认如此）。
+    let mut occupied_names: HashSet<String> = HashSet::new();
+    for sibling in blocked {
+        if sibling.parent() == Some(dir) {
+            if let Some(name) = sibling.file_name() {
+                occupied_names.insert(name.to_string_lossy().to_lowercase());
+            }
+        }
+    }
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|err| {
+                    io_with_context(format!("failed to list directory {}", dir.display()), err)
+                })?;
+                occupied_names.insert(entry.file_name().to_string_lossy().to_lowercase());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(io_with_context(
+                format!("failed to list directory {}", dir.display()),
+                err,
+            ))
+        }
+    }
     for index in 1..=MAX_DUPLICATE_SUFFIX {
         let candidate_name = if index == 1 {
             base_name.to_string()
@@ -471,8 +525,11 @@ fn choose_unique_path(
         validate_single_component(&candidate_name)?;
         let candidate = dir.join(&candidate_name);
         let owned_by_current = current == Some(candidate.as_path());
-        let occupied =
-            blocked.contains(&candidate) || (path_entry_exists(&candidate)? && !owned_by_current);
+        let case_insensitive_occupied =
+            occupied_names.contains(&candidate_name.to_lowercase()) && !owned_by_current;
+        let occupied = blocked.contains(&candidate)
+            || case_insensitive_occupied
+            || path_entry_exists(&candidate)? && !owned_by_current;
         if !occupied {
             return Ok(candidate);
         }
@@ -512,13 +569,25 @@ fn validate_existing_real_directory(path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
 fn check_real_directory_metadata(path: &Path, meta: &fs::Metadata) -> Result<()> {
-    if meta.file_type().is_dir() {
+    if meta.file_type().is_dir() && !is_reparse_point(meta) {
         Ok(())
     } else {
         Err(Error::Config(format!(
             "refusing to use attachment directory that is not a real directory \
-             (symlink or non-directory): {}",
+             (symlink, junction, reparse point, or non-directory): {}",
             path.display()
         )))
     }
@@ -597,7 +666,7 @@ fn write_atomic_with_temp(path: &Path, bytes: &[u8], temp_path: &Path) -> Result
         file.flush()?;
         file.sync_all()?;
         drop(file);
-        fs::rename(temp_path, path)?;
+        rename_replace(temp_path, path)?;
         Ok(())
     })();
     if let Err(err) = result {
@@ -614,6 +683,37 @@ fn write_atomic_with_temp(path: &Path, bytes: &[u8], temp_path: &Path) -> Result
     Ok(())
 }
 
+/// 原子替换目标文件：Unix `rename` 覆盖；Windows `MoveFileExW` 带 `REPLACE_EXISTING`。
+fn rename_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let mut source_wide: Vec<u16> = source.as_os_str().encode_wide().collect();
+        source_wide.push(0);
+        let mut destination_wide: Vec<u16> = destination.as_os_str().encode_wide().collect();
+        destination_wide.push(0);
+        let result = unsafe {
+            MoveFileExW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(source, destination)
+    }
+}
+
 fn io_with_context(context: String, err: std::io::Error) -> Error {
     Error::Io(std::io::Error::new(err.kind(), format!("{context}: {err}")))
 }
@@ -628,7 +728,6 @@ mod tests {
     use base64::Engine;
     use std::cell::RefCell;
     use std::collections::VecDeque;
-    use std::os::unix::ffi::OsStringExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -808,6 +907,23 @@ mod tests {
             .unwrap()
     }
 
+    fn create_dir_link(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("spawn mklink");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+    }
+
     #[test]
     fn sanitize_file_name_handles_traversal_controls_and_unicode() {
         assert_eq!(sanitize_file_name("../evil"), "_evil");
@@ -831,6 +947,59 @@ mod tests {
         assert!(cleaned.len() <= MAX_FILE_NAME_BYTES);
         assert!(!cleaned.is_empty());
         assert!(cleaned.ends_with(".txt"));
+    }
+
+    #[test]
+    fn sanitize_file_name_applies_windows_rules_cross_platform() {
+        assert_eq!(
+            sanitize_file_name("a<b>c:d\"e|f?g*h.txt"),
+            "a_b_c_d_e_f_g_h.txt"
+        );
+        // 末尾点/空格被剥离（Windows 不接受结尾点或空格）。
+        assert_eq!(sanitize_file_name("  report.pdf...   "), "report.pdf");
+        assert_eq!(sanitize_file_name("name. "), "name");
+
+        // 保留设备名（含大小写与扩展名）前缀 `_`；普通相似名不受影响。
+        for reserved in [
+            "CON",
+            "con",
+            "PRN.txt",
+            "aux.log",
+            "NUL",
+            "COM1",
+            "com9.bin",
+            "LPT1",
+            "lpt9.tar.gz",
+        ] {
+            let cleaned = sanitize_file_name(reserved);
+            assert!(cleaned.starts_with('_'), "raw={reserved} cleaned={cleaned}");
+        }
+        for allowed in ["CONSOLE.txt", "COM10.log", "LPT0", "auxiliary.txt"] {
+            assert_eq!(sanitize_file_name(allowed), allowed);
+        }
+        assert_eq!(sanitize_file_name("CON"), "_CON");
+
+        // server_id 目录名同样规避保留名。
+        assert_eq!(safe_server_id_dir("CON"), "_CON");
+        assert_eq!(safe_server_id_dir("com1.txt"), "_com1.txt");
+    }
+
+    #[test]
+    fn choose_unique_path_uses_case_insensitive_collisions() {
+        let root = TempRoot::new("ci-collision");
+        let dir = root.path();
+        let blocked = HashSet::new();
+        fs::write(dir.join("A.TXT"), b"first").unwrap();
+        let chosen = choose_unique_path(dir, "a.txt", &blocked, None).unwrap();
+        assert_eq!(chosen, dir.join("a-2.txt"));
+        fs::write(dir.join("A-2.txt"), b"second").unwrap();
+        let chosen = choose_unique_path(dir, "a.txt", &blocked, None).unwrap();
+        assert_eq!(chosen, dir.join("a-3.txt"));
+
+        // 自己的既有路径按精确路径复用，即使磁盘上大小写不同也不覆盖他人。
+        let current = dir.join("a.txt");
+        let chosen = choose_unique_path(dir, "a.txt", &blocked, Some(&current)).unwrap();
+        assert_eq!(chosen, dir.join("a.txt"));
     }
 
     #[test]
@@ -1465,7 +1634,7 @@ mod tests {
         );
         let outside = root.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, root.attachments_dir()).unwrap();
+        create_dir_link(&root.attachments_dir(), &outside);
         let transport = MockTransport::new(vec![]);
 
         let err = download_attachment(
@@ -1500,7 +1669,7 @@ mod tests {
         fs::create_dir_all(&attachments_dir).unwrap();
         let outside = root.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, attachments_dir.join("1_msg1")).unwrap();
+        create_dir_link(&attachments_dir.join("1_msg1"), &outside);
         let transport = MockTransport::new(vec![]);
 
         let err = download_attachment(
@@ -1532,7 +1701,16 @@ mod tests {
             "1:msg1",
         );
         let transport = MockTransport::new(vec![]);
-        let non_utf8 = PathBuf::from(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+        #[cfg(unix)]
+        let non_utf8 = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(vec![b'x', 0xff]))
+        };
+        #[cfg(windows)]
+        let non_utf8 = {
+            use std::os::windows::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_wide(&[0x78, 0xD800]))
+        };
         let cases = [
             PathBuf::from(""),
             PathBuf::from("/"),
@@ -1668,19 +1846,22 @@ mod tests {
         fs::remove_file(&temp).unwrap();
 
         // 预存临时路径是 symlink 时同样不能删除链接或其目标。
-        let outside = dir.join("sentinel.txt");
-        fs::write(&outside, b"outside").unwrap();
-        let temp_link = dir.join(".target.bin.tmp-link");
-        std::os::unix::fs::symlink(&outside, &temp_link).unwrap();
-        let err = write_atomic_with_temp(&target, b"data", &temp_link).unwrap_err();
-        assert!(matches!(err, Error::Io(_)));
-        assert!(fs::symlink_metadata(&temp_link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(fs::read(&outside).unwrap(), b"outside");
-        assert!(!target.exists());
-        fs::remove_file(&temp_link).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = dir.join("sentinel.txt");
+            fs::write(&outside, b"outside").unwrap();
+            let temp_link = dir.join(".target.bin.tmp-link");
+            std::os::unix::fs::symlink(&outside, &temp_link).unwrap();
+            let err = write_atomic_with_temp(&target, b"data", &temp_link).unwrap_err();
+            assert!(matches!(err, Error::Io(_)));
+            assert!(fs::symlink_metadata(&temp_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read(&outside).unwrap(), b"outside");
+            assert!(!target.exists());
+            fs::remove_file(&temp_link).unwrap();
+        }
 
         // 成功创建临时文件后 rename 失败（目标是目录）→ 清理本次创建的临时文件。
         let target_dir = dir.join("as-dir");

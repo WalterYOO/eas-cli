@@ -2,7 +2,7 @@
 name = "eas-cli"
 version = "0.1.1"
 edition = "2021"
-description = "macOS CLI email client for EAS 12.0"
+description = "Cross-platform CLI email client for EAS 12.0"
 license = "MIT"
 
 [[bin]]
@@ -14,7 +14,6 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
-libc = "0.2"
 mail-builder = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -22,7 +21,20 @@ serde_json = "1"
 thiserror = "2"
 toml = "0.8"
 ureq = "2"
-# 凭据存取直接调用 macOS `security` CLI（见 src/keychain.rs），不引入 keyring crate。
+# 凭据存取：macOS 调用 `security` CLI，Windows 调用 Credential Manager / CryptoAPI（见 src/keychain.rs、src/smime_windows.rs）。
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_System_Console",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Certificates",
+    "Win32_Storage_FileSystem",
+] }
 
 [profile.release]
 lto = "thin"

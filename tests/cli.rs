@@ -4,11 +4,19 @@
 //! `--json` 模式下错误不污染 stdout，以及有效配置下 `whoami`/`list` 的离线行为。
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+fn set_private_config_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn set_private_config_permissions(_path: &Path) {}
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_eas-cli")
@@ -269,7 +277,7 @@ fn whoami_and_missing_local_data_work_offline() {
         "[account]\nemail = \"alice@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
     )
     .unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_config_permissions(&config);
     let config_arg = config.to_str().unwrap();
 
     let human = run(
@@ -321,7 +329,7 @@ fn watch_validates_heartbeat_and_local_data_offline() {
         "[account]\nemail = \"alice@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
     )
     .unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_config_permissions(&config);
     let config_arg = config.to_str().unwrap();
 
     // 心跳越界在联网/读取本地库前失败，错误信息含合法范围。
@@ -488,7 +496,7 @@ fn setup_mail_fixture(tag: &str) -> (TempDir, PathBuf) {
         "[account]\nemail = \"alice@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
     )
     .unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_config_permissions(&config);
 
     let data_dir = tmp.path().join("Library/Application Support/eas-cli");
     fs::create_dir_all(&data_dir).unwrap();
@@ -610,7 +618,7 @@ fn setup_html_mail_fixture(tag: &str) -> (TempDir, PathBuf) {
         "[account]\nemail = \"alice@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
     )
     .unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_config_permissions(&config);
 
     let data_dir = tmp.path().join("Library/Application Support/eas-cli");
     fs::create_dir_all(&data_dir).unwrap();

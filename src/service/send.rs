@@ -824,6 +824,7 @@ mod tests {
             &[
                 "cms",
                 "-decrypt",
+                "-binary",
                 "-inform",
                 "DER",
                 "-in",
@@ -846,6 +847,7 @@ mod tests {
             &[
                 "cms",
                 "-verify",
+                "-binary",
                 "-inform",
                 "DER",
                 "-noverify",

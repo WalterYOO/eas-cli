@@ -20,8 +20,9 @@
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | ✅ 已完成 2026-12-22 | 二次 `sync` 只拉变化；`search` 有结果 |
 | P8 | S/MIME 解密/验签 | ✅ 8a/8b 完成 2026-12-22（钥匙串解密 + 真实公司 pfx 签名+加密实测通过） | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
+| P10 | Windows 兼容（计划中） | ⏳ 未开始 | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 
-> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9。P4/P5 可并行。
+> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10。P10a/P10b 可并行，P10c 依赖 P10a。
 
 ---
 
@@ -309,6 +310,64 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
   - 离线：`cargo fmt --check`、`cargo test --offline --locked`（485 passed：474 单测 + 11 CLI）、`cargo build --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全通过。独立审查两轮：第一轮无 blocker、3 should-fix（`body_html` 暴露到 list/search JSON、畸形 HTML O(n²)、表格单元格粘连）+ nit，修复 commit `b9243b5`；复审通过。
   - 真实服务器（正常 HOME/Keychain）：旧库 `user_version=1` 打开后自动迁移到 `2`，3490 封邮件保留且新列存在；`read --id 835 --html --json` 首次 `html_fetched=true`、`html_state=full`、`body_html` 845 字节（真实服务器支持 Type=2），再次读取 `html_fetched=false` 走缓存；`read --id 2659/3335/3234/3021/271/250 等` 纯文本缺失邮件自动 Fetch HTML 成功并缓存（这些样本 HTML 为纯图片/仅样式/空结构，转文本为空，故 `body_text` 保持 missing；`html_fallback_used` 未触发）；`read --html` 人类可读输出含邮件头与原始 HTML。真实 HTML 含正文的回退转文本路径未找到现成样本，由离线单测覆盖。
   - 已知非阻塞：纯图片/仅样式 HTML 可标 `html_state=full` 但转文本为空（可用 `read --html` 看原始 HTML）；无引号属性含撇号等畸形标签会被当作原文文本；`list/search` SQL 仍 SELECT `body_html` 进内存但不序列化输出。
+
+---
+
+## P10 · Windows 兼容（计划中）
+
+**已确认决策**（2026-12-22）：
+- Windows 支持原生证书库 S/MIME（不是只靠 pfx + openssl）。
+- Windows 配置路径双支持：`%APPDATA%\eas-cli\config.toml`（canonical）和 `%USERPROFILE%\.config\eas-cli\config.toml`；解析优先级 `--config` > 存在 APPDATA > 存在 `~/.config` > 默认 APPDATA；两者同时存在时用 APPDATA 并在 stderr 提示一次。
+- Windows 数据目录（DB/附件）用 `%LOCALAPPDATA%\eas-cli`（`dirs::data_local_dir()`）；macOS/Linux 路径不变。
+- 验证机：`4090-1win`（已从 4090-1 通过 `efibootmgr -n 0000` 重启切到 Windows 11 Pro，SSH 直连 `4090-1win` 可用；当前缺少 Rust/MSVC Build Tools，需要先准备环境）。
+
+### 10a 编译与基础跨平台（P0）
+
+任务：
+- [x] `src/main.rs`：`AsRawFd`、`libc` 信号/self-pipe/poll、`stty -echo` 抽到 `terminal.rs`，Unix/Windows 分平台；Windows 用 `SetConsoleMode` 隐藏输入 + `SetConsoleCtrlHandler` 恢复回显、退出码 130。
+- [x] `src/config.rs`、`src/smime.rs`：Unix 权限代码收进 `#[cfg(unix)]`；抽 `secure_fs.rs`（Windows 依赖每用户 ACL，不设 0600 语义可失败的检查）。
+- [x] `Cargo.toml`：`libc` 移到 `target.'cfg(unix)'.dependencies`；新增 Windows 的 `windows-sys` 依赖（console/crypt32/credential 所需 feature）。
+- [x] 测试门控：`tests/cli.rs`、`service/attachments.rs`、`smime.rs` 的 `PermissionsExt`/`OsStringExt`/`symlink` 断言按平台 `#[cfg]`；openssl 可用性跳过保留。
+- [x] 附件文件名 `sanitize_file_name` 补齐 Windows 规则（`< > : " | ? *`、`CON/PRN/AUX/NUL/COM1-9/LPT1-9`、结尾点/空格、大小写不敏感冲突），两平台统一规则；补 Windows junction/reparse point 安全测试。
+
+**验收**：macOS `cargo fmt --check`、`cargo test --offline --locked`、`cargo clippy --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；`cargo check --target x86_64-pc-windows-msvc`（本机或 CI）通过。
+
+**验收记录（2026-12-22）**：
+- macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 476 + CLI 11）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
+- 4090-1win：`cargo check --offline --locked` 通过；`cargo test --offline --locked --bin eas-cli` 475 单元测试全绿（CLI 集成测试因数据目录仍写死 macOS 路径，随 10b 修复）。Windows 测试需 `OPENSSL_CONF=NUL`（Strawberry OpenSSL 编译期配置路径无效）。
+- 额外修复 Windows 上暴露的跨平台问题：openssl 读取 stdin DER 改传 PEM；`cms -verify` 加 `-binary` 避免 Windows 文本模式改写换行；附件目标已存在时 Windows 用 `MoveFileExW(REPLACE_EXISTING)`；目录检查拒绝所有 reparse point/junction。
+
+### 10b Windows 日常可用
+
+任务：
+- [ ] 配置路径双支持（§DESIGN 5.2）：解析顺序、两者并存提示、错误文案改用 `USERPROFILE`/`APPDATA`、默认保存 APPDATA；测试覆盖 4 种情形。
+- [ ] 数据目录：Windows 用 `dirs::data_local_dir()/eas-cli`（DB、attachments）。
+- [ ] 凭据 `keychain.rs`：新增 `WindowsCredential`（Credential Manager：`CredWriteW`/`CredReadW`，`CRED_TYPE_GENERIC`、`TargetName = eas-cli:<email>`、`CRED_PERSIST_LOCAL_MACHINE`、密码 UTF-16LE blob；`ERROR_NOT_FOUND=1168` 映射 NotFound）；`EAS_PASSWORD` 优先不变；错误文案平台化。
+- [ ] Windows 终端/路径/文件名行为在真机验证；`fs::rename` 冲突重试（如有需要）。
+
+**验收**：4090-1win 上 `login`（交互隐藏密码与 `--password-stdin`）、`whoami`、`folders`、`sync`、`list`、`read`、`download`、`send` 可跑；`APPDATA` 与 `USERPROFILE\.config` 两种配置路径各跑一次，均存在时按 APPDATA 且提示；密码可在凭据管理器看到并被程序读回；macOS 既有行为不回归。
+
+### 10c Windows 原生证书库 S/MIME
+
+任务：
+- [ ] `src/smime_windows.rs`（`#[cfg(windows)]`）+ trait 抽象：`SmimeBackend::WindowsStore`；未配置 `pfx_path`/`--pfx` 时 Windows 走原生证书库，配置 pfx 仍走 openssl（优先级不变）。
+- [ ] 身份查找：`CurrentUser\My` 只读打开；有私钥 + 有效期内 + EKU emailProtection（或无 EKU）+ SAN/Subject 匹配账号邮箱；多张取最新 NotAfter；仍不唯一报错并提示 `[smime] cert_thumbprint`（新增可选配置，写进 config 模型与帮助）。
+- [ ] 收信：`CryptDecryptMessage` 解密；`CryptVerifyMessageSignature` / `CryptVerifyDetachedMessageSignature` 验签；签名者 Subject/Issuer 通过 CMSG_SIGNER_INFO + 证书库取得，不依赖 openssl；`ca_file` 时额外证书链验证，未配置时保持「未校验证书链」语义。
+- [ ] 发信：`CryptSignMessage`（SHA-256、opaque attached）；`CryptEncryptMessage`（AES-128-CBC，收件人证书沿用 `cert_cache`/GAL）；私钥不导出、不落临时 pfx/key 文件。
+- [ ] 错误/帮助/JSON `backend` 字段平台化（Windows 错误提示证书库而非钥匙串/keychain）。
+- [ ] 离线单测（证书筛选/消歧/错误映射/优先级，trait mock）；Windows CI 运行时生成临时测试证书导入 `CurrentUser\My` 并清理，不提交任何证书/私钥。
+
+**验收**：4090-1win 上导入测试/真实 S/MIME 证书到 `CurrentUser\My` 后：真实加密邮件 `read --json` 解密并验签（`decrypted_and_verified`），`send --sign` / `--encrypt` / `--sign --encrypt` 发给本人后回取并验证；多证书用 `cert_thumbprint` 选中正确身份；无身份/证书过期/签名被篡改时报错与状态正确；macOS `security cms` 与 pfx 路径回归通过。
+
+### 10d Windows CI 与验收环境
+
+任务：
+- [ ] 准备 4090-1win 开发环境（Rust MSVC 工具链 + VS Build Tools，git/Strawberry OpenSSL 已有；确认 `cargo build` 可编译 `rusqlite`/`ring`）。
+  - 2026-12-22 已准备：VS 2022 Build Tools 已存在；Rust 1.98.1 `x86_64-pc-windows-msvc`（含 rustfmt/clippy）已安装，`rustc` hello world 经 MSVC 链接通过。Windows 主机直连 crates.io/static.rust-lang.org 受限，工具链由 Mac 经 rsproxy 中转；后续依赖也需离线 vendor 或镜像。
+- [ ] CI 增加 `windows-latest`（fmt/clippy/test/build），macOS 保持不变（如暂无 CI 则补最小 workflow）。
+- [ ] 4090-1win 真机验收记录写入 PLAN/CHANGELOG；文档更新 README（平台说明、Windows 安装/证书导入/配置路径）、DESIGN、AGENTS 项目描述。
+
+**验收**：Windows CI 全绿；4090-1win 上完整验收命令与结果记录；macOS 既有测试全绿；无凭据/证书/私钥进入仓库。
 
 ---
 

@@ -24,13 +24,13 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 
 ### 1.2 目标
 
-用 Rust 写一个 macOS 命令行邮件客户端 `eas-cli`，通过 EAS 12.0 访问示例邮箱：
+用 Rust 写一个 macOS / Windows 命令行邮件客户端 `eas-cli`，通过 EAS 12.0 访问示例邮箱：
 
 - 收信：文件夹列表、增量同步、列表查看、读全文、下附件
 - 发信：纯文本 / HTML、带附件
 - 本地缓存：SQLite，离线可看已同步内容，本地全文搜索
 - 邮件状态：已读/未读、移动、删除（归档）
-- S/MIME（P8）：收信解密/验签、发信签名+加密（钥匙串里已有 2 个有效 S/MIME 身份，另有可导出的 .pfx）
+- S/MIME（P8）：收信解密/验签、发信签名+加密（macOS 钥匙串 / Windows 原生证书库；也支持 pfx + openssl）
 
 ### 1.3 非目标
 
@@ -112,8 +112,10 @@ eas-cli/
 └── src/
     ├── main.rs               # 入口：解析 CLI → 调 service → 渲染输出
     ├── cli.rs                # clap 定义、子命令、参数校验
-    ├── config.rs             # config.toml、device_id、路径
-    ├── keychain.rs           # 取/存密码（Keychain 或 EAS_PASSWORD 环境变量）
+    ├── config.rs             # config.toml、device_id、路径（macOS/Windows 双配置路径）
+    ├── keychain.rs           # 取/存密码（macOS Keychain / Windows Credential Manager / EAS_PASSWORD）
+    ├── terminal.rs           # （P10）终端隐藏输入与中断信号（Unix / Windows 分平台）
+    ├── secure_fs.rs          # （P10）临时文件/目录安全权限（Unix 0700/0600 / Windows 每用户 ACL）
     ├── error.rs              # thiserror 错误类型 + 退出码
     ├── wbxml/
     │   ├── mod.rs
@@ -143,7 +145,8 @@ eas-cli/
     │   └── certs.rs          # （P8）收件人证书查找/校验/缓存
     ├── html_text.rs          # 纯函数 HTML → 可读文本
     ├── mime.rs               # 用 mail-builder 构建 MIME
-    └── smime.rs              # （P8）S/MIME 检测、解密/验签、签名、加密
+    ├── smime.rs              # （P8）S/MIME 检测、解密/验签、签名、加密
+    └── smime_windows.rs      # （P10）Windows 原生证书库 CMS 后端（CryptoAPI 薄封装）
 ```
 
 ### 3.2 依赖选型
@@ -157,12 +160,15 @@ eas-cli/
 | 时间 | `chrono`（serde） | 解析 `DateReceived` 的 ISO-8601，本地时区显示 |
 | MIME 构建 | `mail-builder` | 组装发信 MIME（multipart、附件、UTF-8 header 编码） |
 | MIME 解析 | `mail-parser`（按需） | 解析/提取正文片段（如 HTML→text 兜底） |
-| 凭据 | `keyring` 或直接调 `security` CLI | macOS login keychain 的通用密码项 |
+| 凭据 | macOS：`security` CLI；Windows：`windows-sys` Credential Manager | macOS login keychain / Windows 凭据管理器通用凭据项 |
 | Base64 | `base64` | 附件 Data 解码 |
 | 错误 | `thiserror`（库层）+ `anyhow`（main） | |
 | 路径 | `dirs` | 配置/数据目录 |
+| 平台 API（仅 Windows） | `windows-sys` | 凭据管理器、控制台输入/信号、`crypt32` 原生证书库 CMS |
+| 平台 API（仅 Unix） | `libc` | `target.'cfg(unix)'.dependencies`；信号/self-pipe/poll |
 
 > 不引入 tokio/reqwest：串行 CLI 用不上 async，`ureq` 足够且编译快。
+> Windows 构建需要 MSVC Build Tools（`rusqlite` bundled 与 `ring`/rustls 需要 C 编译器）。
 
 ---
 
@@ -424,7 +430,11 @@ sync(folder):
 
 ### 5.1 SQLite schema
 
-数据库：`~/Library/Application Support/eas-cli/eas.db`
+数据库路径（按平台）：
+- macOS：`~/Library/Application Support/eas-cli/eas.db`
+- Linux：`$XDG_DATA_HOME/eas-cli/eas.db`（`dirs::data_dir()`）
+- Windows：`%LOCALAPPDATA%\eas-cli\eas.db`（`dirs::data_local_dir()`；不用 Roaming，避免同步数据库/附件）
+
 schema 版本记在 `PRAGMA user_version`（当前 v2；v1→v2 自动迁移新增 `body_html` / `html_state`，保留旧数据）。
 
 ```sql
@@ -505,11 +515,17 @@ CREATE TABLE IF NOT EXISTS cert_cache (
 
 搜索：MVP（P7）用 `LIKE`（`--search`）即可；需要 FTS5 时再加 `message_fts` 虚表（rusqlite bundled 支持 FTS5）。
 
-附件本地存储：`~/Library/Application Support/eas-cli/attachments/<server_id_safe>/<display_name>`，下载时写入并在 `attachment.local_path` 记录。
+附件本地存储：macOS 为 `~/Library/Application Support/eas-cli/attachments/<server_id_safe>/<display_name>`，Windows 为 `%LOCALAPPDATA%\eas-cli\attachments\<server_id_safe>\<display_name>`；下载时写入并在 `attachment.local_path` 记录。
 
 ### 5.2 配置文件
 
-`~/.config/eas-cli/config.toml`：
+macOS / Linux 默认路径：`~/.config/eas-cli/config.toml`。Windows 支持两种配置路径（均可读取/保存）：
+1. `%APPDATA%\eas-cli\config.toml`（canonical，`dirs::config_dir()`）
+2. `%USERPROFILE%\.config\eas-cli\config.toml`（兼容路径）
+
+解析顺序：`--config PATH` 显式覆盖 > 存在 `%APPDATA%` 路径则用它 > 否则存在 `~/.config` 路径则用它 > 都不存在时默认用 `%APPDATA%`（`login`/保存新建）。两者同时存在时使用 `%APPDATA%` 并在 stderr 提示一次。Windows 错误提示使用 `USERPROFILE`/`APPDATA` 而非 `HOME`。
+
+配置内容示例（Windows 路径同样适用）：
 
 ```toml
 [account]
@@ -523,17 +539,18 @@ filter_type  = 6        # 3 个月
 window_size  = 25
 max_pages    = 40
 
-[smime]                 # 可选；整段缺失时使用默认值（macOS 钥匙串 security cms）
+[smime]                 # 可选；整段缺失时使用默认值（macOS 钥匙串 security cms / Windows 原生证书库）
 pfx_path         = "/path/to/signer.pfx"  # 设置后优先 openssl 本地解密/验签（不弹钥匙串）
 pfx_password_env = "EAS_PFX_PASSWORD"     # p12 密码从该环境变量读取，绝不入 config/DB/日志
 ca_file          = "/path/to/chain.pem"   # 可选；未设置时验签用 -noverify 并标注未校验证书链
 default_mode     = "sign_encrypt"         # 可选：plain | sign | encrypt | sign_encrypt（CLI --sign/--encrypt 覆盖）
+cert_thumbprint  = "AABB..."              # 可选（Windows）；指定 CurrentUser\My 中 S/MIME 身份证书 SHA-1 指纹
 ```
 
 ### 5.3 凭据
 
-- 密码只放 macOS Keychain（通用密码项：service=`eas-cli`，account=`{email}`），用 `keyring` crate 或 `security add-generic-password` 存取
-- `eas-cli login` 交互输入（不回显）→ 写 Keychain；`--password-stdin` 供自动化
+- 密码只放系统凭据存储：macOS Keychain（通用密码项：service=`eas-cli`，account=`{email}`，`security` CLI）；Windows 凭据管理器（通用凭据：`TargetName = eas-cli:<email>`，`UserName = {email}`，持久化 `CRED_PERSIST_LOCAL_MACHINE`，密码按 UTF-16LE 存 blob）
+- `eas-cli login` 交互输入（不回显）→ 写系统凭据存储；`--password-stdin` 供自动化
 - 环境变量 `EAS_PASSWORD` 可覆盖（测试/脚本用，文档中注明不安全）
 - 密码永不写入 config/db/日志；错误输出里对 Authorization 与密码做脱敏
 - 密码来源（一次性引导）：Obsidian 笔记 `个人/账号/邮箱.md` 里的「Mac 专用密码」；客户端运行时不依赖 Obsidian
@@ -701,10 +718,27 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 - **P8b 实现**（已完成）：`src/eas/resolve.rs`（page 10 请求/响应）；`src/service/certs.rs` + `src/store/cert_cache.rs`（证书校验、选择最新有效、缓存优先→GAL→自身 pfx 兜底、`certs` 命令）；`src/smime.rs` + `src/service/send.rs` + `src/mime.rs`（pfx 提取→sign→encrypt，sign-only/encrypt-only/sign-then-encrypt，外层 `application/pkcs7-mime`，用户可见输出不泄露 Bcc；任一收件人缺有效证书则失败不发送）；`[smime] default_mode` 与 CLI `--sign/--encrypt/--pfx/--pfx-pass-stdin`。
 - **真实公司 pfx 联调（2026-12-22 已完成）**：`eas-cli send --sign --encrypt --pfx ~/path/to/identity.pfx --pfx-pass-stdin` 从本人发给本人成功；同步回取 `smime.p7m` 后经钥匙串 `security cms -D` + 内层 `openssl cms -verify` 得到 `decrypted_and_verified`（签名者 `CN=张三, emailAddress=alice@example.com`，issuer EXAMPLE-CA），解密正文与发送内容一致（CRLF 归一化）；另用从 pfx 提取的 EXAMPLE-CA 公共证书作临时 `ca_file` 重跑，证书链校验通过且无 warning。测试信已永久删除；pfx 密码仅经 stdin 传入子进程，临时 CA/config/输出已清理。Apple Mail GUI 打开未单独执行。
 
+### 8.3 Windows 原生证书库（P10 计划）
+
+- **后端选择**：`[smime] pfx_path` / `--pfx` 配置时仍优先 openssl（跨平台不变）；未配置时 macOS 用 `security cms`，Windows 用原生证书库（`SmimeBackend::WindowsStore`）。
+- **证书库**：默认只打开 `CurrentUser\My`（只读）；找不到身份时报错并提示用 `[smime] cert_thumbprint` 指定。
+- **身份选择**：有私钥、当前有效（NotBefore ≤ now ≤ NotAfter）、EKU 含 emailProtection（或无 EKU）、SAN `rfc822Name` 或 Subject email 匹配当前账号邮箱；多个匹配取 NotAfter 最新，仍不唯一则报错要求配置 `cert_thumbprint`。
+- **收信**：
+  - 解密：`CryptDecryptMessage`（`CRYPT_DECRYPT_MESSAGE_PARA` 引用系统证书库）
+  - 验签：opaque `CryptVerifyMessageSignature`、detached `CryptVerifyDetachedMessageSignature`；签名者 Subject/Issuer 从 `CMSG_SIGNER_INFO_PARAM` + 证书查询取得，不依赖 openssl
+  - 证书链：配置 `ca_file` 时加入临时 extra store 并校验证书链；未配置时沿用「仅验签名 + 标注未校验证书链」语义
+- **发信**：
+  - 签名：`CryptSignMessage`（SHA-256，opaque attached，与现有格式一致）
+  - 加密：`CryptEncryptMessage`（AES-128-CBC `szOID_NIST_AES128_CBC`，收件人证书沿用 `cert_cache`/GAL）
+  - 私钥只通过系统 store/CNG 使用，不导出、不落临时文件；可能触发智能卡/PIN 系统弹窗，需在文档说明
+- **分平台抽象**：证书选择、错误映射、pipeline 衔接通过 trait 封装以便离线 mock 单测；CryptoAPI 调用保持薄封装；不提交任何测试证书/私钥（Windows CI 运行时生成临时证书并清理）。
+
+---
+
 ## 9. 安全与运维
 
 - 日志：默认只写 stderr；`RUST_LOG=debug` 可开调试，但**所有请求头（Authorization）与密码字段脱敏**
-- 本地 DB 与附件目录权限 0600/0700；不加密（用户目录内）
+- 本地 DB 与附件目录权限：Unix 0600/0700；Windows 依赖 `%TEMP%`/`%LOCALAPPDATA%` 当前用户 ACL（临时私密材料不放宽权限）；不加密（用户目录内）
 - 网络：只访问配置的 server；不验证 SSL 跳过（`--insecure` 不提供）
 - 频率：同步串行请求，服务器响应 ~0.2s；翻页时 每页之间无额外 sleep（必要时 50–100ms）
 - 凭据：见 §5.3
@@ -724,6 +758,12 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | `security cms -S` / `openssl cms -encrypt` 组合的互操作性（算法、编码） | 对方客户端解不开 | 已实测（2026-12-22）：真实公司 pfx 经 eas-cli `send --sign --encrypt` 自发自收，回取附件经钥匙串解密+内层验签得 `decrypted_and_verified`，临时 `ca_file` 验证 EXAMPLE-CA 链通过；Apple Mail/对方客户端实际打开未单独执行 |
 | EAS 12.0 是 2007 年代协议，某些服务器行为不标准（例如 `MoreAvailable`、空响应） | 兼容性 | spike 抓包作回归夹具；改动前后跑 decode 测试 |
 | 文件夹 server_id 可能变化（如服务器重建） | 本地 folder 映射错 | `sync --folders` 刷新；按 name 可查 |
+| Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | 薄封装 + trait mock 单测；4090-1win 上做真实邮件加密/解密/签名/验签联调；失败回退 `pfx_path` + openssl |
+| Windows 证书库多身份 / 无身份 / 智能卡 PIN 弹窗 | 选错身份或挂起 | 按邮箱 + 有效期选最新；新增 `cert_thumbprint` 消歧；文档说明超时与前端提示 |
+| Windows 无 `openssl`（pfx 路径与部分验证依赖） | 工具链不完整 | 原生证书库作为默认后端，不依赖 openssl；pfx 路径明确报错提示需安装 openssl |
+| Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | 薄封装 + trait mock 单测；4090-1win 上做真实邮件加密/解密/签名/验签联调；失败回退 `pfx_path` + openssl |
+| Windows 证书库多身份 / 无身份 / 智能卡 PIN 弹窗 | 选错身份或挂起 | 按邮箱 + 有效期选最新；新增 `cert_thumbprint` 消歧；文档说明超时与前端提示 |
+| Windows 无 `openssl`（pfx 路径与部分验证依赖） | 工具链不完整 | 原生证书库作为默认后端，不依赖 openssl；pfx 路径明确报错提示需安装 openssl |
 
 ## 11. 参考资料
 

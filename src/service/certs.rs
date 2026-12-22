@@ -282,10 +282,13 @@ pub fn parse_certificate_der(der: &[u8], runner: &dyn CommandRunner) -> Result<C
     if der.is_empty() {
         return Err(Error::Protocol("certificate data is empty".to_string()));
     }
+    // Windows 上 OpenSSL 从 stdin 读取 DER 会因控制台文本模式丢字节；
+    // 统一转成 PEM 文本再传给 stdin，两平台行为一致。
+    let pem = crate::smime::der_to_pem_certificate(der);
     let metadata_args: Vec<String> = [
         "x509",
         "-inform",
-        "DER",
+        "PEM",
         "-noout",
         "-subject",
         "-issuer",
@@ -301,18 +304,30 @@ pub fn parse_certificate_der(der: &[u8], runner: &dyn CommandRunner) -> Result<C
     .iter()
     .map(|arg| arg.to_string())
     .collect();
-    let metadata = runner.run("openssl", &metadata_args, &[], Some(der), OPENSSL_TIMEOUT)?;
+    let metadata = runner.run(
+        "openssl",
+        &metadata_args,
+        &[],
+        Some(pem.as_bytes()),
+        OPENSSL_TIMEOUT,
+    )?;
     if !metadata.success {
         return Err(Error::Protocol(format!(
             "openssl x509 parse failed: {}",
             failure_detail(&metadata)
         )));
     }
-    let email_args: Vec<String> = ["x509", "-inform", "DER", "-noout", "-email"]
+    let email_args: Vec<String> = ["x509", "-inform", "PEM", "-noout", "-email"]
         .iter()
         .map(|arg| arg.to_string())
         .collect();
-    let email_output = runner.run("openssl", &email_args, &[], Some(der), OPENSSL_TIMEOUT)?;
+    let email_output = runner.run(
+        "openssl",
+        &email_args,
+        &[],
+        Some(pem.as_bytes()),
+        OPENSSL_TIMEOUT,
+    )?;
     if !email_output.success {
         return Err(Error::Protocol(format!(
             "openssl x509 email extraction failed: {}",
