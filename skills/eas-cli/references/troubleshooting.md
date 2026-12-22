@@ -127,7 +127,7 @@
 
 ### 下载
 
-- `configuration error: invalid output path ...`（空、尾部 `/`、含 `..`、非 UTF-8、无文件名）
+- `configuration error: invalid output path ...`（尾部 `/`、含 `..`、非 UTF-8、无文件名）；空 `-o`（`-o ''`）由 clap 作为用法错误拒绝（`error: a value is required for '--output <PATH>' but none was supplied`，退出 2）
 - `configuration error: refusing to use attachment directory that is not a real directory (symlink,
   junction, reparse point, or non-directory): <path>`
   - 该检查只适用于**默认附件目录** `attachments_dir` 及其 server_id 子目录（Windows 拒绝
