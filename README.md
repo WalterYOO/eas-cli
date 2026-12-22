@@ -1,18 +1,187 @@
 # eas-cli
 
-用 Rust 写的 macOS 命令行邮件客户端，通过 **EAS 12.0**（ActiveSync）访问公司邮箱
-（`alice@example.com` @ `mail.example.com`）。
+用 Rust 写的 macOS 命令行邮件客户端，通过 **EAS 12.0**（Exchange ActiveSync）访问邮箱：同步、本地查看/搜索、附件下载、发信、已读/移动/删除、S/MIME 收信解密/验签与发信签名/加密。
 
 - 设计文档：[DESIGN.md](DESIGN.md)
-- 开发计划：[PLAN.md](PLAN.md)
+- 开发计划与验收记录：[PLAN.md](PLAN.md)
+- 协议与环境实测笔记：[docs/eas-notes.md](docs/eas-notes.md)
 
-## 当前状态
+## 功能概览
 
-**设计阶段**（2026-12-22）。协议已由 Python spike 验证（FolderSync / Sync / ItemOperations / SendMail 全通），代码骨架尚未开始。
+- 账号与凭据：`login` 验证凭据（FolderSync）并把密码存入 macOS Keychain（service `eas-cli`）；`whoami` 查看当前配置。
+- 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch）。
+- 附件：`attachments`、`download`（安全文件名、重名去重、原子写入）。
+- 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`）。
+- 状态变更：`mark`（已读/未读）、`move`、`delete`（默认移入已删除，`--permanent` 永久删除）。
+- S/MIME 收信：自动检测 `smime.p7m`（加密）/ `smime.p7s`（签名），`read` / `smime show` 解密/验签后展示正文与签名者摘要；不把解密明文写回数据库。
+- S/MIME 发信：`certs` 查询/缓存收件人证书（GAL ResolveRecipients），`send --sign` / `--encrypt` / `--sign --encrypt` 生成 CMS 签名/加密邮件；缺任一收件人有效证书时报错不发送。
 
-协议验证产物与笔记：`~/scratch/2026-12-21-eas-spike/`
+## 依赖
 
-## 为什么自己做
+- macOS（Keychain 读写与默认 S/MIME 解密/验签依赖系统自带 `security` 命令）
+- Rust 工具链（edition 2021，离线构建使用仓库内 `Cargo.lock`）
+- `openssl`（合成证书测试需要 OpenSSL >= 3.5 才启用 `-not_before/-not_after` 用例，否则自动跳过）
 
-网易邮箱大师要求比 EAS 12.0 更新的协议版本，公司网关只提供到 12.0；macOS 自带 Mail 走的 EWS 端点 404；
-IMAP/SMTP 只在公司内网可达。EAS 12.0 是外网环境下唯一可用的路径，而它的收发信命令集已够用。
+## 构建与安装
+
+```bash
+cargo build --release --offline --locked
+./target/release/eas-cli --version
+# 可选：放进 PATH
+install -m 755 target/release/eas-cli ~/.local/bin/eas-cli
+```
+
+## 快速开始
+
+```bash
+# 1. 配置账号（server 只填主机名，不带 https://、端口或路径）
+eas-cli login --email you@example.com --server mail.example.com
+#    脚本/自动化可用 --password-stdin 从标准输入第一行读取密码；交互式 TTY 不回显
+
+# 2. 查看文件夹（同时显示本地缓存的总数/未读数）
+eas-cli folders
+
+# 3. 同步收件箱到本地 SQLite（默认 3 个月过滤）
+eas-cli sync
+
+# 4. 列出并读取本地邮件
+eas-cli list -n 10
+eas-cli read 1
+
+# 5. 发信（--dry-run 只打印 MIME 摘要，不联网、不取密码）
+eas-cli send --to bob@example.com --subject "测试主题" --body "hello from eas-cli"
+```
+
+### 登录与凭据
+
+- 密码默认存入 macOS Keychain（`security add-generic-password -s eas-cli -a <email>`）；也可用环境变量 `EAS_PASSWORD` 临时覆盖（不安全，仅供脚本/测试）。
+- 配置文件默认 `~/.config/eas-cli/config.toml`（权限 0600），可用全局 `--config PATH` 覆盖。
+- 同一账号重复 `login` 会更新密码/服务器并**保留 `device_id`**；换成不同邮箱会替换配置中的账号、生成新的 `device_id`，旧 Keychain 条目保留不动并在 stderr 提示。
+- `--server` 必须为裸主机名；`--email` 必须为 `local@domain` 形式；非法输入在联网前报错（退出码 1，stdout 为空）。
+
+## 命令行示例
+
+`<id>` 可以是本地数字 id（`list`/`search` 输出的 id 列）或 ServerId 的唯一前缀；默认文件夹为收件箱（server_id `1`），`-f/--folder` 接受显示名（如 `收件箱`）或 server_id。
+
+```bash
+# 同步
+eas-cli sync                         # 默认收件箱；增量只拉变化
+eas-cli sync -f 垃圾邮件
+eas-cli sync --all                   # 所有邮件类型文件夹
+eas-cli sync --json                  # 结构化结果，含数值 elapsed_ms
+eas-cli sync --quiet                 # cron/脚本：抑制 stdout/stderr 正常输出（错误仍输出）
+eas-cli sync --quiet --json          # 静默 + JSON
+
+# 查看与搜索
+eas-cli folders --json
+eas-cli list -f 收件箱 --unread -n 20
+eas-cli search "关键字" -f 收件箱 --unread -n 10 --json
+eas-cli read 1 --json
+
+# 附件
+eas-cli attachments 1
+eas-cli download 1 1                # 写入默认 attachments 目录
+eas-cli download 1 1 -o /tmp/file.bin
+
+# 发信
+eas-cli send --to bob@example.com,carol@example.com --cc dave@example.com \
+  --subject "周报" --body-file report.txt --attach report.pdf
+eas-cli send --to bob@example.com --subject "HTML" --body "<b>hi</b>" --html
+eas-cli send --to bob@example.com --bcc secret@example.com --subject "hi" --body "x"
+# 注意：EAS raw SendMail 没有独立信封参数，Bcc 地址会写入提交给服务器的 raw MIME 头以完成路由；
+# CLI 输出（human/JSON/dry-run）只显示 Bcc 数量，不展示地址。
+
+# 状态变更（成功后才更新本地库；失败不改本地状态）
+eas-cli mark 1 --read
+eas-cli mark 1 --unread
+eas-cli move 1 垃圾邮件
+eas-cli delete 1                     # 移入已删除文件夹
+eas-cli delete 1 --permanent         # 永久删除
+```
+
+## S/MIME
+
+### 配置
+
+`config.toml` 可选 `[smime]` 段（整段缺失时使用默认值）：
+
+```toml
+[smime]
+pfx_path = "/path/to/identity.pfx"     # PKCS#12 身份文件；设置后优先用 openssl（非交互、不弹钥匙串）
+pfx_password_env = "EAS_PFX_PASSWORD"  # p12 密码从该环境变量读取（默认 EAS_PFX_PASSWORD）
+ca_file = "/path/to/chain.pem"         # 可选；验签校验证书链，未设则 -noverify 并标注未校验证书链
+default_mode = "plain"                 # 可选：plain | sign | encrypt | sign_encrypt（CLI --sign/--encrypt 覆盖）
+```
+
+- pfx 密码只经环境变量或 stdin 传给 `openssl` 子进程，不进入命令行参数、配置文件、数据库或日志。
+- `pfx_path` 已配置但对应环境变量未设置时返回明确配置错误（不静默回退钥匙串）。
+
+### 收信（解密 / 验签）
+
+```bash
+eas-cli sync
+eas-cli read <id>            # 检测 S/MIME 后自动尝试解密/验签并展示正文
+eas-cli smime show <id> --json
+```
+
+- 加密邮件（`smime.p7m`）：配置了 `pfx_path` 时用 `openssl pkcs12` + `openssl cms -decrypt`；否则用 `security cms -D`（使用登录钥匙串中的 S/MIME 身份，首次可能弹钥匙串授权框，锁屏/无人值守会等待）。
+- 解密出的 signedData / MIME 会继续拆包：内层签名用 `openssl cms -verify`（未配置 `ca_file` 时 `-noverify`），MIME 正文（text/plain 优先，其次 text/html）解 base64/quoted-printable/charset 后展示。
+- 签名邮件（`smime.p7s` detached）：显示签名者证书摘要与正文；EAS 同步下来的 `Body` 是服务器提取后的文本而非原始签名 MIME 实体，验签通常返回 `verification_failed`，不会冒充 valid。
+- 解密/验签过程中产生的临时文件在 0700 临时目录内、权限 0600，结束后自动清理；解密明文不写入 `message.body_text`。
+- 失败时 `read` 不崩溃：human 输出显示 S/MIME 状态与脱敏错误信息，JSON 的 `smime` 字段包含 `kind`/`status`/`signer`/`body_text`/`warning`/`error`。
+
+### 发信（签名 / 加密）
+
+```bash
+# 查询并缓存收件人证书（默认缓存优先，未命中查 GAL；--refresh 强制重查）
+eas-cli certs bob@example.com --json
+eas-cli certs alice@example.com bob@example.com --refresh
+
+# 仅签名（需要 pfx）
+EAS_PFX_PASSWORD=... eas-cli send --to bob@example.com --subject "签名" --body "hi" --sign
+# 仅加密（不需要 pfx；收件人证书 = To + Cc + Bcc + 自己）
+eas-cli send --to bob@example.com --subject "加密" --body "hi" --encrypt
+# 先签名后加密
+EAS_PFX_PASSWORD=... eas-cli send --to bob@example.com --subject "密文" --body "hi" --sign --encrypt
+# 临时指定 pfx / 从 stdin 读 pfx 密码（不与 --body-file - 同用）
+eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/id.pfx --pfx-password-stdin
+```
+
+- 模式：`--sign`（仅签名，opaque `application/pkcs7-mime; smime-type=signed-data`）、`--encrypt`（仅加密，`enveloped-data`，AES-128-CBC）、两者同用为 sign-then-encrypt；都不加为普通明文（与 P5 一致）。
+- 加密前对全部收件人（To + Cc + Bcc + 自己，去重）取有效证书：缓存 → 未命中一次 `ResolveRecipients`（每个地址独立 `<To>`）→ 写 `cert_cache`（source=`gal`）→ 仍缺则报错并列出缺失地址与原因，**不发送、不降级明文**。自身证书可回退从所配置 pfx 的 signer cert 提取。
+- 证书校验：有效期、EKU `emailProtection`、KeyUsage 加密用途、证书 email 与地址匹配；多张取最新有效（最晚 `notAfter`）。
+- `--dry-run` 不联网、不读 pfx、不取证书，输出模式与外层头摘要（不泄露 Bcc 地址）。
+- pfx 支持旧 PBE 算法回退（`openssl pkcs12 -legacy`）；临时提取的 `key.pem`/`signer.pem`/`chain.pem` 位于 0700 目录、0600 权限，成功/失败后清理。
+
+## 本地数据
+
+- SQLite：`~/Library/Application Support/eas-cli/eas.db`（`message` / `attachment` / `folder` / `sync_state` / `cert_cache` / `account` 等表）
+- 附件默认目录：`~/Library/Application Support/eas-cli/attachments`
+- 上述路径随 `HOME` 变化；测试/演练可用隔离的 `HOME` + `--config PATH`。
+
+## 输出约定与退出码
+
+- 默认 human 输出（表格/详情）；`--json` 输出结构化 JSON。`--json` 下错误信息始终写 stderr，stdout 不输出半截 JSON。
+- 退出码：`0` 成功；`1` 一般/配置/数据库/输入错误；`2` 用法错误（clap 参数解析）；`3` 认证失败；`4` 网络错误；`5` 协议/WBXML/服务器 Status 错误；`130`/`143` 被 SIGINT/SIGTERM 中断。
+- 错误/S-MIME 诊断摘要经脱敏与截断，不打印密码、私钥或完整子进程敏感 stderr。
+
+## 已知限制
+
+- 目标服务器上 `SaveInSentItems=1` 不生效，发出的信不会自动出现在「已发送」。
+- 移动邮件（MoveItems）后服务器不会向源/目标文件夹下发 Sync 变更事件；客户端成功后本地 relocate 消息行/更新 ServerId。
+- EAS Body 对加密邮件为空、对签名邮件是提取后的文本，无法离线复现原始签名 MIME 实体，detached 验签可能为 `verification_failed`。
+- `security cms` 访问钥匙串身份可能弹授权框；自动化场景建议配置 `[smime] pfx_path` + 环境变量密码。
+- `cert_cache` 的 `certs` 命令当前仍需能解析凭据/构造 Transport（与其它联网命令一致）；全缓存命中时不会实际发请求。
+- 未实现：Ping 长轮询（`watch`）、HTML 正文渲染（`read --html`）；`read` 只展示文本正文（HTML 邮件按文本/去标签内容展示）。
+
+## 开发与测试
+
+```bash
+cargo fmt --check
+cargo build --offline --locked
+cargo test --offline --locked                              # 单元测试 + tests/cli.rs 集成测试
+cargo clippy --offline --locked --all-targets -- -D warnings
+cargo build --release --offline --locked
+```
+
+测试全部离线运行：使用 mock transport、临时目录与测试时生成的合成证书/密钥/消息，不含真实凭据、私钥或邮件内容。

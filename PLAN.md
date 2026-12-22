@@ -19,7 +19,7 @@
 | P6 | 邮件状态变更（已读/移动/删除） | ✅ 已完成 2026-12-22 | 三种操作后服务器侧同步回读验证 |
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | ✅ 已完成 2026-12-22 | 二次 `sync` 只拉变化；`search` 有结果 |
 | P8 | S/MIME 解密/验签 | ✅ 8a/8b 完成 2026-12-22（真实 pfx 联调待授权） | 用钥匙串身份解密 smime.p7m 并打印正文 |
-| P9 | 凭据/配置收尾 + 发布 | 待开始 | `login` 存 Keychain；README/帮助完整 |
+| P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9。P4/P5 可并行。
 
@@ -276,18 +276,24 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 
 ---
 
-## P9 · 收尾与发布
+## P9 · 收尾与发布（已完成）
 
 任务：
-- [ ] `login` 流程打磨（检查已有配置、domain 支持、错误提示）
-- [ ] `--help` / README（安装、登录、命令示例）
-- [ ] 退出码规范、错误信息友好化
-- [ ] `cargo clippy`、`cargo fmt`、单元/集成测试清理
-- [ ] 可选：`brew` 安装说明 / release build
-- [ ] 可选：Ping 长轮询（`watch` 命令）
-- [ ] 可选：HTML 正文渲染（存 `body_html`，`read --html` 或转文本）
+- [x] `login` 流程打磨（检查已有配置、domain 支持、错误提示）
+- [x] `--help` / README（安装、登录、命令示例）
+- [x] 退出码规范、错误信息友好化
+- [x] `cargo clippy`、`cargo fmt`、单元/集成测试清理
+- [x] 可选：release build（`cargo build --release --offline --locked` 通过；README 含安装说明，未制作 brew formula）
+- [ ] 可选：Ping 长轮询（`watch` 命令）——按计划跳过
+- [ ] 可选：HTML 正文渲染（存 `body_html`，`read --html` 或转文本）——按计划跳过（`send --html` 仅控制发信内容类型）
 
 **验收**：新机器上照 README 三步能跑通 `login → folders → sync → list → read → send`。
+
+**验收记录（2026-12-22，主控实测）**：
+- 离线五条：`cargo fmt --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（403 单测 + `tests/cli.rs` 4 集成测试）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全通过；release 二进制 `eas-cli 0.1.0`。
+- 真实环境冒烟（P9 release 二进制）：`--version`/`--help`；error 路径 `login --email bad` / `--server https://x` exit 1、stdout 空、stderr 带明确提示；缺配置 exit 1 带 `run eas-cli login first`；正常 HOME Keychain 下 `whoami`、`folders` 正常；`list --json`、`read`（含签名邮件 S/MIME 状态行）正常；`send --dry-run` 正常；`sync` 在隔离 HOME 下因钥匙串路径问题按预期鉴权失败（真实 Keychain 可用）。
+- 独立审查一轮：可合入，无 blocker/should-fix；4 条 nit（DESIGN §6 旧 `read --html` 已随文档更新修正；测试断言笔误、login 写 Keychain/config 顺序、邮箱小写化残留旧 Keychain 条目为无害边缘）。
+- 真实公司 pfx 的 S/MIME 签名+加密联调与真实 p7m 解密：因 auto mode 禁止把 pfx 密码字面写入命令，待用户授权后补测（离线合成证书测试已覆盖，签名/加密/仅加密真实 EAS 链路已用合成 pfx 与真实 GAL 证书分别验证）。
 
 ---
 
