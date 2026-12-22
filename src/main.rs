@@ -35,7 +35,7 @@ use crate::service::send as send_service;
 use crate::service::smime as smime_service;
 use crate::service::sync as sync_service;
 use crate::smime::{SignMode, SmimeKind, SmimeResult, SmimeStatus, SystemRunner};
-use crate::store::{FolderStats, SearchResult, Store, StoredAttachment, StoredMessage};
+use crate::store::{FolderStats, SearchResult, SeqMessage, Store, StoredAttachment, StoredMessage};
 
 fn main() {
     let cli = Cli::parse();
@@ -63,12 +63,16 @@ fn run(cli: Cli) -> Result<()> {
             unread,
             limit,
             search,
+            by_id,
+            reverse,
         } => run_list(
             &config_path,
             folder.as_deref(),
             unread,
             limit,
             search.as_deref(),
+            by_id,
+            reverse,
             cli.json,
         ),
         Command::Search {
@@ -84,13 +88,58 @@ fn run(cli: Cli) -> Result<()> {
             limit,
             cli.json,
         ),
-        Command::Read { id, fetch } => run_read(&config_path, &id, fetch, cli.json),
-        Command::Attachments { id } => run_attachments(&config_path, &id, cli.json),
+        Command::Read {
+            target,
+            by_id,
+            latest,
+            reverse,
+            folder,
+            fetch,
+        } => run_read(
+            &config_path,
+            target.as_deref(),
+            by_id,
+            latest,
+            reverse,
+            folder.as_deref(),
+            fetch,
+            cli.json,
+        ),
+        Command::Show {
+            target,
+            by_id,
+            latest,
+            reverse,
+            folder,
+        } => run_show(
+            &config_path,
+            target.as_deref(),
+            by_id,
+            latest,
+            reverse,
+            folder.as_deref(),
+            cli.json,
+        ),
+        Command::Attachments {
+            target,
+            by_id,
+            folder,
+        } => run_attachments(&config_path, &target, by_id, folder.as_deref(), cli.json),
         Command::Download {
-            id,
+            target,
             attach_id,
             output,
-        } => run_download(&config_path, &id, &attach_id, output.as_deref(), cli.json),
+            by_id,
+            folder,
+        } => run_download(
+            &config_path,
+            &target,
+            by_id,
+            folder.as_deref(),
+            &attach_id,
+            output.as_deref(),
+            cli.json,
+        ),
         Command::Send {
             to,
             cc,
@@ -127,13 +176,52 @@ fn run(cli: Cli) -> Result<()> {
             cli.json,
         ),
         Command::Certs { emails, refresh } => run_certs(&config_path, &emails, refresh, cli.json),
-        Command::Mark { id, read, unread } => {
-            run_mark(&config_path, &id, read && !unread, cli.json)
-        }
-        Command::Move { id, folder } => run_move(&config_path, &id, &folder, cli.json),
-        Command::Delete { id, permanent } => run_delete(&config_path, &id, permanent, cli.json),
+        Command::Mark {
+            target,
+            by_id,
+            folder,
+            read,
+            unread,
+        } => run_mark(
+            &config_path,
+            &target,
+            by_id,
+            folder.as_deref(),
+            read && !unread,
+            cli.json,
+        ),
+        Command::Move {
+            target,
+            destination,
+            by_id,
+            folder,
+        } => run_move(
+            &config_path,
+            &target,
+            by_id,
+            folder.as_deref(),
+            &destination,
+            cli.json,
+        ),
+        Command::Delete {
+            target,
+            by_id,
+            folder,
+            permanent,
+        } => run_delete(
+            &config_path,
+            &target,
+            by_id,
+            folder.as_deref(),
+            permanent,
+            cli.json,
+        ),
         Command::Smime { action } => match action {
-            SmimeAction::Show { id } => run_smime_show(&config_path, &id, cli.json),
+            SmimeAction::Show {
+                target,
+                by_id,
+                folder,
+            } => run_smime_show(&config_path, &target, by_id, folder.as_deref(), cli.json),
         },
     }
 }
@@ -334,6 +422,39 @@ fn local_account(store: &Store, account: &AccountConfig) -> Result<store::Accoun
     })
 }
 
+/// 默认 seq 模式下在读取配置/打开数据库/联网之前校验 target 形态。
+fn validate_target_input(target: &str, by_id: bool) -> Result<()> {
+    if by_id {
+        Ok(())
+    } else {
+        read_service::parse_seq_target(target).map(|_| ())
+    }
+}
+
+/// 解析邮件 target：默认按文件夹内顺序序号（`folder` 省略为收件箱）；
+/// `by_id = true` 时沿用原有本地 id / ServerId 唯一前缀全局解析。
+fn resolve_cli_target(
+    store: &Store,
+    account: &AccountConfig,
+    folder: Option<&str>,
+    target: &str,
+    by_id: bool,
+) -> Result<read_service::ResolvedTarget> {
+    let local = local_account(store, account)?;
+    read_service::resolve_cli_target(store, local.id, folder, target, by_id)
+}
+
+/// 解析 `--latest`（`oldest = true` 为 `--latest --reverse` 的最旧一封）。
+fn resolve_cli_latest(
+    store: &Store,
+    account: &AccountConfig,
+    folder: Option<&str>,
+    oldest: bool,
+) -> Result<read_service::ResolvedTarget> {
+    let local = local_account(store, account)?;
+    read_service::resolve_latest_target(store, local.id, folder, oldest)
+}
+
 fn run_sync(
     config_path: &Path,
     folder: Option<&str>,
@@ -389,12 +510,15 @@ fn sync_output_text(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_list(
     config_path: &Path,
     folder: Option<&str>,
     unread: bool,
     limit: u32,
     search: Option<&str>,
+    by_id: bool,
+    reverse: bool,
     json: bool,
 ) -> Result<()> {
     let config = config::load(config_path)?;
@@ -402,12 +526,12 @@ fn run_list(
     let store = open_store()?;
     let local = local_account(&store, account)?;
     let folder = sync_service::resolve_folder(&store, local.id, folder)?;
-    let messages = store.list_messages(folder.id, unread, Some(limit), search)?;
+    let messages = store.list_messages_ranked(folder.id, unread, Some(limit), search, reverse)?;
 
     if json {
         println!("{}", to_json(&messages)?);
     } else {
-        print!("{}", format_message_table(&messages));
+        print!("{}", format_message_table(&messages, by_id));
     }
     Ok(())
 }
@@ -453,11 +577,30 @@ fn search_output(
     }
 }
 
-fn run_read(config_path: &Path, id: &str, force_fetch: bool, json: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn run_read(
+    config_path: &Path,
+    target: Option<&str>,
+    by_id: bool,
+    latest: bool,
+    reverse: bool,
+    folder: Option<&str>,
+    force_fetch: bool,
+    json: bool,
+) -> Result<()> {
+    if let Some(target) = target {
+        if !latest {
+            validate_target_input(target, by_id)?;
+        }
+    }
     let config = config::load(config_path)?;
     let account = config.require_account()?;
     let store = open_store()?;
-    let mut message = read_service::resolve_message(&store, id)?;
+    let mut message = if latest {
+        resolve_cli_latest(&store, account, folder, reverse)?.message
+    } else {
+        resolve_cli_target(&store, account, folder, target.unwrap_or_default(), by_id)?.message
+    };
     let resolve_password =
         |email: &str| keychain::resolve_password(email).map(|(_source, password)| password);
 
@@ -498,6 +641,178 @@ fn run_read(config_path: &Path, id: &str, force_fetch: bool, json: bool) -> Resu
         );
     }
     Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct ShowOutput<'a> {
+    seq: u32,
+    id: i64,
+    folder_id: i64,
+    folder_name: &'a str,
+    folder_server_id: &'a str,
+    server_id: &'a str,
+    received_at: Option<&'a str>,
+    from_addr: Option<&'a str>,
+    to_addrs: &'a [String],
+    cc_addrs: &'a [String],
+    subject: Option<&'a str>,
+    read: bool,
+    importance: u8,
+    message_class: Option<&'a str>,
+    body_state: &'a str,
+    has_attachments: bool,
+    smime: Option<&'a str>,
+    smime_hint: Option<&'static str>,
+    attachments: &'a [StoredAttachment],
+}
+
+/// 查看邮件元信息：只读本地 SQLite，不 Fetch、不联网、不取凭据、不输出正文。
+#[allow(clippy::too_many_arguments)]
+fn run_show(
+    config_path: &Path,
+    target: Option<&str>,
+    by_id: bool,
+    latest: bool,
+    reverse: bool,
+    folder: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    if let Some(target) = target {
+        if !latest {
+            validate_target_input(target, by_id)?;
+        }
+    }
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    let resolved = if latest {
+        resolve_cli_latest(&store, account, folder, reverse)?
+    } else {
+        resolve_cli_target(&store, account, folder, target.unwrap_or_default(), by_id)?
+    };
+    let message = resolved.message;
+    let folder = store.folder_by_id(message.folder_id)?.ok_or_else(|| {
+        Error::Db(format!(
+            "message {} references missing folder {}",
+            message.id, message.folder_id
+        ))
+    })?;
+    let seq = match resolved.seq {
+        Some(seq) => seq,
+        None => store
+            .message_seq(message.folder_id, message.id)?
+            .ok_or_else(|| Error::Db(format!("message {} has no sequence", message.id)))?,
+    };
+    let smime_status = message.smime.clone().or_else(|| {
+        crate::smime::detect_smime(&message).map(|kind| match kind {
+            SmimeKind::Encrypted => "encrypted".to_string(),
+            SmimeKind::Signed => "signed".to_string(),
+        })
+    });
+    let smime_hint = read_service::smime_hint(&message);
+    let output = ShowOutput {
+        seq,
+        id: message.id,
+        folder_id: folder.id,
+        folder_name: &folder.name,
+        folder_server_id: &folder.server_id,
+        server_id: &message.server_id,
+        received_at: message.received_at.as_deref(),
+        from_addr: message.from_addr.as_deref(),
+        to_addrs: &message.to_addrs,
+        cc_addrs: &message.cc_addrs,
+        subject: message.subject.as_deref(),
+        read: message.read,
+        importance: message.importance,
+        message_class: message.message_class.as_deref(),
+        body_state: &message.body_state,
+        has_attachments: message.has_attachments,
+        smime: smime_status.as_deref(),
+        smime_hint,
+        attachments: &message.attachments,
+    };
+    if json {
+        println!("{}", to_json(&output)?);
+    } else {
+        print!("{}", format_show_output(&output));
+    }
+    Ok(())
+}
+
+fn format_show_output(output: &ShowOutput<'_>) -> String {
+    let join_list = |items: &[String]| {
+        if items.is_empty() {
+            "-".to_string()
+        } else {
+            sanitize_cell(&items.join(", "))
+        }
+    };
+    let mut out = String::new();
+    out.push_str(&format!("seq: {}\n", output.seq));
+    out.push_str(&format!("id: {}\n", output.id));
+    out.push_str(&format!("server_id: {}\n", sanitize_cell(output.server_id)));
+    out.push_str(&format!("folder_id: {}\n", output.folder_id));
+    out.push_str(&format!(
+        "folder_name: {}\n",
+        sanitize_cell(output.folder_name)
+    ));
+    out.push_str(&format!(
+        "folder_server_id: {}\n",
+        sanitize_cell(output.folder_server_id)
+    ));
+    out.push_str(&format!(
+        "received_at: {}\n",
+        sanitize_cell(output.received_at.unwrap_or("-"))
+    ));
+    out.push_str(&format!(
+        "from_addr: {}\n",
+        sanitize_cell(output.from_addr.unwrap_or("-"))
+    ));
+    out.push_str(&format!("to_addrs: {}\n", join_list(output.to_addrs)));
+    out.push_str(&format!("cc_addrs: {}\n", join_list(output.cc_addrs)));
+    out.push_str(&format!(
+        "subject: {}\n",
+        sanitize_cell(output.subject.unwrap_or("(no subject)"))
+    ));
+    out.push_str(&format!("read: {}\n", output.read));
+    out.push_str(&format!("importance: {}\n", output.importance));
+    out.push_str(&format!(
+        "message_class: {}\n",
+        sanitize_cell(output.message_class.unwrap_or("-"))
+    ));
+    out.push_str(&format!(
+        "body_state: {}\n",
+        sanitize_cell(output.body_state)
+    ));
+    out.push_str(&format!("has_attachments: {}\n", output.has_attachments));
+    out.push_str(&format!(
+        "smime: {}\n",
+        sanitize_cell(output.smime.unwrap_or("-"))
+    ));
+    if let Some(hint) = output.smime_hint {
+        out.push_str(&format!("smime_hint: {}\n", sanitize_cell(hint)));
+    }
+    if output.attachments.is_empty() {
+        out.push_str("attachments: -\n");
+    } else {
+        out.push_str(&format!("attachments: {}\n", output.attachments.len()));
+        for attachment in output.attachments {
+            out.push_str(&format!(
+                "  - id={} display_name={} file_reference={} size={} is_inline={} content_id={} local_path={}\n",
+                attachment.id,
+                sanitize_cell(attachment.display_name.as_deref().unwrap_or("-")),
+                sanitize_cell(&attachment.file_reference),
+                attachment
+                    .size
+                    .map(|size| size.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                attachment.is_inline,
+                sanitize_cell(attachment.content_id.as_deref().unwrap_or("-")),
+                sanitize_cell(attachment.local_path.as_deref().unwrap_or("-")),
+            ));
+        }
+    }
+    out
 }
 
 struct UnavailableTransport;
@@ -561,11 +876,18 @@ fn process_smime_for_message(
     }
 }
 
-fn run_smime_show(config_path: &Path, id: &str, json: bool) -> Result<()> {
+fn run_smime_show(
+    config_path: &Path,
+    target: &str,
+    by_id: bool,
+    folder: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    validate_target_input(target, by_id)?;
     let config = config::load(config_path)?;
     let account = config.require_account()?;
     let store = open_store()?;
-    let mut message = read_service::resolve_message(&store, id)?;
+    let mut message = resolve_cli_target(&store, account, folder, target, by_id)?.message;
     let kind = crate::smime::detect_smime(&message).ok_or_else(|| {
         Error::InvalidInput(format!(
             "message {} ({}) is not an S/MIME message",
@@ -603,11 +925,20 @@ fn run_smime_show(config_path: &Path, id: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_attachments(config_path: &Path, id: &str, json: bool) -> Result<()> {
+fn run_attachments(
+    config_path: &Path,
+    target: &str,
+    by_id: bool,
+    folder: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    validate_target_input(target, by_id)?;
     let config = config::load(config_path)?;
-    let _account = config.require_account()?;
+    let account = config.require_account()?;
     let store = open_store()?;
-    let list = attachments_service::list_attachments(&store, id)?;
+    let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
+    let message_ref = resolved.message.id.to_string();
+    let list = attachments_service::list_attachments(&store, &message_ref)?;
 
     if json {
         println!("{}", to_json(&list.attachments)?);
@@ -617,17 +948,23 @@ fn run_attachments(config_path: &Path, id: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_download(
     config_path: &Path,
-    id: &str,
+    target: &str,
+    by_id: bool,
+    folder: Option<&str>,
     attach_id: &str,
     out_path: Option<&Path>,
     json: bool,
 ) -> Result<()> {
+    validate_target_input(target, by_id)?;
     let config = config::load(config_path)?;
     let account = config.require_account()?;
-    let (_source, password) = keychain::resolve_password(&account.email)?;
     let store = open_store()?;
+    let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
+    let message_ref = resolved.message.id.to_string();
+    let (_source, password) = keychain::resolve_password(&account.email)?;
     let attachments_dir = store::default_attachments_dir().ok_or_else(|| {
         Error::Config("cannot determine attachments directory (HOME unset?)".to_string())
     })?;
@@ -635,7 +972,7 @@ fn run_download(
     let outcome = attachments_service::download_attachment(
         &transport,
         &store,
-        id,
+        &message_ref,
         attach_id,
         out_path,
         &attachments_dir,
@@ -656,12 +993,22 @@ fn run_download(
     Ok(())
 }
 
-fn run_mark(config_path: &Path, id: &str, read: bool, json: bool) -> Result<()> {
+fn run_mark(
+    config_path: &Path,
+    target: &str,
+    by_id: bool,
+    folder: Option<&str>,
+    read: bool,
+    json: bool,
+) -> Result<()> {
+    validate_target_input(target, by_id)?;
     let config = config::load(config_path)?;
     let account = config.require_account()?;
     let store = open_store()?;
+    let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
+    let message_ref = resolved.message.id.to_string();
     // 先做本地校验（消息解析 / 本地 SyncKey / 请求编码），再解析凭据，避免白问密码。
-    let prepared = mutate_service::prepare_mark(&store, id, read)?;
+    let prepared = mutate_service::prepare_mark(&store, &message_ref, read)?;
     let (_source, password) = keychain::resolve_password(&account.email)?;
     let transport = Transport::new(TransportConfig::from_account(account, &password));
     let outcome = mutate_service::execute_mark(&transport, &store, prepared)?;
@@ -674,12 +1021,22 @@ fn run_mark(config_path: &Path, id: &str, read: bool, json: bool) -> Result<()> 
     Ok(())
 }
 
-fn run_move(config_path: &Path, id: &str, folder: &str, json: bool) -> Result<()> {
+fn run_move(
+    config_path: &Path,
+    target: &str,
+    by_id: bool,
+    folder: Option<&str>,
+    destination: &str,
+    json: bool,
+) -> Result<()> {
+    validate_target_input(target, by_id)?;
     let config = config::load(config_path)?;
     let account = config.require_account()?;
     let store = open_store()?;
+    let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
+    let message_ref = resolved.message.id.to_string();
     // 先做本地校验（消息解析 / 目标文件夹 / 请求编码），再解析凭据。
-    let prepared = mutate_service::prepare_move(&store, id, folder)?;
+    let prepared = mutate_service::prepare_move(&store, &message_ref, destination)?;
     let (_source, password) = keychain::resolve_password(&account.email)?;
     let transport = Transport::new(TransportConfig::from_account(account, &password));
     let outcome = mutate_service::execute_move(&transport, &store, prepared)?;
@@ -692,12 +1049,22 @@ fn run_move(config_path: &Path, id: &str, folder: &str, json: bool) -> Result<()
     Ok(())
 }
 
-fn run_delete(config_path: &Path, id: &str, permanent: bool, json: bool) -> Result<()> {
+fn run_delete(
+    config_path: &Path,
+    target: &str,
+    by_id: bool,
+    folder: Option<&str>,
+    permanent: bool,
+    json: bool,
+) -> Result<()> {
+    validate_target_input(target, by_id)?;
     let config = config::load(config_path)?;
     let account = config.require_account()?;
     let store = open_store()?;
+    let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
+    let message_ref = resolved.message.id.to_string();
     // 先做本地校验（消息解析 / 本地 SyncKey / 请求编码），再解析凭据。
-    let prepared = mutate_service::prepare_delete(&store, id, permanent)?;
+    let prepared = mutate_service::prepare_delete(&store, &message_ref, permanent)?;
     let (_source, password) = keychain::resolve_password(&account.email)?;
     let transport = Transport::new(TransportConfig::from_account(account, &password));
     let outcome = mutate_service::execute_delete(&transport, &store, prepared)?;
@@ -1632,26 +1999,37 @@ fn format_search_table(results: &[SearchResult]) -> String {
     out
 }
 
-fn format_message_table(messages: &[StoredMessage]) -> String {
+fn format_message_table(messages: &[SeqMessage], show_id: bool) -> String {
     const FROM_MAX_WIDTH: usize = 28;
     const SUBJECT_MAX_WIDTH: usize = 40;
-    let headers = ["id", "日期", "发件人", "主题", "已读"];
-    let rows: Vec<[String; 5]> = messages
+    let mut headers = vec!["#"];
+    if show_id {
+        headers.push("id");
+    }
+    headers.extend(["日期", "发件人", "主题", "已读"]);
+    let rows: Vec<Vec<String>> = messages
         .iter()
-        .map(|message| {
+        .map(|item| {
+            let message = &item.message;
             let from = sanitize_cell(message.from_addr.as_deref().unwrap_or("-"));
             let subject = sanitize_cell(message.subject.as_deref().unwrap_or("(no subject)"));
-            [
-                message.id.to_string(),
-                format_received_local(message.received_at.as_deref(), "%Y-%m-%d %H:%M"),
-                truncate_to_width(&from, FROM_MAX_WIDTH),
-                truncate_to_width(&subject, SUBJECT_MAX_WIDTH),
-                if message.read { "已读" } else { "未读" }.to_string(),
-            ]
+            let mut row = vec![item.seq.to_string()];
+            if show_id {
+                row.push(message.id.to_string());
+            }
+            row.push(format_received_local(
+                message.received_at.as_deref(),
+                "%Y-%m-%d %H:%M",
+            ));
+            row.push(truncate_to_width(&from, FROM_MAX_WIDTH));
+            row.push(truncate_to_width(&subject, SUBJECT_MAX_WIDTH));
+            row.push(if message.read { "已读" } else { "未读" }.to_string());
+            row
         })
         .collect();
 
-    let mut widths = [0usize; 5];
+    let column_count = headers.len();
+    let mut widths = vec![0usize; column_count];
     for (index, header) in headers.iter().enumerate() {
         widths[index] = display_width(header);
     }
@@ -1666,7 +2044,7 @@ fn format_message_table(messages: &[StoredMessage]) -> String {
         .iter()
         .enumerate()
         .map(|(index, header)| {
-            if index + 1 == headers.len() {
+            if index + 1 == column_count {
                 header.to_string()
             } else {
                 pad_to_width(header, widths[index])
@@ -1680,7 +2058,7 @@ fn format_message_table(messages: &[StoredMessage]) -> String {
             .iter()
             .enumerate()
             .map(|(index, cell)| {
-                if index + 1 == row.len() {
+                if index + 1 == column_count {
                     cell.clone()
                 } else {
                     pad_to_width(cell, widths[index])
@@ -2954,28 +3332,136 @@ mod tests {
     }
 
     #[test]
-    fn format_message_table_has_header_truncated_subject_and_read_column() {
-        let mut unread = sample_stored_message(1);
+    fn format_message_table_has_seq_header_truncated_subject_and_read_column() {
+        let unread = sample_stored_message(1);
         let mut read = sample_stored_message(2);
         read.subject = Some("Short".to_string());
         read.read = true;
         read.received_at = Some("not-a-date".to_string());
-        let table = format_message_table(&[unread.clone(), read]);
+        let rows = vec![
+            SeqMessage {
+                seq: 2,
+                message: unread.clone(),
+            },
+            SeqMessage {
+                seq: 1,
+                message: read,
+            },
+        ];
+        let table = format_message_table(&rows, false);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("id"));
+        assert!(lines[0].starts_with('#'), "{table}");
+        assert!(lines[0].contains("日期"));
         assert!(lines[0].contains("主题"));
-        assert!(lines[1].starts_with('1'));
+        assert!(!lines[0].split_whitespace().any(|col| col == "id"));
+        assert!(lines[1].starts_with('2'));
         assert!(lines[1].contains('…'));
         assert!(lines[1].ends_with("未读"));
-        assert!(lines[2].starts_with('2'));
+        assert!(lines[2].starts_with('1'));
         assert!(lines[2].contains("Short"));
         assert!(lines[2].contains("not-a-date"));
         assert!(lines[2].ends_with("已读"));
-        // 行内列位置对齐（按显示宽度）。
-        unread.read = true;
-        assert!(format_message_table(&[unread]).lines().count() == 2);
-        assert_eq!(format_message_table(&[]).lines().count(), 1);
+
+        // --id 额外显示本地 message id 列，序号列仍保留。
+        let with_id = format_message_table(&rows, true);
+        let with_id_lines: Vec<&str> = with_id.lines().collect();
+        assert!(with_id_lines[0].starts_with('#'), "{with_id}");
+        assert!(with_id_lines[0].split_whitespace().any(|col| col == "id"));
+        assert!(with_id_lines[1].starts_with("2"));
+        assert!(with_id_lines[1].contains('1'));
+        assert!(with_id_lines[2].starts_with("1"));
+        assert!(with_id_lines[2].contains('2'));
+
+        assert_eq!(format_message_table(&[], false).lines().count(), 1);
+        assert_eq!(format_message_table(&[], true).lines().count(), 1);
+    }
+
+    #[test]
+    fn show_output_formats_metadata_attachments_and_never_includes_body() {
+        let mut message = sample_stored_message(5);
+        message.folder_id = 3;
+        message.body_text = Some("TOP SECRET BODY".to_string());
+        message.has_attachments = true;
+        message.read = true;
+        message.importance = 2;
+        message.smime = Some("encrypted".to_string());
+        message.attachments = vec![StoredAttachment {
+            id: 9,
+            display_name: Some("report.pdf".to_string()),
+            file_reference: "1:msg5:1".to_string(),
+            size: Some(1234),
+            is_inline: false,
+            content_id: None,
+            local_path: None,
+        }];
+        let output = ShowOutput {
+            seq: 2,
+            id: message.id,
+            folder_id: 3,
+            folder_name: "收件箱",
+            folder_server_id: "1",
+            server_id: &message.server_id,
+            received_at: message.received_at.as_deref(),
+            from_addr: message.from_addr.as_deref(),
+            to_addrs: &message.to_addrs,
+            cc_addrs: &message.cc_addrs,
+            subject: message.subject.as_deref(),
+            read: message.read,
+            importance: message.importance,
+            message_class: message.message_class.as_deref(),
+            body_state: &message.body_state,
+            has_attachments: message.has_attachments,
+            smime: message.smime.as_deref(),
+            smime_hint: read_service::smime_hint(&message),
+            attachments: &message.attachments,
+        };
+        let json = to_json(&output).expect("show json");
+        assert!(!json.contains("TOP SECRET BODY"), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["seq"], 2);
+        assert_eq!(value["id"], 5);
+        assert_eq!(value["server_id"], "1:msg5");
+        assert_eq!(value["folder_id"], 3);
+        assert_eq!(value["folder_name"], "收件箱");
+        assert_eq!(value["folder_server_id"], "1");
+        assert_eq!(value["received_at"], "2026-12-20T10:00:00.000Z");
+        assert_eq!(value["from_addr"], "Alice Example <alice@example.com>");
+        assert_eq!(value["to_addrs"][0], "bob@example.com");
+        assert_eq!(value["to_addrs"][1], "carol@example.com");
+        assert_eq!(value["cc_addrs"].as_array().unwrap().len(), 0);
+        assert!(value["subject"].as_str().unwrap().contains("long subject"));
+        assert_eq!(value["read"], true);
+        assert_eq!(value["importance"], 2);
+        assert_eq!(value["message_class"], "IPM.Note");
+        assert_eq!(value["body_state"], "full");
+        assert_eq!(value["has_attachments"], true);
+        assert_eq!(value["smime"], "encrypted");
+        assert_eq!(value["smime_hint"], "S/MIME encrypted message");
+        assert_eq!(value["attachments"][0]["id"], 9);
+        assert_eq!(value["attachments"][0]["display_name"], "report.pdf");
+        assert_eq!(value["attachments"][0]["file_reference"], "1:msg5:1");
+        assert_eq!(value["attachments"][0]["size"], 1234);
+        assert!(value.get("body_text").is_none());
+        assert!(value.get("body").is_none());
+
+        let human = format_show_output(&output);
+        assert!(!human.contains("TOP SECRET BODY"), "{human}");
+        assert!(human.contains("seq: 2\n"));
+        assert!(human.contains("id: 5\n"));
+        assert!(human.contains("server_id: 1:msg5\n"));
+        assert!(human.contains("folder_id: 3\n"));
+        assert!(human.contains("folder_name: 收件箱\n"));
+        assert!(human.contains("folder_server_id: 1\n"));
+        assert!(human.contains("to_addrs: bob@example.com, carol@example.com\n"));
+        assert!(human.contains("cc_addrs: -\n"));
+        assert!(human.contains("read: true\n"));
+        assert!(human.contains("importance: 2\n"));
+        assert!(human.contains("body_state: full\n"));
+        assert!(human.contains("has_attachments: true\n"));
+        assert!(human.contains("smime: encrypted\n"));
+        assert!(human.contains("attachments: 1\n"));
+        assert!(human.contains("report.pdf"));
     }
 
     #[test]
@@ -3976,7 +4462,9 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Mark {
-                id: "42".to_string(),
+                target: "42".to_string(),
+                by_id: false,
+                folder: None,
                 read: true,
                 unread: false,
             }
@@ -3990,8 +4478,10 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Move {
-                id: "1:abc".to_string(),
-                folder: "垃圾邮件".to_string(),
+                target: "1:abc".to_string(),
+                destination: "垃圾邮件".to_string(),
+                by_id: false,
+                folder: None,
             }
         );
         assert!(Cli::try_parse_from(["eas-cli", "move", "42"]).is_err());
@@ -4001,7 +4491,9 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Delete {
-                id: "42".to_string(),
+                target: "42".to_string(),
+                by_id: false,
+                folder: None,
                 permanent: true,
             }
         );

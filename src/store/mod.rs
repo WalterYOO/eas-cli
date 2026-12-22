@@ -110,6 +110,14 @@ pub struct SearchResult {
     pub folder_name: String,
 }
 
+/// 带文件夹内顺序序号（1 = 最新）的列表项；JSON 输出时与原消息字段平铺。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SeqMessage {
+    pub seq: u32,
+    #[serde(flatten)]
+    pub message: StoredMessage,
+}
+
 /// [`Store::get_message_by_ref`] 的查找结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageLookup {
@@ -627,6 +635,7 @@ impl Store {
     /// 列出文件夹内消息，按 `received_at DESC, id DESC` 排序。
     ///
     /// `search` 对 subject / from_addr / body_text 做大小写不敏感（ASCII）LIKE。
+    #[cfg(test)]
     pub fn list_messages(
         &self,
         folder_id: i64,
@@ -664,6 +673,123 @@ impl Store {
             message.attachments = attachments_for(&self.conn, message.id)?;
         }
         Ok(messages)
+    }
+
+    /// 列出文件夹内消息并附带顺序序号（按 `received_at DESC, id DESC` 排名，最新 = 1）。
+    ///
+    /// 序号在过滤（unread/search）与 `limit` 之前对整个文件夹计算，因此过滤结果仍保留
+    /// 原始序号；`reverse` 只改变展示顺序（`received_at ASC, id ASC`，即降序的逆序），
+    /// 不改变序号。
+    pub fn list_messages_ranked(
+        &self,
+        folder_id: i64,
+        unread_only: bool,
+        limit: Option<u32>,
+        search: Option<&str>,
+        reverse: bool,
+    ) -> Result<Vec<SeqMessage>> {
+        let mut sql = format!(
+            "WITH ranked AS (\
+                 SELECT id, ROW_NUMBER() OVER ( \
+                     PARTITION BY folder_id ORDER BY received_at DESC, id DESC \
+                 ) AS seq \
+                 FROM message WHERE folder_id = ?1\
+             ) \
+             SELECT ranked.seq, {SEARCH_MESSAGE_COLUMNS} \
+             FROM ranked JOIN message m ON m.id = ranked.id \
+             WHERE 1 = 1"
+        );
+        let mut params_vec: Vec<Value> = vec![Value::Integer(folder_id)];
+        if unread_only {
+            sql.push_str(" AND m.read = 0");
+        }
+        if let Some(term) = search.map(str::trim).filter(|term| !term.is_empty()) {
+            let pattern = format!("%{}%", escape_like(term));
+            sql.push_str(
+                " AND (m.subject LIKE ? ESCAPE '\\' OR m.from_addr LIKE ? ESCAPE '\\' \
+                 OR m.body_text LIKE ? ESCAPE '\\')",
+            );
+            for _ in 0..3 {
+                params_vec.push(Value::Text(pattern.clone()));
+            }
+        }
+        if reverse {
+            sql.push_str(" ORDER BY m.received_at ASC, m.id ASC");
+        } else {
+            sql.push_str(" ORDER BY m.received_at DESC, m.id DESC");
+        }
+        let limit_value: i64 = limit.map(i64::from).unwrap_or(-1);
+        sql.push_str(" LIMIT ?");
+        params_vec.push(Value::Integer(limit_value));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params_vec.iter()), |row| {
+            let raw_seq: i64 = row.get(0)?;
+            let message = map_message_base_at(row, 1)?;
+            Ok(SeqMessage {
+                seq: u32::try_from(raw_seq).unwrap_or(0),
+                message,
+            })
+        })?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row?);
+        }
+        for item in &mut messages {
+            item.message.attachments = attachments_for(&self.conn, item.message.id)?;
+        }
+        Ok(messages)
+    }
+
+    /// 文件夹内消息总数。
+    pub fn message_count(&self, folder_id: i64) -> Result<u32> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM message WHERE folder_id = ?1",
+            params![folder_id],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    /// 计算消息在其文件夹内的顺序序号（1 = 最新）；消息不存在返回 `None`。
+    pub fn message_seq(&self, folder_id: i64, message_id: i64) -> Result<Option<u32>> {
+        let raw: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM (\
+                     SELECT id, ROW_NUMBER() OVER ( \
+                         ORDER BY received_at DESC, id DESC \
+                     ) AS seq \
+                     FROM message WHERE folder_id = ?1\
+                 ) WHERE id = ?2",
+                params![folder_id, message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|value| u32::try_from(value).ok()))
+    }
+
+    /// 按顺序序号（1-based，最新 = 1）取文件夹内消息；越界返回 `None`。
+    pub fn message_by_seq(&self, folder_id: i64, seq: u32) -> Result<Option<StoredMessage>> {
+        if seq == 0 {
+            return Ok(None);
+        }
+        let offset = i64::from(seq - 1);
+        let mut message = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM message WHERE folder_id = ?1 \
+                     ORDER BY received_at DESC, id DESC LIMIT 1 OFFSET ?2"
+                ),
+                params![folder_id, offset],
+                map_message_base,
+            )
+            .optional()?;
+        if let Some(message) = &mut message {
+            message.attachments = attachments_for(&self.conn, message.id)?;
+        }
+        Ok(message)
     }
 
     /// 本地搜索：对 subject / from_addr / body_text 做大小写不敏感（ASCII）LIKE，
@@ -845,27 +971,31 @@ const SEARCH_MESSAGE_COLUMNS: &str = "m.id, m.folder_id, m.server_id, m.subject,
      m.body_state, m.has_attachments, m.smime";
 
 fn map_message_base(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
-    let to_addrs_json: Option<String> = row.get(5)?;
-    let cc_addrs_json: Option<String> = row.get(6)?;
-    let raw_read: i64 = row.get(8)?;
-    let raw_importance: i64 = row.get(9)?;
-    let raw_has_attachments: i64 = row.get(13)?;
+    map_message_base_at(row, 0)
+}
+
+fn map_message_base_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<StoredMessage> {
+    let to_addrs_json: Option<String> = row.get(offset + 5)?;
+    let cc_addrs_json: Option<String> = row.get(offset + 6)?;
+    let raw_read: i64 = row.get(offset + 8)?;
+    let raw_importance: i64 = row.get(offset + 9)?;
+    let raw_has_attachments: i64 = row.get(offset + 13)?;
     Ok(StoredMessage {
-        id: row.get(0)?,
-        folder_id: row.get(1)?,
-        server_id: row.get(2)?,
-        subject: row.get(3)?,
-        from_addr: row.get(4)?,
+        id: row.get(offset)?,
+        folder_id: row.get(offset + 1)?,
+        server_id: row.get(offset + 2)?,
+        subject: row.get(offset + 3)?,
+        from_addr: row.get(offset + 4)?,
         to_addrs: decode_addr_list(to_addrs_json),
         cc_addrs: decode_addr_list(cc_addrs_json),
-        received_at: row.get(7)?,
+        received_at: row.get(offset + 7)?,
         read: raw_read != 0,
         importance: u8::try_from(raw_importance).unwrap_or(1),
-        message_class: row.get(10)?,
-        body_text: row.get(11)?,
-        body_state: row.get(12)?,
+        message_class: row.get(offset + 10)?,
+        body_text: row.get(offset + 11)?,
+        body_state: row.get(offset + 12)?,
         has_attachments: raw_has_attachments != 0,
-        smime: row.get(14)?,
+        smime: row.get(offset + 14)?,
         attachments: Vec::new(),
     })
 }
@@ -1742,6 +1872,179 @@ mod tests {
                 .unwrap()
                 .len(),
             0
+        );
+    }
+
+    #[test]
+    fn sequence_numbering_orders_ranks_and_isolates_folders() {
+        let (_db, store, account_id, inbox_id) = setup();
+        let junk_id = store
+            .upsert_folders(account_id, &[sample_folder("5", "垃圾邮件", 12)])
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.server_id == "5")
+            .unwrap()
+            .id;
+        let insert = |folder_id: i64,
+                      server_id: &str,
+                      received_at: Option<&str>,
+                      read: bool,
+                      subject: &str| {
+            let mut message = sample_message(server_id);
+            message.received_at = received_at.map(str::to_string);
+            message.read = read;
+            message.subject = Some(subject.to_string());
+            store.upsert_message(folder_id, &message).unwrap()
+        };
+        let id_new = insert(
+            inbox_id,
+            "m-new",
+            Some("2026-12-21T00:00:00Z"),
+            false,
+            "needle newest",
+        );
+        let id_tie_a = insert(
+            inbox_id,
+            "m-tie-a",
+            Some("2026-12-20T10:00:00Z"),
+            true,
+            "tie a",
+        );
+        let id_tie_b = insert(
+            inbox_id,
+            "m-tie-b",
+            Some("2026-12-20T10:00:00Z"),
+            false,
+            "tie b",
+        );
+        let id_old = insert(
+            inbox_id,
+            "m-old",
+            Some("2026-12-18T00:00:00Z"),
+            false,
+            "old",
+        );
+        let id_null = insert(inbox_id, "m-null", None, false, "no date");
+        let id_junk = insert(
+            junk_id,
+            "j-new",
+            Some("2027-01-01T00:00:00Z"),
+            false,
+            "junk",
+        );
+
+        let all = store
+            .list_messages_ranked(inbox_id, false, None, None, false)
+            .unwrap();
+        assert_eq!(
+            all.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            all.iter()
+                .map(|item| item.message.server_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-new", "m-tie-b", "m-tie-a", "m-old", "m-null"]
+        );
+        assert_eq!(
+            all.iter().map(|item| item.message.id).collect::<Vec<_>>(),
+            vec![id_new, id_tie_b, id_tie_a, id_old, id_null]
+        );
+        // JSON 平铺：同时含 seq 与原消息字段。
+        let value = serde_json::to_value(&all[0]).unwrap();
+        assert_eq!(value["seq"], 1);
+        assert_eq!(value["id"], id_new);
+        assert_eq!(value["server_id"], "m-new");
+        assert_eq!(value["folder_id"], inbox_id);
+
+        // --reverse：旧→新（NULL 时间在降序最后，因此逆序最前），seq 仍为降序排名。
+        let reversed = store
+            .list_messages_ranked(inbox_id, false, None, None, true)
+            .unwrap();
+        assert_eq!(
+            reversed
+                .iter()
+                .map(|item| item.message.server_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-null", "m-old", "m-tie-a", "m-tie-b", "m-new"]
+        );
+        assert_eq!(
+            reversed.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            vec![5, 4, 3, 2, 1]
+        );
+
+        // -n 在展示排序后取前 N 条。
+        let top2 = store
+            .list_messages_ranked(inbox_id, false, Some(2), None, false)
+            .unwrap();
+        assert_eq!(
+            top2.iter()
+                .map(|item| (item.seq, item.message.server_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "m-new"), (2, "m-tie-b")]
+        );
+        let oldest2 = store
+            .list_messages_ranked(inbox_id, false, Some(2), None, true)
+            .unwrap();
+        assert_eq!(
+            oldest2
+                .iter()
+                .map(|item| (item.seq, item.message.server_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(5, "m-null"), (4, "m-old")]
+        );
+
+        // 过滤不改变 seq。
+        let unread = store
+            .list_messages_ranked(inbox_id, true, None, None, false)
+            .unwrap();
+        assert_eq!(
+            unread
+                .iter()
+                .map(|item| (item.seq, item.message.server_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "m-new"), (2, "m-tie-b"), (4, "m-old"), (5, "m-null")]
+        );
+        let searched = store
+            .list_messages_ranked(inbox_id, false, None, Some("old"), false)
+            .unwrap();
+        assert_eq!(
+            searched
+                .iter()
+                .map(|item| (item.seq, item.message.server_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(4, "m-old")]
+        );
+
+        // 单条按 seq 查找与反查（含越界/0/NULL 时间排在最后）。
+        assert_eq!(
+            store.message_by_seq(inbox_id, 1).unwrap().unwrap().id,
+            id_new
+        );
+        assert_eq!(
+            store.message_by_seq(inbox_id, 5).unwrap().unwrap().id,
+            id_null
+        );
+        assert!(store.message_by_seq(inbox_id, 0).unwrap().is_none());
+        assert!(store.message_by_seq(inbox_id, 6).unwrap().is_none());
+        assert_eq!(store.message_seq(inbox_id, id_new).unwrap(), Some(1));
+        assert_eq!(store.message_seq(inbox_id, id_null).unwrap(), Some(5));
+        assert_eq!(store.message_seq(inbox_id, id_junk).unwrap(), None);
+        assert_eq!(
+            store.message_by_seq(junk_id, 1).unwrap().unwrap().id,
+            id_junk
+        );
+        assert_eq!(store.message_seq(junk_id, id_junk).unwrap(), Some(1));
+        assert_eq!(store.message_count(inbox_id).unwrap(), 5);
+        assert_eq!(store.message_count(junk_id).unwrap(), 1);
+        assert_eq!(
+            store
+                .list_messages_ranked(junk_id, false, None, None, false)
+                .unwrap()
+                .iter()
+                .map(|item| item.message.id)
+                .collect::<Vec<_>>(),
+            vec![id_junk]
         );
     }
 

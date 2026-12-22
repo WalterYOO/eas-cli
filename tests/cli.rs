@@ -75,6 +75,7 @@ fn help_and_version_work_for_all_commands() {
         "sync",
         "list",
         "read",
+        "show",
         "search",
         "attachments",
         "download",
@@ -99,6 +100,7 @@ fn help_and_version_work_for_all_commands() {
         vec!["list", "--help"],
         vec!["search", "--help"],
         vec!["read", "--help"],
+        vec!["show", "--help"],
         vec!["attachments", "--help"],
         vec!["download", "--help"],
         vec!["send", "--help"],
@@ -288,4 +290,911 @@ fn whoami_and_missing_local_data_work_offline() {
         .path()
         .join("Library/Application Support/eas-cli")
         .is_dir());
+}
+
+const MAIL_SCHEMA_SQL: &str = r#"
+CREATE TABLE account (
+    id          INTEGER PRIMARY KEY,
+    email       TEXT NOT NULL UNIQUE,
+    server      TEXT NOT NULL,
+    device_id   TEXT NOT NULL,
+    device_type TEXT NOT NULL DEFAULT 'eascli',
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE folder (
+    id          INTEGER PRIMARY KEY,
+    account_id  INTEGER NOT NULL REFERENCES account(id),
+    server_id   TEXT NOT NULL,
+    parent_id   TEXT NOT NULL DEFAULT '0',
+    name        TEXT NOT NULL,
+    type        INTEGER NOT NULL DEFAULT 0,
+    last_sync   TEXT,
+    UNIQUE(account_id, server_id)
+);
+CREATE TABLE sync_state (
+    folder_id   INTEGER PRIMARY KEY REFERENCES folder(id),
+    sync_key    TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE message (
+    id              INTEGER PRIMARY KEY,
+    folder_id       INTEGER NOT NULL REFERENCES folder(id),
+    server_id       TEXT NOT NULL,
+    subject         TEXT,
+    from_addr       TEXT,
+    to_addrs        TEXT,
+    cc_addrs        TEXT,
+    received_at     TEXT,
+    read            INTEGER NOT NULL DEFAULT 0,
+    importance      INTEGER NOT NULL DEFAULT 1,
+    message_class   TEXT,
+    body_text       TEXT,
+    body_state      TEXT NOT NULL DEFAULT 'missing',
+    has_attachments INTEGER NOT NULL DEFAULT 0,
+    smime           TEXT,
+    UNIQUE(folder_id, server_id)
+);
+CREATE TABLE attachment (
+    id            INTEGER PRIMARY KEY,
+    message_id    INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE,
+    display_name  TEXT,
+    file_reference TEXT NOT NULL,
+    size          INTEGER,
+    is_inline     INTEGER NOT NULL DEFAULT 0,
+    content_id    TEXT,
+    local_path    TEXT
+);
+CREATE TABLE cert_cache (
+    id          INTEGER PRIMARY KEY,
+    email       TEXT NOT NULL,
+    cert_der    BLOB NOT NULL,
+    not_before  TEXT,
+    not_after   TEXT,
+    subject     TEXT,
+    issuer      TEXT,
+    source      TEXT NOT NULL,
+    fetched_at  TEXT NOT NULL,
+    UNIQUE(email, cert_der)
+);
+PRAGMA user_version = 1;
+"#;
+
+#[allow(clippy::too_many_arguments)]
+fn insert_fixture_message(
+    conn: &rusqlite::Connection,
+    id: i64,
+    folder_id: i64,
+    server_id: &str,
+    subject: &str,
+    from_addr: &str,
+    received_at: Option<&str>,
+    read: bool,
+    body_text: &str,
+    has_attachments: bool,
+    smime: Option<&str>,
+) {
+    conn.execute(
+        "INSERT INTO message (
+             id, folder_id, server_id, subject, from_addr, to_addrs, cc_addrs, received_at,
+             read, importance, message_class, body_text, body_state, has_attachments, smime
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 'IPM.Note', ?10, 'full', ?11, ?12)",
+        rusqlite::params![
+            id,
+            folder_id,
+            server_id,
+            subject,
+            from_addr,
+            r#"["bob@example.com"]"#,
+            "[]",
+            received_at,
+            read,
+            body_text,
+            has_attachments,
+            smime,
+        ],
+    )
+    .unwrap();
+}
+
+/// 临时 HOME + 有效 config + 合成本地 SQLite：
+/// 收件箱（folder 1）按 received_at DESC, id DESC 的 seq 为：
+/// 1=id2 Newest, 2=id4 Tie B, 3=id3 Tie A, 4=id1 Old report, 5=id5 No date（NULL 时间）；
+/// 垃圾邮件（folder 2 / server_id 5）有 id6 Junk（本文件夹 seq 1）。
+fn setup_mail_fixture(tag: &str) -> (TempDir, PathBuf) {
+    let tmp = TempDir::new(tag);
+    let config = tmp.path().join("config.toml");
+    fs::write(
+        &config,
+        "[account]\nemail = \"alice@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let data_dir = tmp.path().join("Library/Application Support/eas-cli");
+    fs::create_dir_all(&data_dir).unwrap();
+    let conn = rusqlite::Connection::open(data_dir.join("eas.db")).unwrap();
+    conn.execute_batch(MAIL_SCHEMA_SQL).unwrap();
+    conn.execute(
+        "INSERT INTO account (id, email, server, device_id, device_type, created_at)
+         VALUES (1, 'alice@example.com', 'mail.example.com', 'eascli-12345678', 'eascli', '2026-12-22T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO folder (id, account_id, server_id, parent_id, name, type)
+         VALUES (1, 1, '1', '0', '收件箱', 2)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO folder (id, account_id, server_id, parent_id, name, type)
+         VALUES (2, 1, '5', '0', '垃圾邮件', 12)",
+        [],
+    )
+    .unwrap();
+
+    insert_fixture_message(
+        &conn,
+        1,
+        1,
+        "1:old",
+        "Old report",
+        "Alice <alice@example.com>",
+        Some("2026-12-18T10:00:00Z"),
+        false,
+        "old body",
+        false,
+        None,
+    );
+    insert_fixture_message(
+        &conn,
+        2,
+        1,
+        "1:new",
+        "Newest",
+        "Alice <alice@example.com>",
+        Some("2026-12-21T10:00:00Z"),
+        false,
+        "new body",
+        false,
+        None,
+    );
+    insert_fixture_message(
+        &conn,
+        3,
+        1,
+        "1:tieA",
+        "Tie A",
+        "Alice <alice@example.com>",
+        Some("2026-12-20T10:00:00Z"),
+        true,
+        "tie a body",
+        true,
+        None,
+    );
+    insert_fixture_message(
+        &conn,
+        4,
+        1,
+        "1:tieB",
+        "Tie B",
+        "Bob <bob@example.com>",
+        Some("2026-12-20T10:00:00Z"),
+        true,
+        "tie b body",
+        false,
+        None,
+    );
+    insert_fixture_message(
+        &conn,
+        5,
+        1,
+        "1:null",
+        "No date",
+        "Alice <alice@example.com>",
+        None,
+        true,
+        "null body",
+        false,
+        Some("signed"),
+    );
+    insert_fixture_message(
+        &conn,
+        6,
+        2,
+        "5:junk",
+        "Junk",
+        "Alice <alice@example.com>",
+        Some("2026-12-25T10:00:00Z"),
+        false,
+        "junk body",
+        false,
+        None,
+    );
+    conn.execute(
+        "INSERT INTO attachment (id, message_id, display_name, file_reference, size, is_inline, content_id, local_path)
+         VALUES (1, 3, 'report.pdf', '1:tieA:1', 1234, 0, NULL, NULL)",
+        [],
+    )
+    .unwrap();
+    (tmp, config)
+}
+
+fn assert_ok(out: &Output) -> String {
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(out));
+    assert!(stderr(out).is_empty(), "stderr={}", stderr(out));
+    stdout(out)
+}
+
+fn assert_fails_with(out: &Output, needle: &str) -> String {
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        stdout(out),
+        stderr(out)
+    );
+    assert!(out.stdout.is_empty(), "stdout={}", stdout(out));
+    let err = stderr(out);
+    assert!(err.contains(needle), "stderr={err}");
+    err
+}
+
+fn json_out(out: &Output) -> serde_json::Value {
+    serde_json::from_str(stdout(out).trim()).unwrap_or_else(|err| {
+        panic!("invalid JSON: {err}; stdout={}", stdout(out));
+    })
+}
+
+#[test]
+fn list_shows_seq_reverse_id_and_json_offline() {
+    let (tmp, config) = setup_mail_fixture("list-seq");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+
+    // 默认表格：`# 日期 发件人 主题 已读`，seq 1 = 最新。
+    let human = run(&["--config", cfg, "list"], home, Stdio::null());
+    let text = assert_ok(&human);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        vec!["#", "日期", "发件人", "主题", "已读"]
+    );
+    let expected = [
+        ("1", "Newest"),
+        ("2", "Tie B"),
+        ("3", "Tie A"),
+        ("4", "Old report"),
+        ("5", "No date"),
+    ];
+    for (offset, (seq, subject)) in expected.iter().enumerate() {
+        let row = lines[offset + 1];
+        assert_eq!(row.split_whitespace().next(), Some(*seq), "row={row}");
+        assert!(row.contains(subject), "row={row}");
+        assert!(row.ends_with(if offset == 1 || offset == 2 {
+            "已读"
+        } else if offset == 0 || offset == 3 {
+            "未读"
+        } else {
+            "已读"
+        }));
+    }
+
+    // --id 额外显示本地 id 列且保留 # 列。
+    let with_id = run(&["--config", cfg, "list", "--id"], home, Stdio::null());
+    let text = assert_ok(&with_id);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        vec!["#", "id", "日期", "发件人", "主题", "已读"]
+    );
+    let first_two: Vec<&str> = lines[1].split_whitespace().take(2).collect();
+    assert_eq!(first_two, vec!["1", "2"]);
+    let second_two: Vec<&str> = lines[2].split_whitespace().take(2).collect();
+    assert_eq!(second_two, vec!["2", "4"]);
+
+    // --json 每条都带 seq，同时保留 id / server_id。
+    let json = run(&["--json", "--config", cfg, "list"], home, Stdio::null());
+    let value = json_out(&json);
+    let rows = value.as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![2, 4, 3, 1, 5]
+    );
+    assert_eq!(rows[0]["server_id"], "1:new");
+    assert_eq!(rows[1]["server_id"], "1:tieB");
+    assert_eq!(rows[4]["received_at"], serde_json::Value::Null);
+
+    // --reverse：旧→新展示，seq 不变。
+    let reversed = run(&["--config", cfg, "list", "--reverse"], home, Stdio::null());
+    let text = assert_ok(&reversed);
+    let lines: Vec<&str> = text.lines().collect();
+    let rev_expected = [
+        ("5", "No date"),
+        ("4", "Old report"),
+        ("3", "Tie A"),
+        ("2", "Tie B"),
+        ("1", "Newest"),
+    ];
+    for (offset, (seq, subject)) in rev_expected.iter().enumerate() {
+        let row = lines[offset + 1];
+        assert_eq!(row.split_whitespace().next(), Some(*seq), "row={row}");
+        assert!(row.contains(subject), "row={row}");
+    }
+
+    // --reverse -n 取展示排序后的前 N 条（最旧 N 封）。
+    let rev_limit = run(
+        &["--config", cfg, "list", "--reverse", "-n", "2"],
+        home,
+        Stdio::null(),
+    );
+    let text = assert_ok(&rev_limit);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(
+        lines[1].starts_with('5') && lines[1].contains("No date"),
+        "{text}"
+    );
+    assert!(
+        lines[2].starts_with('4') && lines[2].contains("Old report"),
+        "{text}"
+    );
+
+    let limit = run(
+        &["--json", "--config", cfg, "list", "-n", "2"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&limit);
+    let rows = value.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    let rev_json = run(
+        &["--json", "--config", cfg, "list", "--reverse"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&rev_json);
+    let rows = value.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![5, 4, 3, 2, 1]
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![5, 1, 3, 4, 2]
+    );
+
+    // --unread 与 -f 文件夹：seq 仍是原始文件夹内排名。
+    let unread = run(
+        &["--json", "--config", cfg, "list", "--unread"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&unread);
+    let rows = value.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 4]
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+
+    let junk = run(
+        &["--json", "--config", cfg, "list", "-f", "5"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&junk);
+    let rows = value.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["seq"], 1);
+    assert_eq!(rows[0]["id"], 6);
+    assert_eq!(rows[0]["server_id"], "5:junk");
+}
+
+#[test]
+fn read_defaults_to_seq_supports_id_folder_latest_and_reports_errors() {
+    let (tmp, config) = setup_mail_fixture("read-seq");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+
+    let text = assert_ok(&run(&["--config", cfg, "read", "1"], home, Stdio::null()));
+    assert!(text.contains("Subject: Newest"), "{text}");
+    assert!(text.contains("new body"), "{text}");
+
+    let text = assert_ok(&run(&["--config", cfg, "read", "2"], home, Stdio::null()));
+    assert!(text.contains("Subject: Tie B"), "{text}");
+    assert!(text.contains("tie b body"), "{text}");
+
+    let text = assert_ok(&run(
+        &["--config", cfg, "read", "-f", "5", "1"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("Subject: Junk"), "{text}");
+    assert!(text.contains("junk body"), "{text}");
+
+    // --id：纯数字优先本地 id（id 1 是 Old report，而非 seq 1 的 Newest）。
+    let text = assert_ok(&run(
+        &["--config", cfg, "read", "1", "--id"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("Subject: Old report"), "{text}");
+    assert!(text.contains("old body"), "{text}");
+
+    let text = assert_ok(&run(
+        &["--config", cfg, "read", "1:ne", "--id"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("Subject: Newest"), "{text}");
+
+    // --id 保持全局解析（忽略 -f）。
+    let text = assert_ok(&run(
+        &["--config", cfg, "read", "-f", "5", "1", "--id"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("Subject: Old report"), "{text}");
+
+    let ambiguous = run(
+        &["--config", cfg, "read", "1:tie", "--id"],
+        home,
+        Stdio::null(),
+    );
+    let err = assert_fails_with(&ambiguous, "ambiguous");
+    assert!(err.contains("1:tieA") && err.contains("1:tieB"), "{err}");
+
+    // --latest / --latest --reverse / -f。
+    let text = assert_ok(&run(
+        &["--config", cfg, "read", "--latest"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("Subject: Newest"), "{text}");
+    let text = assert_ok(&run(
+        &["--config", cfg, "read", "--latest", "--reverse"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("Subject: No date"), "{text}");
+    let text = assert_ok(&run(
+        &["--config", cfg, "read", "-f", "5", "--latest"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("Subject: Junk"), "{text}");
+    let text = assert_ok(&run(
+        &["--config", cfg, "read", "-f", "5", "--latest", "--reverse"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("Subject: Junk"), "{text}");
+
+    // 非法/越界/负数/非数字：退出码 1，stdout 为空，提示清晰。
+    let err = assert_fails_with(
+        &run(&["--config", cfg, "read", "0"], home, Stdio::null()),
+        "sequence number 0",
+    );
+    assert!(err.contains("start at 1"), "{err}");
+
+    let err = assert_fails_with(
+        &run(
+            &["--json", "--config", cfg, "read", "99"],
+            home,
+            Stdio::null(),
+        ),
+        "sequence 99",
+    );
+    assert!(err.contains("not found"), "{err}");
+    assert!(err.contains("5 message(s)"), "{err}");
+
+    let err = assert_fails_with(
+        &run(&["--config", cfg, "read", "-1"], home, Stdio::null()),
+        "positive integer",
+    );
+    assert!(err.contains("negative") || err.contains("-1"), "{err}");
+
+    let err = assert_fails_with(
+        &run(&["--config", cfg, "read", "abc"], home, Stdio::null()),
+        "--id",
+    );
+    assert!(err.contains("sequence number"), "{err}");
+
+    // 冲突参数：clap 用法错误（非 0 退出，stdout 为空）。
+    for args in [
+        vec!["--config", cfg, "read", "1", "--reverse"],
+        vec!["--config", cfg, "read", "--latest", "1"],
+        vec!["--config", cfg, "read", "--latest", "--id", "1"],
+        vec!["--config", cfg, "read", "--reverse"],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        assert_ne!(out.status.code(), Some(0), "args={args:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "args={args:?} stdout={}",
+            stdout(&out)
+        );
+        assert!(!stderr(&out).is_empty(), "args={args:?}");
+    }
+}
+
+#[test]
+fn show_outputs_metadata_without_body_for_seq_id_latest_and_folder() {
+    let (tmp, config) = setup_mail_fixture("show-seq");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+
+    let text = assert_ok(&run(&["--config", cfg, "show", "1"], home, Stdio::null()));
+    assert!(text.contains("seq: 1\n"), "{text}");
+    assert!(text.contains("id: 2\n"), "{text}");
+    assert!(text.contains("server_id: 1:new\n"), "{text}");
+    assert!(text.contains("folder_id: 1\n"), "{text}");
+    assert!(text.contains("folder_name: 收件箱\n"), "{text}");
+    assert!(text.contains("folder_server_id: 1\n"), "{text}");
+    assert!(text.contains("subject: Newest\n"), "{text}");
+    assert!(text.contains("read: false\n"), "{text}");
+    assert!(text.contains("importance: 1\n"), "{text}");
+    assert!(text.contains("message_class: IPM.Note\n"), "{text}");
+    assert!(text.contains("body_state: full\n"), "{text}");
+    assert!(text.contains("has_attachments: false\n"), "{text}");
+    assert!(text.contains("smime: -\n"), "{text}");
+    assert!(text.contains("attachments: -\n"), "{text}");
+    assert!(!text.contains("new body"), "{text}");
+
+    let out = run(
+        &["--json", "--config", cfg, "show", "3"],
+        home,
+        Stdio::null(),
+    );
+    let raw = assert_ok(&out);
+    assert!(!raw.contains("tie a body"), "{raw}");
+    let value = json_out(&out);
+    assert_eq!(value["seq"], 3);
+    assert_eq!(value["id"], 3);
+    assert_eq!(value["server_id"], "1:tieA");
+    assert_eq!(value["folder_id"], 1);
+    assert_eq!(value["folder_name"], "收件箱");
+    assert_eq!(value["folder_server_id"], "1");
+    assert_eq!(value["received_at"], "2026-12-20T10:00:00Z");
+    assert_eq!(value["from_addr"], "Alice <alice@example.com>");
+    assert_eq!(value["to_addrs"][0], "bob@example.com");
+    assert_eq!(value["cc_addrs"].as_array().unwrap().len(), 0);
+    assert_eq!(value["subject"], "Tie A");
+    assert_eq!(value["read"], true);
+    assert_eq!(value["importance"], 1);
+    assert_eq!(value["message_class"], "IPM.Note");
+    assert_eq!(value["body_state"], "full");
+    assert_eq!(value["has_attachments"], true);
+    assert_eq!(value["smime"], serde_json::Value::Null);
+    assert_eq!(value["attachments"][0]["id"], 1);
+    assert_eq!(value["attachments"][0]["display_name"], "report.pdf");
+    assert_eq!(value["attachments"][0]["file_reference"], "1:tieA:1");
+    assert_eq!(value["attachments"][0]["size"], 1234);
+    assert_eq!(value["attachments"][0]["is_inline"], false);
+    assert!(value.get("body_text").is_none());
+    assert!(value.get("body").is_none());
+
+    // NULL 时间 + smime 状态。
+    let out = run(
+        &["--json", "--config", cfg, "show", "5"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["seq"], 5);
+    assert_eq!(value["id"], 5);
+    assert_eq!(value["received_at"], serde_json::Value::Null);
+    assert_eq!(value["smime"], "signed");
+    assert_eq!(value["smime_hint"], "S/MIME signed message");
+
+    // --latest / --latest --reverse / -f。
+    let out = run(
+        &["--json", "--config", cfg, "show", "--latest"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["seq"], 1);
+    assert_eq!(value["id"], 2);
+
+    let out = run(
+        &["--json", "--config", cfg, "show", "--latest", "--reverse"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["seq"], 5);
+    assert_eq!(value["id"], 5);
+
+    let out = run(
+        &["--json", "--config", cfg, "show", "-f", "5", "1"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["seq"], 1);
+    assert_eq!(value["id"], 6);
+    assert_eq!(value["folder_name"], "垃圾邮件");
+    assert_eq!(value["folder_server_id"], "5");
+
+    // --id：按所在文件夹计算 seq，且忽略 -f。
+    let out = run(
+        &["--json", "--config", cfg, "show", "1", "--id"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["id"], 1);
+    assert_eq!(value["seq"], 4);
+    assert_eq!(value["folder_name"], "收件箱");
+
+    let out = run(
+        &["--json", "--config", cfg, "show", "-f", "5", "1", "--id"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["id"], 1);
+    assert_eq!(value["seq"], 4);
+    assert_eq!(value["folder_name"], "收件箱");
+
+    assert_fails_with(
+        &run(&["--config", cfg, "show", "0"], home, Stdio::null()),
+        "sequence number 0",
+    );
+    assert_fails_with(
+        &run(
+            &["--json", "--config", cfg, "show", "99"],
+            home,
+            Stdio::null(),
+        ),
+        "sequence 99",
+    );
+    assert_fails_with(
+        &run(&["--config", cfg, "show", "-1"], home, Stdio::null()),
+        "positive integer",
+    );
+    assert_fails_with(
+        &run(&["--config", cfg, "show", "abc"], home, Stdio::null()),
+        "--id",
+    );
+    for args in [
+        vec!["--config", cfg, "show", "1", "--reverse"],
+        vec!["--config", cfg, "show", "--latest", "1"],
+        vec!["--config", cfg, "show", "--reverse"],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        assert_ne!(out.status.code(), Some(0), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+    }
+}
+
+#[test]
+fn attachments_and_mutating_commands_resolve_seq_and_id_offline() {
+    let (tmp, config) = setup_mail_fixture("seq-other");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+
+    // attachments：seq 默认 + --id + -f。
+    let text = assert_ok(&run(
+        &["--config", cfg, "attachments", "3"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("report.pdf"), "{text}");
+    assert!(text.contains("1:tieA:1"), "{text}");
+    assert!(text.contains("1234"), "{text}");
+
+    let text = assert_ok(&run(
+        &["--config", cfg, "attachments", "1:tieA", "--id"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("report.pdf"), "{text}");
+
+    let text = assert_ok(&run(
+        &["--config", cfg, "attachments", "-f", "5", "1"],
+        home,
+        Stdio::null(),
+    ));
+    assert_eq!(text, "no attachments\n");
+
+    assert_fails_with(
+        &run(&["--config", cfg, "attachments", "99"], home, Stdio::null()),
+        "sequence 99",
+    );
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "attachments", "abc"],
+            home,
+            Stdio::null(),
+        ),
+        "--id",
+    );
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "attachments", "1:tie", "--id"],
+            home,
+            Stdio::null(),
+        ),
+        "ambiguous",
+    );
+
+    // download：无效 seq / 非数字提示 / --id 不存在都在取凭据前失败。
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "download", "99", "1"],
+            home,
+            Stdio::null(),
+        ),
+        "sequence 99",
+    );
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "download", "abc", "1"],
+            home,
+            Stdio::null(),
+        ),
+        "--id",
+    );
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "download", "1:nope", "1", "--id"],
+            home,
+            Stdio::null(),
+        ),
+        "not found",
+    );
+
+    // mark：seq 解析成功后因本地缺少 SyncKey 在取凭据前失败；--id 同样。
+    let err = assert_fails_with(
+        &run(
+            &["--config", cfg, "mark", "1", "--read"],
+            home,
+            Stdio::null(),
+        ),
+        "no local SyncKey",
+    );
+    assert!(err.contains("收件箱"), "{err}");
+    let err = assert_fails_with(
+        &run(
+            &["--config", cfg, "mark", "1", "--id", "--read"],
+            home,
+            Stdio::null(),
+        ),
+        "no local SyncKey",
+    );
+    assert!(err.contains("收件箱"), "{err}");
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "mark", "99", "--read"],
+            home,
+            Stdio::null(),
+        ),
+        "sequence 99",
+    );
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "mark", "abc", "--read"],
+            home,
+            Stdio::null(),
+        ),
+        "--id",
+    );
+
+    // delete：同样在 SyncKey 校验前完成 seq / --id 解析。
+    assert_fails_with(
+        &run(&["--config", cfg, "delete", "1"], home, Stdio::null()),
+        "no local SyncKey",
+    );
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "delete", "1", "--id"],
+            home,
+            Stdio::null(),
+        ),
+        "no local SyncKey",
+    );
+    assert_fails_with(
+        &run(&["--config", cfg, "delete", "99"], home, Stdio::null()),
+        "sequence 99",
+    );
+    assert_fails_with(
+        &run(&["--config", cfg, "delete", "abc"], home, Stdio::null()),
+        "--id",
+    );
+
+    // move：序列解析到消息后再校验目标文件夹（不取凭据）。
+    let err = assert_fails_with(
+        &run(
+            &["--config", cfg, "move", "1", "不存在文件夹"],
+            home,
+            Stdio::null(),
+        ),
+        "folder not found",
+    );
+    assert!(err.contains("不存在文件夹"), "{err}");
+    let err = assert_fails_with(
+        &run(
+            &["--config", cfg, "move", "1", "--id", "不存在文件夹"],
+            home,
+            Stdio::null(),
+        ),
+        "folder not found",
+    );
+    assert!(err.contains("不存在文件夹"), "{err}");
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "move", "99", "垃圾邮件"],
+            home,
+            Stdio::null(),
+        ),
+        "sequence 99",
+    );
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "move", "abc", "垃圾邮件"],
+            home,
+            Stdio::null(),
+        ),
+        "--id",
+    );
+
+    // smime show：seq / --id / -f 解析后命中非 S/MIME 邮件（不联网、不取凭据）。
+    for (args, server_id) in [
+        (vec!["--config", cfg, "smime", "show", "1"], "1:new"),
+        (vec!["--config", cfg, "smime", "show", "1", "--id"], "1:old"),
+        (
+            vec!["--config", cfg, "smime", "show", "-f", "5", "1"],
+            "5:junk",
+        ),
+    ] {
+        let out = run(&args, home, Stdio::null());
+        let err = assert_fails_with(&out, "not an S/MIME message");
+        assert!(err.contains(server_id), "args={args:?}: {err}");
+    }
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "smime", "show", "99"],
+            home,
+            Stdio::null(),
+        ),
+        "sequence 99",
+    );
+    assert_fails_with(
+        &run(
+            &["--config", cfg, "smime", "show", "abc"],
+            home,
+            Stdio::null(),
+        ),
+        "--id",
+    );
 }

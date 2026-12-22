@@ -1,6 +1,6 @@
 //! CLI 定义（clap derive）。
 //!
-//! 子命令：`login` / `whoami` / `folders` / `sync` / `list` / `search` / `read` /
+//! 子命令：`login` / `whoami` / `folders` / `sync` / `list` / `search` / `read` / `show` /
 //! `attachments` / `download` / `send` / `certs` / `mark` / `move` / `delete` /
 //! `smime show`；全局 `--config PATH`、`--json`、`--quiet`。
 
@@ -19,10 +19,10 @@ use clap::{Parser, Subcommand};
   eas-cli folders\n  \
   eas-cli sync\n  \
   eas-cli list\n  \
-  eas-cli read <id>\n  \
+  eas-cli read 1\n  \
   eas-cli send --to bob@example.com --subject \"hi\" --body \"hello\"\n\n\
 约定：\n  \
-  - <id> 可为本地数字 id（list/search 的 id 列）或 ServerId 的唯一前缀。\n  \
+  - list/read/show 等邮件命令默认用文件夹内顺序序号（1 = 最新）；--id 可改用本地数字 id 或 ServerId 唯一前缀。\n  \
   - 密码只存 macOS Keychain（service=\"eas-cli\"，account=邮箱）；EAS_PASSWORD 可临时覆盖（不安全，仅供脚本/测试）。\n  \
   - 配置文件默认 ~/.config/eas-cli/config.toml，可用 --config PATH 覆盖；--json 输出结构化 JSON（错误始终写 stderr）。\n  \
   - 默认文件夹为收件箱（server_id 1）；-f/--folder 接受显示名或 server_id。\n  \
@@ -96,6 +96,8 @@ pub enum Command {
 
     /// 列出本地缓存的邮件（默认收件箱，按时间倒序；不联网）
     ///
+    /// 默认表格显示顺序序号 `#`（文件夹内按 received_at DESC, id DESC 排名的 1-based
+    /// 序号，最新 = 1）；--id 额外显示本地 id 列；--reverse 反向展示（旧→新）但序号不变。
     /// 需要先 `eas-cli sync` 建立本地库。
     List {
         /// 指定文件夹（显示名或 server_id）；默认收件箱
@@ -113,6 +115,14 @@ pub enum Command {
         /// 本地搜索（subject / from / body）
         #[arg(long = "search", value_name = "TEXT")]
         search: Option<String>,
+
+        /// 额外显示本地 message id 列（保留 `#` 顺序序号列；JSON 始终包含 seq 与 id）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 反向展示（旧→新）；每行顺序序号仍按由新到旧计算
+        #[arg(long = "reverse")]
+        reverse: bool,
     },
 
     /// 本地搜索邮件（subject / from / body，大小写不敏感；默认跨全部本地文件夹）
@@ -134,29 +144,91 @@ pub enum Command {
         limit: u32,
     },
 
-    /// 读取邮件（本地 id 或 ServerId 唯一前缀）；正文不全时自动 ItemOperations Fetch 全文
+    /// 读取邮件（默认按文件夹内顺序序号，1 = 最新）；正文不全时自动 ItemOperations Fetch 全文
     ///
-    /// <id> 解析规则：纯数字优先按本地 message id 查找；否则按 ServerId 唯一前缀匹配，
-    /// 不唯一时报错并列出候选（需更长前缀或改用本地 id）。
+    /// 默认位置参数为顺序序号（默认收件箱或 -f 指定文件夹，按 received_at DESC, id DESC 排名）。
+    /// --id 时按原有规则解析：纯数字优先本地 message id，否则 ServerId 唯一前缀（不唯一时
+    /// 报错并列出候选）。--latest 直接读当前文件夹最新一封（--reverse 取最旧一封）。
     Read {
-        /// 本地 message id 或 ServerId（唯一前缀）
-        id: String,
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(
+            value_name = "TARGET",
+            required_unless_present = "latest",
+            allow_negative_numbers = true
+        )]
+        target: Option<String>,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 直接读取当前文件夹最新一封（seq 1）；与 --reverse 连用取最旧一封
+        #[arg(long = "latest", conflicts_with_all = ["target", "by_id"])]
+        latest: bool,
+
+        /// 与 --latest 连用：取当前文件夹最旧一封
+        #[arg(long = "reverse", requires = "latest", conflicts_with_all = ["target", "by_id"])]
+        reverse: bool,
+
+        /// 序号所属文件夹（显示名或 server_id）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
 
         /// 强制重新通过 ItemOperations Fetch 取全文
         #[arg(long = "fetch")]
         fetch: bool,
     },
 
-    /// 列出邮件附件（本地 message id 或 ServerId 唯一前缀；不联网）
+    /// 查看邮件元信息（默认按顺序序号；不输出正文、不 Fetch、不联网）
+    ///
+    /// 输出 seq / 本地 id / server_id / 文件夹 / 地址 / 主题 / 已读 / 重要度 /
+    /// message_class / body_state / has_attachments / smime 状态与附件元信息。
+    Show {
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(
+            value_name = "TARGET",
+            required_unless_present = "latest",
+            allow_negative_numbers = true
+        )]
+        target: Option<String>,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 查看当前文件夹最新一封（seq 1）；与 --reverse 连用取最旧一封
+        #[arg(long = "latest", conflicts_with_all = ["target", "by_id"])]
+        latest: bool,
+
+        /// 与 --latest 连用：取当前文件夹最旧一封
+        #[arg(long = "reverse", requires = "latest", conflicts_with_all = ["target", "by_id"])]
+        reverse: bool,
+
+        /// 序号所属文件夹（显示名或 server_id）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
+    },
+
+    /// 列出邮件附件（默认按顺序序号；不联网）
     Attachments {
-        /// 本地 message id 或 ServerId（唯一前缀）
-        id: String,
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 序号所属文件夹（显示名或 server_id）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
     },
 
     /// 下载邮件附件（ItemOperations Fetch；默认写入 attachments 目录，或用 -o PATH）
     Download {
-        /// 本地 message id 或 ServerId（唯一前缀）
-        id: String,
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
 
         /// 本地 attachment id 或 file_reference（唯一前缀）
         attach_id: String,
@@ -164,6 +236,14 @@ pub enum Command {
         /// 保存路径（省略时写入默认 attachments 目录；给出时自动创建父目录）
         #[arg(short = 'o', long = "output", value_name = "PATH")]
         output: Option<PathBuf>,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 序号所属文件夹（显示名或 server_id）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
     },
 
     /// 通过 EAS 12.0 SendMail 发送邮件（raw MIME；可选 S/MIME 签名/加密）
@@ -246,15 +326,24 @@ pub enum Command {
         refresh: bool,
     },
 
-    /// 标记邮件已读/未读（Sync Commands.Change；需要本地 SyncKey）
+    /// 标记邮件已读/未读（默认按顺序序号；Sync Commands.Change；需要本地 SyncKey）
     #[command(group(
         clap::ArgGroup::new("mark_state")
             .required(true)
             .args(["read", "unread"])
     ))]
     Mark {
-        /// 本地 message id 或 ServerId（唯一前缀）
-        id: String,
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 序号所属文件夹（显示名或 server_id）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
 
         /// 标记为已读（与 --unread 二选一）
         #[arg(long = "read", conflicts_with = "unread")]
@@ -265,19 +354,38 @@ pub enum Command {
         unread: bool,
     },
 
-    /// 移动邮件到指定文件夹（MoveItems）
+    /// 移动邮件到指定文件夹（默认按顺序序号；MoveItems）
     Move {
-        /// 本地 message id 或 ServerId（唯一前缀）
-        id: String,
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
 
         /// 目标文件夹（显示名如 垃圾邮件，或 server_id 如 5）
-        folder: String,
+        #[arg(value_name = "FOLDER")]
+        destination: String,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 源邮件所在文件夹（显示名或 server_id，用于计算序号）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
     },
 
-    /// 删除邮件（默认移入已删除；--permanent 永久删除）
+    /// 删除邮件（默认按顺序序号；默认移入已删除；--permanent 永久删除）
     Delete {
-        /// 本地 message id 或 ServerId（唯一前缀）
-        id: String,
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 序号所属文件夹（显示名或 server_id）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
 
         /// 永久删除（DeletesAsMoves=0），不进入已删除文件夹
         #[arg(long = "permanent")]
@@ -293,10 +401,19 @@ pub enum Command {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum SmimeAction {
-    /// 解密/验签并显示指定邮件（钥匙串身份或 [smime] pfx_path + 环境变量密码）
+    /// 解密/验签并显示指定邮件（默认按顺序序号；钥匙串身份或 [smime] pfx_path + 环境变量密码）
     Show {
-        /// 本地 message id 或 ServerId（唯一前缀）
-        id: String,
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 序号所属文件夹（显示名或 server_id）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
     },
 }
 
@@ -439,6 +556,8 @@ mod tests {
                 unread: false,
                 limit: 20,
                 search: None,
+                by_id: false,
+                reverse: false,
             }
         );
 
@@ -452,6 +571,8 @@ mod tests {
             "5",
             "--search",
             "report",
+            "--id",
+            "--reverse",
             "--json",
         ])
         .expect("parse list flags");
@@ -463,6 +584,8 @@ mod tests {
                 unread: true,
                 limit: 5,
                 search: Some("report".to_string()),
+                by_id: true,
+                reverse: true,
             }
         );
 
@@ -474,33 +597,146 @@ mod tests {
                 unread: false,
                 limit: 100,
                 search: None,
+                by_id: false,
+                reverse: false,
             }
         );
         assert!(parse(&["eas-cli", "list", "-n", "not-a-number"]).is_err());
     }
 
     #[test]
-    fn parses_read_with_id_and_fetch() {
+    fn parses_read_with_seq_id_latest_and_fetch() {
         let cli = parse(&["eas-cli", "read", "42"]).expect("parse read");
         assert_eq!(
             cli.command,
             Command::Read {
-                id: "42".to_string(),
+                target: Some("42".to_string()),
+                by_id: false,
+                latest: false,
+                reverse: false,
+                folder: None,
                 fetch: false,
             }
         );
 
-        let cli = parse(&["eas-cli", "read", "1:abc", "--fetch", "--json"]).expect("parse read");
+        let cli = parse(&[
+            "eas-cli",
+            "read",
+            "1:abc",
+            "--id",
+            "-f",
+            "垃圾邮件",
+            "--fetch",
+            "--json",
+        ])
+        .expect("parse read --id");
         assert!(cli.json);
         assert_eq!(
             cli.command,
             Command::Read {
-                id: "1:abc".to_string(),
+                target: Some("1:abc".to_string()),
+                by_id: true,
+                latest: false,
+                reverse: false,
+                folder: Some("垃圾邮件".to_string()),
                 fetch: true,
             }
         );
 
+        let cli = parse(&["eas-cli", "read", "--latest", "-f", "5"]).expect("read latest");
+        assert_eq!(
+            cli.command,
+            Command::Read {
+                target: None,
+                by_id: false,
+                latest: true,
+                reverse: false,
+                folder: Some("5".to_string()),
+                fetch: false,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "read", "--latest", "--reverse"]).expect("read oldest");
+        assert_eq!(
+            cli.command,
+            Command::Read {
+                target: None,
+                by_id: false,
+                latest: true,
+                reverse: true,
+                folder: None,
+                fetch: false,
+            }
+        );
+
+        // 负数作为位置参数交给运行时校验（退出码 1，而非 clap 用法错误）。
+        let cli = parse(&["eas-cli", "read", "-1"]).expect("parse negative target");
+        assert_eq!(
+            cli.command,
+            Command::Read {
+                target: Some("-1".to_string()),
+                by_id: false,
+                latest: false,
+                reverse: false,
+                folder: None,
+                fetch: false,
+            }
+        );
+
         assert!(parse(&["eas-cli", "read"]).is_err());
+        assert!(parse(&["eas-cli", "read", "--latest", "42"]).is_err());
+        assert!(parse(&["eas-cli", "read", "--latest", "--id", "42"]).is_err());
+        assert!(parse(&["eas-cli", "read", "42", "--reverse"]).is_err());
+        assert!(parse(&["eas-cli", "read", "42", "--id", "--reverse"]).is_err());
+        assert!(parse(&["eas-cli", "read", "--reverse"]).is_err());
+    }
+
+    #[test]
+    fn parses_show_with_seq_id_latest_and_folder() {
+        let cli = parse(&["eas-cli", "show", "3"]).expect("parse show");
+        assert_eq!(
+            cli.command,
+            Command::Show {
+                target: Some("3".to_string()),
+                by_id: false,
+                latest: false,
+                reverse: false,
+                folder: None,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "--json", "show", "1:abc", "--id", "-f", "收件箱"])
+            .expect("parse show --id");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Show {
+                target: Some("1:abc".to_string()),
+                by_id: true,
+                latest: false,
+                reverse: false,
+                folder: Some("收件箱".to_string()),
+            }
+        );
+
+        let cli =
+            parse(&["eas-cli", "show", "--latest", "--reverse", "-f", "5"]).expect("show oldest");
+        assert_eq!(
+            cli.command,
+            Command::Show {
+                target: None,
+                by_id: false,
+                latest: true,
+                reverse: true,
+                folder: Some("5".to_string()),
+            }
+        );
+
+        assert!(parse(&["eas-cli", "show"]).is_err());
+        assert!(parse(&["eas-cli", "show", "--latest", "3"]).is_err());
+        assert!(parse(&["eas-cli", "show", "--latest", "--id", "3"]).is_err());
+        assert!(parse(&["eas-cli", "show", "3", "--reverse"]).is_err());
+        assert!(parse(&["eas-cli", "show", "--reverse"]).is_err());
     }
 
     #[test]
@@ -511,19 +747,25 @@ mod tests {
             cli.command,
             Command::Smime {
                 action: SmimeAction::Show {
-                    id: "1:abc".to_string(),
+                    target: "1:abc".to_string(),
+                    by_id: false,
+                    folder: None,
                 },
             }
         );
 
-        let cli =
-            parse(&["eas-cli", "smime", "show", "42", "--json"]).expect("parse smime show --json");
+        let cli = parse(&[
+            "eas-cli", "smime", "show", "42", "--id", "-f", "5", "--json",
+        ])
+        .expect("parse smime show --json");
         assert!(cli.json);
         assert_eq!(
             cli.command,
             Command::Smime {
                 action: SmimeAction::Show {
-                    id: "42".to_string(),
+                    target: "42".to_string(),
+                    by_id: true,
+                    folder: Some("5".to_string()),
                 },
             }
         );
@@ -538,16 +780,29 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Attachments {
-                id: "42".to_string(),
+                target: "42".to_string(),
+                by_id: false,
+                folder: None,
             }
         );
 
-        let cli = parse(&["eas-cli", "attachments", "1:abc", "--json"]).expect("parse attachments");
+        let cli = parse(&[
+            "eas-cli",
+            "attachments",
+            "1:abc",
+            "--id",
+            "-f",
+            "5",
+            "--json",
+        ])
+        .expect("parse attachments");
         assert!(cli.json);
         assert_eq!(
             cli.command,
             Command::Attachments {
-                id: "1:abc".to_string(),
+                target: "1:abc".to_string(),
+                by_id: true,
+                folder: Some("5".to_string()),
             }
         );
 
@@ -555,9 +810,11 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Download {
-                id: "42".to_string(),
+                target: "42".to_string(),
                 attach_id: "7".to_string(),
                 output: None,
+                by_id: false,
+                folder: None,
             }
         );
 
@@ -569,15 +826,20 @@ mod tests {
             "1:abc:1",
             "-o",
             "/tmp/out.bin",
+            "--id",
+            "-f",
+            "垃圾邮件",
         ])
         .expect("parse download -o");
         assert!(cli.json);
         assert_eq!(
             cli.command,
             Command::Download {
-                id: "1:abc".to_string(),
+                target: "1:abc".to_string(),
                 attach_id: "1:abc:1".to_string(),
                 output: Some(PathBuf::from("/tmp/out.bin")),
+                by_id: true,
+                folder: Some("垃圾邮件".to_string()),
             }
         );
 
@@ -586,9 +848,11 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Download {
-                id: "42".to_string(),
+                target: "42".to_string(),
                 attach_id: "7".to_string(),
                 output: Some(PathBuf::from("x.bin")),
+                by_id: false,
+                folder: None,
             }
         );
 
@@ -821,18 +1085,25 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Mark {
-                id: "42".to_string(),
+                target: "42".to_string(),
+                by_id: false,
+                folder: None,
                 read: true,
                 unread: false,
             }
         );
 
-        let cli = parse(&["eas-cli", "mark", "1:abc", "--unread", "--json"]).expect("mark unread");
+        let cli = parse(&[
+            "eas-cli", "mark", "1:abc", "--id", "-f", "5", "--unread", "--json",
+        ])
+        .expect("mark unread");
         assert!(cli.json);
         assert_eq!(
             cli.command,
             Command::Mark {
-                id: "1:abc".to_string(),
+                target: "1:abc".to_string(),
+                by_id: true,
+                folder: Some("5".to_string()),
                 read: false,
                 unread: true,
             }
@@ -850,18 +1121,32 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Move {
-                id: "42".to_string(),
-                folder: "垃圾邮件".to_string(),
+                target: "42".to_string(),
+                destination: "垃圾邮件".to_string(),
+                by_id: false,
+                folder: None,
             }
         );
 
-        let cli = parse(&["eas-cli", "--json", "move", "1:abc", "5"]).expect("move server id");
+        let cli = parse(&[
+            "eas-cli",
+            "--json",
+            "move",
+            "1:abc",
+            "5",
+            "--id",
+            "-f",
+            "收件箱",
+        ])
+        .expect("move server id");
         assert!(cli.json);
         assert_eq!(
             cli.command,
             Command::Move {
-                id: "1:abc".to_string(),
-                folder: "5".to_string(),
+                target: "1:abc".to_string(),
+                destination: "5".to_string(),
+                by_id: true,
+                folder: Some("收件箱".to_string()),
             }
         );
         assert!(parse(&["eas-cli", "move", "42"]).is_err());
@@ -870,18 +1155,31 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Delete {
-                id: "42".to_string(),
+                target: "42".to_string(),
+                by_id: false,
+                folder: None,
                 permanent: false,
             }
         );
 
-        let cli = parse(&["eas-cli", "delete", "42", "--permanent", "--json"])
-            .expect("parse permanent delete");
+        let cli = parse(&[
+            "eas-cli",
+            "delete",
+            "42",
+            "--permanent",
+            "--id",
+            "-f",
+            "5",
+            "--json",
+        ])
+        .expect("parse permanent delete");
         assert!(cli.json);
         assert_eq!(
             cli.command,
             Command::Delete {
-                id: "42".to_string(),
+                target: "42".to_string(),
+                by_id: true,
+                folder: Some("5".to_string()),
                 permanent: true,
             }
         );
@@ -988,6 +1286,7 @@ mod tests {
             "list",
             "search",
             "read",
+            "show",
             "attachments",
             "download",
             "send",
@@ -1043,6 +1342,7 @@ mod tests {
             vec!["eas-cli", "list", "--help"],
             vec!["eas-cli", "search", "--help"],
             vec!["eas-cli", "read", "--help"],
+            vec!["eas-cli", "show", "--help"],
             vec!["eas-cli", "attachments", "--help"],
             vec!["eas-cli", "download", "--help"],
             vec!["eas-cli", "send", "--help"],
