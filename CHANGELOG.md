@@ -20,7 +20,7 @@
 ### 修复
 
 - S/MIME 收信：opaque attached `smime.p7s`（`signed-data` 内嵌 eContent，含 BER 不定长编码）始终以内嵌内容验签并提取正文，不再因服务器提供外部 `body_text` 而跳过 opaque 验签；内嵌正文为空/仅附件时也不再回退展示缓存的外部正文或 `read --html` 的缓存 HTML；解密后的内层载荷（含内层 opaque signedData，即使正文为空/仅附件）同样作为权威正文来源。
-- Windows 代码审查修复（三轮）：补齐证书链 emailProtection/无 EKU 语义、自签根 CA 分类、内嵌中间证书、签名失败/链状态校验与自动根更新禁用、CMS 解码失败 fail-closed、多签名者拒绝、错误码细分（含 `CRYPT_E_NO_DECRYPT_CERT`/`CRYPT_E_NO_SIGNER`）、创建时受保护 DACL 与目录继承、既有文件 ACL 收紧拒绝 reparse point、附件目录与显式 `-o`（含相对路径基于当前目录展开）祖先 junction 检查、显式输出路径结尾分隔符、Windows `--pfx-pass-stdin` 所有模式一致校验、终端 Ctrl handler 与清理顺序、运行时测试 RAII 清理及私钥容器残留校验、BER 跨层深度限制与负向测试。
+- Windows 代码审查修复（三轮及复审补漏）：补齐证书链 emailProtection/无 EKU 语义、自签根 CA 分类、内嵌中间证书、签名失败/链状态校验与自动根更新禁用、CMS 解码失败 fail-closed、多签名者拒绝、错误码细分（含 `CRYPT_E_NO_DECRYPT_CERT`/`CRYPT_E_NO_SIGNER`）、创建时受保护 DACL 与目录继承、既有文件 ACL 收紧拒绝 reparse point、附件目录与显式 `-o`（含相对路径基于当前目录展开）祖先 junction 检查、显式输出路径结尾分隔符、Windows `--pfx-pass-stdin` 所有模式一致校验、终端 Ctrl handler 与清理顺序、运行时测试 RAII 清理及私钥容器残留校验、BER 跨层深度限制与负向测试。
 
 ### 验证
 
@@ -28,6 +28,7 @@
 - 2026-12-22 4090-1win（Windows 11 Pro，Rust 1.98.1 MSVC）：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 511 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿；运行时验证原生 AES-CBC 加密、attached/detached 验签、`ca_file` 链校验（含三级链、错误/无 EKU、自签根 CA 判定、错 CA）、CMS 解码失败 fail-closed、`CurrentUser\My` 只读查找错误路径、受保护 DACL 与目录继承、reparse point 拒绝、相对 `-o` 目录 junction 检查（测试临时合成证书，无证书/私钥入库）。
 - 2026-12-22 4090-1win 交互式桌面会话（第二轮整改后）：Credential Manager 往返测试、原生证书库签名/解密往返测试、签名嵌入中间证书及缺中间证书 fail-closed 验证通过；真实联网 `login`/`folders`/`sync`/`list`、明文带附件 `send`→回取/下载/删除，以及 `sign`（`verified`）、`encrypt`（`decrypted`）、`sign --encrypt`（`decrypted_and_verified`）自发自收全部通过，`backend = windows_store`，测试信与临时合成证书已清理（My/CA/Root 无残留测试证书）。
 - 第三轮整改后 4090-1win SSH 非交互验证：非交互全量 511+12 通过；`interactive_sign_fails_closed_when_intermediate_is_missing` 在 SSH 会话通过并验证私钥容器清理；两项需写入 `CurrentUser\Root` 的交互测试在 SSH 会话因 Windows 限制 `certutil -addstore Root` 返回 `ERROR_NOT_SUPPORTED`（环境限制，测试证书/私钥已由清理守卫移除），交互式桌面复验待执行。
+- 第四轮复审修复清理守卫提前返回问题后，4090-1win 重新同步并复跑全量非交互测试（511+12）、clippy、release build 与 `interactive_sign_fails_closed_when_intermediate_is_missing`（验证正常清理路径执行私钥容器残留检查）；第五轮 Codex 复审无 blocker/should-fix/nit。
 - Windows CI workflow 已添加，按约定未 push，尚未在远端实际运行。
 
 ## [0.1.1] - 2026-12-22
