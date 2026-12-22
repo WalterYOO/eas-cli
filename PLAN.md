@@ -18,7 +18,7 @@
 | P5 | 发信（raw MIME + 附件） | ✅ 已完成 2026-12-22 | `send` 给自己发信，Inbox 同步可见 |
 | P6 | 邮件状态变更（已读/移动/删除） | ✅ 已完成 2026-12-22 | 三种操作后服务器侧同步回读验证 |
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | ✅ 已完成 2026-12-22 | 二次 `sync` 只拉变化；`search` 有结果 |
-| P8 | S/MIME 解密/验签 | ✅ 8a/8b 完成 2026-12-22（真实 pfx 联调待授权） | 用钥匙串身份解密 smime.p7m 并打印正文 |
+| P8 | S/MIME 解密/验签 | ✅ 8a/8b 完成 2026-12-22（钥匙串解密实测通过；真实公司 pfx 联调待授权） | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9。P4/P5 可并行。
@@ -37,7 +37,7 @@
 - [x] 附件 FileReference；ItemOperations Fetch 返回 base64 → 2665 字节 PKCS7
 - [x] SendMail 12.0（raw message/rfc822 + `SaveInSentItems=1`）→ 200 空 body；Inbox 同步确认收到测试信
 - [x] Search 返回 Status=3（不可用，改本地搜索）
-- [x] 钥匙串有 2 个 S/MIME 身份（待 P8 验证解密）
+- [x] 钥匙串有 2 个 S/MIME 身份（P8 已验证钥匙串解密）
 - [x] `ResolveRecipients` + `CertificateRetrieval` 可从 GAL 取收件人证书（3 位同事各 1 张、EXAMPLE-CA 签发、含 E-mail Protection + Key Encipherment；外部地址无 Response；必须每个收件人一个 `<To>` 元素）→ `spike6.py`
 
 产物：`~/scratch/2026-12-21-eas-spike/`（`spike.py`~`spike5.py`、`responses/`、`ref/pyactivesync`）
@@ -235,8 +235,11 @@ eas-cli read <smime-encrypted-msg-id>   # 打印解密后的正文
 **验收记录（2026-12-22，主控实测，隔离 HOME + 独立 DB）**：
 - 真实 sync 214 封：检测标记正确（93 encrypted / 19 signed / 102 普通）；`read` 不再出现旧 "supported in P8" 文案。
 - 真实签名邮件 `read 3`/`read 5`/`smime show 3 --json`：正确展示正文与签名者证书摘要（dave@example.com / eve@example.com），验签返回 `verification_failed`（EAS `Body` 是提取文本而非原始签名 MIME 实体，无法用 Body 复现签名原文），不冒充 valid。
-- 真实加密邮件 `read 1`（隔离 HOME）：路径走到 `security cms -D`；隔离 HOME 下 `security` 找不到登录钥匙串报解码错误，错误信息清晰且不泄露敏感内容，DB 未被改写。
-- 真实 p7m 解密成功路径（真实 pfx 或正常 HOME 钥匙串授权）待主控用真实凭据另测（见下）。
+- 隔离 HOME 下 `read 1` 路径走到 `security cms -D`，因找不到登录钥匙串报解码错误，错误信息清晰且不泄露敏感内容，DB 未被改写。
+- 真实钥匙串解密联调（2026-12-22，正常 HOME + 用户在场授权钥匙串）：
+  - `read 1 --json` exit 0：`smime.kind=encrypted`、`status=decrypted`，`body_text` 3611 字符（85 行）；`read 1` human 输出 S/MIME 状态行与解密正文；`smime show 1` / `smime show 1 --json` exit 0（JSON 为 `{message, smime, fetched, fetch_warning}`）。
+  - 抽查 `read 2/4/6/7/8/12` 全部 exit 0：`2/6/7/8/12` 内层为 signedData → `decrypted_and_verified`，正确提取签名者证书摘要（`notify@example.com`、`bob@example.com`、`bob@example.com`），未配置 `ca_file` 时 warning 标注未校验证书链；`4` 为普通加密 MIME → `decrypted`。最大件 `id=12`（附件 13.5MB）约 17.9s 完成解密+验签。
+  - 实际输出中 warning 被重复拼接两次（`certificate chain was not verified (...) ; certificate chain was not verified (...)`）：根因是 `inspect_decrypted_payload` 把 `verify.warning` 同时复制进 `InspectedPayload.warning`，而 `handle_encrypted` 又 `combine_warning` 追加一次；修复提交 `9d686e5` 将 payload 解析 warning 与验签 warning 分离，并新增 4 个回归测试（警告仅出现一次；解析失败 warning 仍保留）。
 - 独立审查两轮：第一轮 2 should-fix（`0` 开头明文误判 DER、过时文案）+ 4 nit，全部修复（严格 DER sniff、文案、附件名匹配、fetched 语义、pkcs12 `-legacy` 回退 + `cms -binary`、signer 按 issuerAndSerialNumber 匹配）；复审通过（338 tests，无 blocker/should-fix）。
 
 ### 8b 发信：签名 + 加密（已完成 2026-12-22）
@@ -254,7 +257,7 @@ eas-cli read <smime-encrypted-msg-id>   # 打印解密后的正文
   - 外层：`application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"`（base64）；**Bcc 头写入提交给服务器的外层 MIME 供 EAS 路由**（服务器投递时剥离），CLI/JSON/dry-run 用户可见输出只显示数量不泄露地址
 - [x] CLI：`send --sign --encrypt`（含单 `--sign`/`--encrypt`、`--pfx`、`--pfx-pass-stdin`），`certs <email>... [--refresh]` 查询/刷新证书；config `[smime]` 默认（含 pfx 路径/密码来源/`default_mode`）
 - [x] 链路验证（2026-12-22，spike7b.py）：发给 alice + bob@example.com；SendMail HTTP 200；Inbox 同步到 `1:1:1tbiEXAMPLEID`（smime.p7m 5049B 附件、正文空）；ItemOperations 取回 = 发出的 p7m；解密 = signedData；`openssl cms -verify`（-noverify 及 -CAfile EXAMPLE-CA 链）均通过
-- [ ] 端到端验证：用 Apple Mail（钥匙串身份）/对方客户端实际打开，确认验签通过 + 解密正文（真实公司 pfx 签名+加密联调因 auto mode 禁止 pfx 密码字面写入命令，待用户授权后执行）
+- [ ] 端到端验证：用 Apple Mail（钥匙串身份）/对方客户端实际打开，确认验签通过 + 解密正文（真实公司 pfx 签名+加密联调因 auto mode 禁止 pfx 密码字面写入命令，待用户授权后执行；收信侧真实钥匙串解密已通过，见 8a 验收记录）
 
 **验收**：
 ```
@@ -271,7 +274,7 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 - `send --to alice@example.com --encrypt`：真实 SendMail 成功（exit 0），`sync` 收件箱新增 1 封（`smime.p7m` 813B，AES-128-CBC，收件人 serial 匹配本人证书）；`--dry-run` 显示 Mode: encrypt 且 Bcc 仅显示 `(1 recipients)`。
 - `send --sign`：用临时目录合成 pfx（非公司真实密钥）经真实 EAS 发给本人成功；回取 `smime.p7s` 由 `openssl cms -verify -inform DER -noverify` 验证 `CMS Verification successful`，还原内容含原正文/头且 CRLF。
 - 缺证书地址：`send --to test@example.com --encrypt` exit 1，stderr 列出 `test@example.com: no ResolveRecipients response (address not found in GAL)`，未调用 SendMail；无 pfx 配置 `--sign` exit 1 并提示配置 pfx_path/--pfx/--pfx-pass-stdin。
-- 真实公司 pfx 的 `--sign --encrypt` 组合联调与对端 Apple Mail 打开：待用户授权 pfx 密码后补测（离线合成证书测试已覆盖 sign+encrypt 往返，含附件/中文主题/HTML/Bcc）。
+- 真实公司 pfx 的 `--sign --encrypt` 组合联调与对端 Apple Mail 打开：待用户授权 pfx 密码后补测（离线合成证书测试已覆盖 sign+encrypt 往返，含附件/中文主题/HTML/Bcc；收信侧真实钥匙串解密已通过，见 8a）。
 - 独立审查两轮：第一轮无 blocker，2 项测试 should-fix（pfx 兜底测试、硬编码 WBXML 夹具）+ nits，已全部修复；复审通过（389 tests，无 blocker/should-fix，仅 2 个非阻塞 nit）。
 
 ---
@@ -293,7 +296,7 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 - 离线五条：`cargo fmt --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（403 单测 + `tests/cli.rs` 4 集成测试）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全通过；release 二进制 `eas-cli 0.1.0`。
 - 真实环境冒烟（P9 release 二进制）：`--version`/`--help`；error 路径 `login --email bad` / `--server https://x` exit 1、stdout 空、stderr 带明确提示；缺配置 exit 1 带 `run eas-cli login first`；正常 HOME Keychain 下 `whoami`、`folders` 正常；`list --json`、`read`（含签名邮件 S/MIME 状态行）正常；`send --dry-run` 正常；`sync` 在隔离 HOME 下因钥匙串路径问题按预期鉴权失败（真实 Keychain 可用）。
 - 独立审查一轮：可合入，无 blocker/should-fix；4 条 nit（DESIGN §6 旧 `read --html` 已随文档更新修正；测试断言笔误、login 写 Keychain/config 顺序、邮箱小写化残留旧 Keychain 条目为无害边缘）。
-- 真实公司 pfx 的 S/MIME 签名+加密联调与真实 p7m 解密：因 auto mode 禁止把 pfx 密码字面写入命令，待用户授权后补测（离线合成证书测试已覆盖，签名/加密/仅加密真实 EAS 链路已用合成 pfx 与真实 GAL 证书分别验证）。
+- 真实公司 pfx 的 S/MIME 签名+加密联调：因 auto mode 禁止把 pfx 密码字面写入命令，待用户授权后补测（离线合成证书测试已覆盖，签名/加密/仅加密真实 EAS 链路已用合成 pfx 与真实 GAL 证书分别验证）；真实 p7m 钥匙串解密已实测通过（见 8a 验收记录）。
 
 ---
 
@@ -302,6 +305,6 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 1. **HTML-only 邮件正文**（P3）——决定读信是否残废，最优先确认
 2. **SaveInSentItems 是否生效**（P5）——决定已发送副本
 3. ~~**Sync Change/Delete 语义**（P6）~~ 已验证（2026-12-22）：读状态/删除走 Sync Commands（响应在 `Responses`），移动走 MoveItems（Status=3 成功）；详见 `docs/eas-notes.md`
-4. **S/MIME `security cms` 解密**（P8）——钥匙串身份是否可用
+4. ~~**S/MIME `security cms` 解密**（P8）~~ 已验证（2026-12-22）：正常 HOME + 钥匙串授权下 `read` 成功解密真实 `smime.p7m`（含 signed-inner 验签），另修复 warning 重复 bug；详见 8a 验收记录
 5. ~~**发信签名+加密的互操作**（P8b）~~ 已用 openssl cms sign+encrypt 经 EAS 12.0 实测往返通过（2026-12-22，见 DESIGN §8.2 实测结果）；待对方客户端实际打开确认
 6. 以上每项验证完，结果补进 `DESIGN.md` §2 或 `docs/eas-notes.md`

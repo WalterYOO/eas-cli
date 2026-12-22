@@ -57,6 +57,10 @@
 - **邮件形态**：加密邮件 `Body` 为空、附件 `smime.p7m`（DER enveloped-data，AES-256-CBC，78 个收件人）；签名邮件 `Body` 为提取后的纯文本、附件 `smime.p7s`（DER detached signedData）。真实 sync 214 封标记：93 encrypted / 19 signed / 102 普通。
 - **签名验签**：EAS `Body` 不是原始签名 MIME 实体（可能缺 MIME 头/内容类型），用 `openssl cms -verify -content <Body>` 对 LF/CRLF/trim/GBK 等候选均验证失败；`read`/`smime show` 诚实返回 `verification_failed`，同时从 p7s 证书提取签名者摘要（正确对应真实签名人）。
 - **钥匙串路径**：`security cms -D -i <p7m>` 使用 `$HOME/Library/Keychains` 登录钥匙串；隔离 HOME 测试时找不到钥匙串（失败快），正常 HOME 且钥匙串锁定时会等待授权弹窗。生产建议配置 `[smime] pfx_path` + 环境变量密码走 openssl 非交互后端。
+- **真实钥匙串解密（2026-12-22，正常 HOME + 用户授权）**：`security cms -D` 成功解出真实 `smime.p7m`。`read 1 --json` exit 0，`status=decrypted`、`body_text` 3611 字符；`read 1` human 输出 S/MIME 状态行与正文；`smime show 1`/`smime show 1 --json` exit 0（JSON 顶层 `{message, smime, fetched, fetch_warning}`）。
+- **真实加密+signed-inner**：抽查 `read 2/4/6/7/8/12` 全部 exit 0；`2/6/7/8/12` 解出内层 DER signedData → `decrypted_and_verified`，签名者摘要正确（`notify@example.com`、`bob@example.com`、`bob@example.com`），未配 `ca_file` 时 warning 标注未校验证书链；`4` 为普通 MIME → `decrypted`。最大件 `id=12`（附件 13.5MB）约 17.9s。
+- **warning 重复 bug（已修复 `9d686e5`）**：真实 `decrypted_and_verified` 输出中 `certificate chain was not verified (no [smime] ca_file configured)` 被拼接两次；根因是 `inspect_decrypted_payload` 把 `verify.warning` 同时复制到 `InspectedPayload.warning`，`handle_encrypted` 又 `combine_warning` 追加一次。修复后 `InspectedPayload.warning` 仅承载 payload 解析 warning，验签 warning 只由 `verify.warning` 持有；新增 4 个回归测试。
+- **真实签名邮件**：`read 3 --json` 仍返回 `verification_failed`（EAS `Body` 非原始签名 MIME 实体），同时展示正文与签名者摘要（`dave@example.com`），不冒充 valid。
 - **pfx 后端**：`openssl pkcs12` 默认失败时回退 `-legacy`（旧 PBE 算法兼容）；`openssl cms -decrypt -binary` 保持字节原样；密码只经 `env:` + 环境变量传递，不进入 argv/日志/DB。
 - **临时文件与安全**：解密用临时目录 0700 / 文件 0600，成功失败均清理；不把解密明文写回 `message.body_text`、不改 `local_path`。
 
@@ -67,4 +71,4 @@
 - **send --encrypt 实测**：收件人集合 = To+Cc+Bcc+自己（去重），对全部收件人取证书；缺任一证书则 exit 1 不发送。真实给自己发加密信：SendMail 200，回取 `smime.p7m` 813B、AES-128-CBC、收件人 serial 与本人证书一致。
 - **send --sign 实测**：用临时合成 pfx（`--pfx` + `EAS_PFX_PASSWORD` env）发给自己，服务器接受外层 `application/pkcs7-mime; smime-type=signed-data`；回取 `smime.p7s` 1767B，`openssl cms -verify -inform DER -noverify` 验证成功且恢复原始 MIME（CRLF）。pfx 密码仅经环境变量/`env:` 传递。
 - **外层 MIME 与 Bcc**：Bcc 地址写入提交给服务器的外层 MIME 头（服务器投递剥离），用户可见输出（dry-run/JSON）仅显示数量；DKIM/网关会看到外层 Bcc 属于 EAS raw SendMail 的固有限制。
-- **真实公司 pfx 组合联调**：自动模式禁止把真实 pfx 密码字面写入命令，待用户授权后补测真实 `--sign --encrypt` 与解密验签。
+- **真实公司 pfx 组合联调**：自动模式禁止把真实 pfx 密码字面写入命令，待用户授权后补测真实 `--sign --encrypt`；收信侧真实钥匙串解密/内层验签已通过（见 P8a 实测）。
