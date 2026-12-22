@@ -283,13 +283,15 @@ mod imp {
             )));
         }
         let mut echo_guard = DropGuard::new(move || {
-            ORIGINAL_MODE.store(NO_MODE, Ordering::SeqCst);
-            unsafe {
-                SetConsoleCtrlHandler(Some(handle_ctrl_event), 0);
-            }
+            // 先恢复回显，再卸载 handler，最后清除标记；避免清理期间 Ctrl-C
+            // 进入 handler 时跳过已恢复的模式或看到半初始化状态。
             if unsafe { SetConsoleMode(handle, original_mode) } == 0 {
                 eprintln!("eas-cli: warning: failed to restore terminal echo");
             }
+            unsafe {
+                SetConsoleCtrlHandler(Some(handle_ctrl_event), 0);
+            }
+            ORIGINAL_MODE.store(NO_MODE, Ordering::SeqCst);
         });
 
         eprint!("{prompt}");

@@ -294,9 +294,15 @@ pub fn download_attachment(
         ))
     })?;
 
-    if out_path.is_some() {
-        // 显式 `-o` 路径的父目录（含祖先 junction/reparse point）在联网前校验。
-        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+    let explicit_target = if out_path.is_some() {
+        Some(resolve_explicit_output_path(&target)?)
+    } else {
+        None
+    };
+    if let Some(resolved) = &explicit_target {
+        // 显式 `-o` 路径（含相对路径，先基于当前目录展开）的父目录及祖先
+        // junction/reparse point 在联网前校验。
+        if let Some(parent) = resolved.parent().filter(|p| !p.as_os_str().is_empty()) {
             validate_existing_real_directory(parent)?;
         }
     }
@@ -305,7 +311,11 @@ pub fn download_attachment(
     let response = transport.post("ItemOperations", &request, true)?;
     let bytes = item_ops::parse_fetch_attachment_response(&response)?;
 
-    prepare_target_parent(&target, out_path.is_some(), attachments_dir)?;
+    prepare_target_parent(
+        explicit_target.as_deref().unwrap_or(&target),
+        out_path.is_some(),
+        attachments_dir,
+    )?;
     let target_existed = path_entry_exists(&target)?;
     write_atomic(&target, &bytes)?;
     match store.update_attachment_local_path(attachment.id, &path_string) {
@@ -430,6 +440,23 @@ fn choose_target_path(
     }
     let current = attachment.local_path.as_deref().map(PathBuf::from);
     choose_unique_path(&dir, &base, &blocked, current.as_deref())
+}
+
+/// 将显式 `-o` 路径基于当前工作目录展开，便于校验当前目录及其祖先。
+fn resolve_explicit_output_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|err| {
+        io_with_context(
+            format!(
+                "failed to resolve current directory for output path {}",
+                path.display()
+            ),
+            err,
+        )
+    })?;
+    Ok(cwd.join(path))
 }
 
 fn validate_output_path(path: &Path) -> Result<()> {
@@ -1762,6 +1789,65 @@ mod tests {
         assert!(stored_attachment(&store, message_id, 1)
             .local_path
             .is_none());
+    }
+
+    #[cfg(windows)]
+    struct CwdGuard(PathBuf);
+
+    #[cfg(windows)]
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn download_relative_explicit_output_rejects_junction_cwd_and_ancestors() {
+        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = CWD_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let (root, store, _folder_id, message_id) = setup_with_message(
+            "relative-explicit-output-junction",
+            vec![new_attachment(Some("a.txt"), "1:msg1:1", Some(3))],
+            "1:msg1",
+        );
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let linked = root.path().join("linked");
+        create_dir_link(&linked, &outside);
+        let original_cwd = std::env::current_dir().unwrap();
+        let _cwd_guard = CwdGuard(original_cwd);
+        std::env::set_current_dir(&linked).unwrap();
+        let transport = MockTransport::new(vec![]);
+
+        for relative in [
+            PathBuf::from("out.bin"),
+            PathBuf::from("nested").join("out.bin"),
+        ] {
+            let err = download_attachment(
+                &transport,
+                &store,
+                "1:msg1",
+                "1:msg1:1",
+                Some(&relative),
+                &root.attachments_dir(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Config(_)),
+                "relative={relative:?} err={err}"
+            );
+            assert!(
+                err.to_string().contains("not a real directory"),
+                "relative={relative:?} err={err}"
+            );
+            assert!(transport.requests().is_empty());
+            assert!(!outside.join("out.bin").exists());
+            assert!(!outside.join("nested").exists());
+            assert!(stored_attachment(&store, message_id, 1)
+                .local_path
+                .is_none());
+        }
     }
 
     #[test]

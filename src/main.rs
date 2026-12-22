@@ -3790,6 +3790,42 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_authoritative_body_suppresses_cached_body_and_html() {
+        let mut message = sample_stored_message(10);
+        message.body_text = Some("stale external body".to_string());
+        message.body_html = Some("<p>stale external html</p>".to_string());
+        message.html_state = "full".to_string();
+        let hint = read_service::smime_hint(&message);
+        let authoritative = SmimeResult {
+            kind: SmimeKind::Encrypted,
+            status: SmimeStatus::DecryptedAndVerified,
+            backend: Some(crate::smime::SmimeBackend::Openssl),
+            signer: None,
+            body_text: None,
+            warning: None,
+            error: None,
+            body_authoritative: true,
+        };
+        let detail = format_message_detail_with_smime(&message, hint, Some(&authoritative));
+        assert!(
+            detail.contains("S/MIME: encrypted; decrypted; signature valid"),
+            "{detail}"
+        );
+        assert!(detail.contains("(empty body)"), "{detail}");
+        assert!(!detail.contains("stale external body"), "{detail}");
+        let html_detail = format_html_message_detail(&message, hint, Some(&authoritative));
+        assert!(html_detail.contains("(empty body)"), "{html_detail}");
+        assert!(
+            !html_detail.contains("stale external html"),
+            "{html_detail}"
+        );
+        assert!(
+            !html_detail.contains("stale external body"),
+            "{html_detail}"
+        );
+    }
+
+    #[test]
     fn smime_status_line_covers_all_statuses() {
         let base = SmimeResult {
             kind: SmimeKind::Signed,

@@ -260,7 +260,7 @@ fn handle_encrypted(
             body_text: inspected.body_text,
             warning,
             error,
-            body_authoritative: false,
+            body_authoritative: inspected.body_authoritative,
         },
         fetched,
     }
@@ -1430,5 +1430,105 @@ mod tests {
             1
         );
         assert!(!warning.contains("; "));
+    }
+
+    #[test]
+    fn encrypted_inner_opaque_signed_body_is_authoritative_and_ignores_stale_body() {
+        let multipart_attachment_only = b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\n\r\nYWJj\r\n--b--\r\n";
+        let cases: [(&str, &str, &[u8], Option<&str>); 3] = [
+            (
+                "enc_inner_opaque_conflict",
+                "1:enc-inner-opaque-conflict",
+                b"Content-Type: text/plain\r\n\r\nEmbedded verified body\r\n",
+                Some("Embedded verified body\r\n"),
+            ),
+            (
+                "enc_inner_opaque_empty",
+                "1:enc-inner-opaque-empty",
+                b"",
+                None,
+            ),
+            (
+                "enc_inner_opaque_attachment",
+                "1:enc-inner-opaque-attachment",
+                multipart_attachment_only,
+                None,
+            ),
+        ];
+        for (name, server_id, opaque_content, expected_body) in cases {
+            let (db, store, folder_id) = setup(name);
+            let p7m_path = db.dir.join("smime.p7m");
+            fs::write(&p7m_path, b"p7m").unwrap();
+            let id = insert_message(
+                &store,
+                folder_id,
+                server_id,
+                Some("stale external body"),
+                Some("encrypted"),
+                vec![attachment("smime.p7m", "ref-p7m", Some(3))],
+            );
+            store
+                .update_attachment_local_path(
+                    store.get_message(id).unwrap().unwrap().attachments[0].id,
+                    &p7m_path.to_string_lossy(),
+                )
+                .unwrap();
+            let message = store.get_message(id).unwrap().unwrap();
+            let pfx = db.dir.join("id.p12");
+            fs::write(&pfx, b"p12").unwrap();
+            let env_name = format!("EAS_TEST_PFX_PW_{}", name.to_ascii_uppercase());
+            std::env::set_var(&env_name, "pw");
+            let config = SmimeConfig {
+                pfx_path: Some(pfx),
+                pfx_password_env: Some(env_name.clone()),
+                ca_file: None,
+                default_mode: None,
+
+                cert_thumbprint: None,
+            };
+            let opaque_p7s = opaque_signed_p7s(opaque_content);
+            let runner = MockRunner::new(move |_program, args| {
+                if args.first().map(String::as_str) == Some("pkcs12") {
+                    fs::write(arg_value(args, "-out").unwrap(), b"PEM").unwrap();
+                    return Ok(CommandOutput::success(Vec::new()));
+                }
+                if args.get(1).map(String::as_str) == Some("-decrypt") {
+                    fs::write(arg_value(args, "-out").unwrap(), &opaque_p7s).unwrap();
+                    return Ok(CommandOutput::success(Vec::new()));
+                }
+                if args.first().map(String::as_str) == Some("pkcs7") {
+                    return Ok(CommandOutput::success(
+                        b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=CA\n"
+                            .to_vec(),
+                    ));
+                }
+                fs::write(arg_value(args, "-out").unwrap(), opaque_content).unwrap();
+                Ok(CommandOutput::success(Vec::new()))
+            });
+            let transport = MockTransport::new(vec![]);
+            let outcome = decrypt_message(&store, &transport, &message, &config, &runner)
+                .expect("decrypt inner opaque");
+            std::env::remove_var(&env_name);
+            assert_eq!(
+                outcome.result.status,
+                SmimeStatus::DecryptedAndVerified,
+                "case={name}"
+            );
+            assert!(outcome.result.body_authoritative, "case={name}");
+            assert_eq!(
+                outcome.result.body_text.as_deref(),
+                expected_body,
+                "case={name}"
+            );
+            assert!(
+                !outcome
+                    .result
+                    .body_text
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("stale"),
+                "case={name}"
+            );
+        }
     }
 }

@@ -86,7 +86,8 @@ impl std::fmt::Display for IdentitySelectError {
                 f,
                 "no usable S/MIME identity for {account} in Windows certificate store \
                  {WINDOWS_STORE_DISPLAY} (need a currently valid certificate with a private key \
-                 and emailProtection usage); set [smime] cert_thumbprint to select a specific certificate"
+                 and either no EKU or EKU containing emailProtection); set [smime] cert_thumbprint \
+                 to select a specific certificate"
             ),
             Self::Ambiguous {
                 account,
@@ -3156,22 +3157,53 @@ mod tests {
             );
         }
 
-        /// 导入证书库前创建；Drop 时清理证书/私钥并验证测试指纹在 My/CA/Root 中均已消失。
+        fn list_private_key_files() -> std::result::Result<Vec<String>, String> {
+            let script = r#"$ErrorActionPreference = 'Stop'
+$roots = @("$env:APPDATA\Microsoft\Crypto\RSA", "$env:APPDATA\Microsoft\Crypto\Keys")
+foreach ($root in $roots) {
+  if (Test-Path -LiteralPath $root) {
+    Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object { Write-Output $_.FullName }
+  }
+}
+"#;
+            let output = run_powershell_script(script)
+                .map_err(|err| format!("failed to list private key container files: {err}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "failed to list private key container files (status={:?}, stderr={})",
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect())
+        }
+
+        /// 导入证书库前创建；Drop 时清理证书/私钥并验证测试指纹在 My/CA/Root 中均已消失、
+        /// 未残留本次新增的私钥容器文件。
         struct StoreIdentityGuard {
             my_thumbprints: Vec<String>,
             other_thumbprints: Vec<String>,
+            existing_key_files: Vec<String>,
         }
 
         impl StoreIdentityGuard {
             fn new(my_thumbprints: Vec<String>, other_thumbprints: Vec<String>) -> Self {
+                let existing_key_files =
+                    list_private_key_files().expect("snapshot private key container files");
                 Self {
                     my_thumbprints,
                     other_thumbprints,
+                    existing_key_files,
                 }
             }
 
             fn cleanup_script(&self) -> String {
-                let mut commands: Vec<String> = Vec::new();
+                let mut commands: Vec<String> = vec!["$ErrorActionPreference = 'Stop'".to_string()];
                 for thumbprint in &self.my_thumbprints {
                     commands.push(format!(
                         "$p='Cert:\\CurrentUser\\My\\{thumbprint}'; if (Test-Path -LiteralPath $p) {{ Remove-Item -LiteralPath $p -DeleteKey -Force }}"
@@ -3233,17 +3265,37 @@ mod tests {
                 }
                 self.certutil_fallback_cleanup();
                 match run_powershell_script(&script) {
-                    Ok(output) if output.status.success() => Ok(()),
-                    Ok(output) => Err(format!(
-                        "certificate store cleanup verification failed (status={:?}, stdout={}, stderr={})",
-                        output.status.code(),
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    )),
-                    Err(err) => Err(format!(
-                        "failed to run certificate store cleanup verification: {err}"
-                    )),
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => {
+                        return Err(format!(
+                            "certificate store cleanup verification failed (status={:?}, stdout={}, stderr={})",
+                            output.status.code(),
+                            String::from_utf8_lossy(&output.stdout),
+                            String::from_utf8_lossy(&output.stderr)
+                        ))
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "failed to run certificate store cleanup verification: {err}"
+                        ))
+                    }
                 }
+                let current_key_files = list_private_key_files()?;
+                let leaked: Vec<&String> = current_key_files
+                    .iter()
+                    .filter(|path| !self.existing_key_files.iter().any(|old| old == *path))
+                    .collect();
+                if !leaked.is_empty() {
+                    return Err(format!(
+                        "private key container files were not cleaned up: {}",
+                        leaked
+                            .iter()
+                            .map(|path| path.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                Ok(())
             }
         }
 

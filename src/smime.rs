@@ -225,6 +225,9 @@ impl VerifyOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InspectedPayload {
     pub body_text: Option<String>,
+    /// 内层载荷是否已作为权威正文来源（成功解密后为 true；即使正文为空/仅附件，
+    /// 也不应回退到外层缓存正文或 HTML）。
+    pub body_authoritative: bool,
     pub verify: Option<VerifyOutcome>,
     /// 仅承载 payload 解析级别的 warning（如内层 signed MIME 解析失败）；
     /// 验签 warning 由 `verify.warning` 持有，不在此重复。
@@ -1214,7 +1217,7 @@ fn is_der_signed_data(bytes: &[u8]) -> bool {
     if top.tag != 0x30 || top.next != bytes.len() {
         return false;
     }
-    let Some(children) = der_child_tlvs(top.value, 0) else {
+    let Some(children) = der_child_tlvs(top.value, 0, 1) else {
         return false;
     };
     children.len() == 2
@@ -1224,10 +1227,10 @@ fn is_der_signed_data(bytes: &[u8]) -> bool {
         && !children[1].1.is_empty()
 }
 
-fn der_child_tlvs(bytes: &[u8], mut offset: usize) -> Option<Vec<(u8, &[u8])>> {
+fn der_child_tlvs(bytes: &[u8], mut offset: usize, depth: usize) -> Option<Vec<(u8, &[u8])>> {
     let mut children = Vec::new();
     while offset < bytes.len() {
-        let tlv = ber_tlv(bytes, offset, 0)?;
+        let tlv = ber_tlv(bytes, offset, depth)?;
         children.push((tlv.tag, tlv.value));
         offset = tlv.next;
     }
@@ -1238,16 +1241,16 @@ fn der_child_tlvs(bytes: &[u8], mut offset: usize) -> Option<Vec<(u8, &[u8])>> {
 ///
 /// `EncapsulatedContentInfo ::= SEQUENCE { eContentType OID, eContent [0] EXPLICIT OCTET STRING OPTIONAL }`。
 /// detached 签名（如 multipart/signed 的 `smime.p7s`）没有 eContent，需要外部原文。
-fn der_sequence_children(bytes: &[u8]) -> Option<Vec<(u8, &[u8])>> {
-    let top = ber_tlv(bytes, 0, 0)?;
+fn der_sequence_children(bytes: &[u8], depth: usize) -> Option<Vec<(u8, &[u8])>> {
+    let top = ber_tlv(bytes, 0, depth)?;
     if top.tag != 0x30 || top.next != bytes.len() {
         return None;
     }
-    der_child_tlvs(top.value, 0)
+    der_child_tlvs(top.value, 0, depth + 1)
 }
 
 fn signed_data_has_embedded_content(der: &[u8]) -> bool {
-    let Some(ci_children) = der_sequence_children(der) else {
+    let Some(ci_children) = der_sequence_children(der, 0) else {
         return false;
     };
     if ci_children.len() != 2
@@ -1257,24 +1260,25 @@ fn signed_data_has_embedded_content(der: &[u8]) -> bool {
     {
         return false;
     }
-    let Some(sd_seq) = der_child_tlvs(ci_children[1].1, 0) else {
+    let Some(sd_seq) = der_child_tlvs(ci_children[1].1, 0, 2) else {
         return false;
     };
     if sd_seq.len() != 1 || sd_seq[0].0 != 0x30 {
         return false;
     }
-    let Some(sd_children) = der_child_tlvs(sd_seq[0].1, 0) else {
+    let Some(sd_children) = der_child_tlvs(sd_seq[0].1, 0, 3) else {
         return false;
     };
     let Some((0x30, encap)) = sd_children.get(2) else {
         return false;
     };
-    let Some(encap_children) = der_child_tlvs(encap, 0) else {
+    let Some(encap_children) = der_child_tlvs(encap, 0, 4) else {
         return false;
     };
     match encap_children.get(1) {
         Some((0xa0, explicit)) => matches!(
-            der_child_tlvs(explicit, 0).and_then(|children| children.first().map(|(tag, _)| *tag)),
+            der_child_tlvs(explicit, 0, 5)
+                .and_then(|children| children.first().map(|(tag, _)| *tag)),
             Some(0x04 | 0x24)
         ),
         _ => false,
@@ -2281,6 +2285,7 @@ pub fn inspect_decrypted_payload(
     if decrypted.is_empty() {
         return InspectedPayload {
             body_text: None,
+            body_authoritative: true,
             verify: None,
             warning: None,
             error: Some("decrypted S/MIME payload is empty".to_string()),
@@ -2305,6 +2310,7 @@ pub fn inspect_decrypted_payload(
         };
         return InspectedPayload {
             body_text,
+            body_authoritative: true,
             verify: Some(opaque.outcome),
             warning,
             error,
@@ -2315,6 +2321,7 @@ pub fn inspect_decrypted_payload(
         let text = String::from_utf8_lossy(decrypted).into_owned();
         return InspectedPayload {
             body_text: if text.is_empty() { None } else { Some(text) },
+            body_authoritative: true,
             verify: None,
             warning: None,
             error: None,
@@ -2326,6 +2333,7 @@ pub fn inspect_decrypted_payload(
         Err(message) => {
             return InspectedPayload {
                 body_text: None,
+                body_authoritative: true,
                 verify: None,
                 warning: None,
                 error: Some(format!("invalid decrypted MIME content: {message}")),
@@ -2353,6 +2361,7 @@ pub fn inspect_decrypted_payload(
                 };
                 InspectedPayload {
                     body_text,
+                    body_authoritative: true,
                     verify: Some(verify),
                     warning,
                     error: None,
@@ -2362,6 +2371,7 @@ pub fn inspect_decrypted_payload(
                 let body = extract_entity_text(&entity, 0).ok().flatten();
                 InspectedPayload {
                     body_text: body,
+                    body_authoritative: true,
                     verify: None,
                     warning: None,
                     error: Some(format!("invalid multipart/signed content: {message}")),
@@ -2400,6 +2410,7 @@ pub fn inspect_decrypted_payload(
                     };
                     InspectedPayload {
                         body_text,
+                        body_authoritative: true,
                         verify: Some(opaque.outcome),
                         warning,
                         error: None,
@@ -2407,6 +2418,7 @@ pub fn inspect_decrypted_payload(
                 }
                 Err(message) => InspectedPayload {
                     body_text: None,
+                    body_authoritative: true,
                     verify: None,
                     warning: None,
                     error: Some(format!("invalid signed-data MIME content: {message}")),
@@ -2415,6 +2427,7 @@ pub fn inspect_decrypted_payload(
         }
         return InspectedPayload {
             body_text: None,
+            body_authoritative: true,
             verify: None,
             warning: None,
             error: Some(format!(
@@ -2426,12 +2439,14 @@ pub fn inspect_decrypted_payload(
     match extract_entity_text(&entity, 0) {
         Ok(body_text) => InspectedPayload {
             body_text,
+            body_authoritative: true,
             verify: None,
             warning: None,
             error: None,
         },
         Err(message) => InspectedPayload {
             body_text: None,
+            body_authoritative: true,
             verify: None,
             warning: None,
             error: Some(format!("failed to parse decrypted MIME content: {message}")),
@@ -3302,6 +3317,44 @@ Content-Transfer-Encoding: base64\r\n\
             Some(content_info.clone())
         );
         assert_eq!(opaque_signed_data_der(&minimal), None);
+    }
+
+    #[test]
+    fn signed_data_sniffing_rejects_malformed_and_deep_ber() {
+        // primitive 标签不允许不定长（constructed 位必须置位）。
+        assert!(ber_tlv(&[0x04, 0x80, 0x00, 0x00], 0, 0).is_none());
+        // 缺失内层 EOC。
+        assert!(ber_tlv(&[0x30, 0x80, 0x02, 0x01, 0x00], 0, 0).is_none());
+        // 超过深度上限的嵌套不定长结构。
+        fn wrap_indefinite(inner: &[u8]) -> Vec<u8> {
+            let mut out = vec![0x30, 0x80];
+            out.extend_from_slice(inner);
+            out.extend_from_slice(&[0x00, 0x00]);
+            out
+        }
+        let mut deep = Vec::new();
+        for _ in 0..(MAX_BER_DEPTH + 2) {
+            deep = wrap_indefinite(&deep);
+        }
+        assert!(ber_tlv(&deep, 0, 0).is_none());
+        // der_child_tlvs 必须延续传入深度，不能每层重置为 0。
+        let nested = [0x30u8, 0x80, 0x30, 0x80, 0x00, 0x00, 0x00, 0x00];
+        assert!(der_child_tlvs(&nested, 0, MAX_BER_DEPTH).is_none());
+
+        // ContentInfo 内层非最短长度编码仍按 DER 拒绝。
+        let mut nested_non_minimal = vec![0x30, 0x11, 0x06, 0x09];
+        nested_non_minimal.extend_from_slice(&DER_SIGNED_DATA_OID[2..]);
+        nested_non_minimal.extend_from_slice(&[0xa0, 0x81, 0x03, 0x02, 0x01, 0x00]);
+        assert!(!is_der_signed_data(&nested_non_minimal));
+
+        // 错误 constructed 标志：OID 带 constructed 位、[0] 缺 constructed 位均拒绝。
+        let der = signed_data_content_info_der();
+        let mut constructed_oid = der.clone();
+        constructed_oid[2] = 0x26;
+        assert!(!is_der_signed_data(&constructed_oid));
+        let mut primitive_explicit = der;
+        primitive_explicit[13] = 0x80;
+        assert!(!is_der_signed_data(&primitive_explicit));
     }
 
     #[test]

@@ -400,15 +400,12 @@ fn apply_private_acl(path: &Path) -> std::io::Result<()> {
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
 
-    let is_dir = fs::symlink_metadata(path)
-        .map(|meta| meta.is_dir())
-        .unwrap_or(false);
-    let descriptor = private_security_descriptor(is_dir)?;
-    let dacl = descriptor_dacl(&descriptor)?;
     let wide = wide_null(path);
     let desired_access = READ_CONTROL | WRITE_DAC;
     let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -439,6 +436,43 @@ fn apply_private_acl(path: &Path) -> std::io::Result<()> {
     if handle == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
     }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err(err);
+    }
+    let attributes = info.dwFileAttributes;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attributes & FILE_ATTRIBUTE_DEVICE != 0 {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to apply private ACL to a symlink, junction, reparse point, or device",
+        ));
+    }
+    let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let descriptor = match private_security_descriptor(is_dir) {
+        Ok(descriptor) => descriptor,
+        Err(err) => {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(err);
+        }
+    };
+    let dacl = match descriptor_dacl(&descriptor) {
+        Ok(dacl) => dacl,
+        Err(err) => {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(err);
+        }
+    };
     let result = apply_private_acl_handle(handle, dacl);
     unsafe {
         let _ = CloseHandle(handle);
@@ -520,6 +554,23 @@ pub fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use std::ops::Deref;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Deref for TempDirGuard {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn ps_quote(path: &Path) -> String {
         format!("'{}'", path.display().to_string().replace('\'', "''"))
@@ -527,7 +578,7 @@ mod tests {
 
     #[test]
     fn private_dir_and_file_have_protected_dacl_and_inheritable_dir_ace() {
-        let dir = create_private_temp_dir("acl").expect("create private temp dir");
+        let dir = TempDirGuard(create_private_temp_dir("acl").expect("create private temp dir"));
         let private_file = dir.join("private.txt");
         write_private_file(&private_file, b"secret").expect("write private file");
         let child_file = dir.join("child.txt");
@@ -595,7 +646,39 @@ Show-Acl 'private' {private}
             .find(|line| line.starts_with(&format!("private|ace={sid}|")))
             .unwrap_or_else(|| panic!("missing current user ACE on private file: {text}"));
         assert!(private_user.contains("FullControl"), "{private_user}");
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn apply_private_acl_rejects_reparse_points() {
+        let root =
+            TempDirGuard(create_private_temp_dir("acl-reparse").expect("create private temp dir"));
+        let real_dir = root.join("real-dir");
+        fs::create_dir(&real_dir).expect("create target dir");
+        let real_file = root.join("real-file.txt");
+        fs::write(&real_file, b"data").expect("create target file");
+
+        let junction = root.join("junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real_dir)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+        let err = apply_private_acl(&junction).expect_err("junction must be rejected");
+        assert!(
+            err.to_string().contains("reparse point"),
+            "junction err={err}"
+        );
+
+        // 文件符号链接需要特权；若当前会话允许创建则一并验证，否则 junction 已覆盖 reparse 标志。
+        let symlink = root.join("link-file.txt");
+        if std::os::windows::fs::symlink_file(&real_file, &symlink).is_ok() {
+            let err = apply_private_acl(&symlink).expect_err("symlink must be rejected");
+            assert!(
+                err.to_string().contains("reparse point"),
+                "symlink err={err}"
+            );
+        }
     }
 }

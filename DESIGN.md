@@ -641,7 +641,7 @@ S/MIME（P8）
   - 如需更可控，再换 `Security.framework`（`objc2-security` / `security-framework` CMSDecoder）
 - **验证样例**：spike 里 `sync_items` 的 `1:1:1tbiEXAMPLEID`（Subject 业务创新部…）附件 `smime.p7m`（FileReference `1:1tbiEXAMPLEID:1`，39498 bytes）
 - **钥匙串**：`security find-identity -v -p smime` 已有 2 个有效身份
-- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/backend/signer/body_text/warning/error`）。签名附件优先识别 opaque attached `signed-data`（`smime.p7s` 内嵌 eContent）：即使服务器同时提供了外部 `Body` 文本，也以内嵌 eContent 为准验签并提取正文；仅当附件是 detached 签名时才用外部候选正文验签，缺少原始签名 MIME 实体时通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。
+- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/backend/signer/body_text/warning/error`）。签名附件优先识别 opaque attached `signed-data`（`smime.p7s` 内嵌 eContent，支持 BER 不定长 ContentInfo）：即使服务器同时提供了外部 `Body` 文本，也以内嵌 eContent 为准验签并提取正文；内嵌正文为空或仅附件时不回退展示外层缓存正文/`read --html` 缓存 HTML；仅当附件是 detached 签名时才用外部候选正文验签，缺少原始签名 MIME 实体时通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。解密成功后的内层载荷（普通 MIME、multipart/signed 或内层 opaque signedData，即使正文为空/仅附件）同样作为权威正文来源，不回退外层缓存正文/HTML。
 - **真实钥匙串联调（2026-12-22 已完成）**：正常 HOME 且用户授权钥匙串时，`security cms -D` 成功解密真实 `smime.p7m`；`read`/`smime show` 对抽查的 7 封真实加密邮件均 exit 0，内层 signedData 得到 `decrypted_and_verified` 并提取签名者摘要；普通加密 MIME 得到 `decrypted`。最大件（13.5MB）约 17.9s 完成。联调中发现并修复无 `ca_file` 时 warning 重复拼接问题（`InspectedPayload.warning` 只保留 payload 解析级 warning，验签 warning 仅由 `verify.warning` 持有，`9d686e5`）。
 
 ### 8.2 发信：签名 + 加密 —— 收件人公钥从哪来
@@ -739,7 +739,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 ## 9. 安全与运维
 
 - 日志：默认只写 stderr；`RUST_LOG=debug` 可开调试，但**所有请求头（Authorization）与密码字段脱敏**
-- 本地 DB 与附件目录权限：Unix 0600/0700；Windows 临时私密文件/目录在创建时通过 `SECURITY_ATTRIBUTES` 直接应用受保护 DACL（当前用户、SYSTEM、Administrators；目录 ACE 带 OI/CI 继承）并以句柄级 `SetSecurityInfo` 再次收紧，避免先创建后按路径收紧的 TOCTOU；附件目录（含显式 `-o` 父目录）逐级检查祖先与目标目录拒绝 junction/reparse point；不加密（用户目录内）
+- 本地 DB 与附件目录权限：Unix 0600/0700；Windows 临时私密文件/目录在创建时通过 `SECURITY_ATTRIBUTES` 直接应用受保护 DACL（当前用户、SYSTEM、Administrators；目录 ACE 带 OI/CI 继承）并以句柄级 `SetSecurityInfo` 再次收紧，避免先创建后按路径收紧的 TOCTOU；对已存在文件收紧权限时通过句柄属性确认目标是普通文件/真实目录并拒绝 symlink/junction/reparse point/device；附件目录（含显式 `-o` 父目录，相对路径先基于当前工作目录展开）逐级检查当前目录、祖先与目标目录拒绝 junction/reparse point；不加密（用户目录内）
 - 网络：只访问配置的 server；不验证 SSL 跳过（`--insecure` 不提供）
 - 频率：同步串行请求，服务器响应 ~0.2s；翻页时 每页之间无额外 sleep（必要时 50–100ms）
 - 凭据：见 §5.3
