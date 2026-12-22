@@ -2672,7 +2672,8 @@ fn format_html_message_detail(
     }
     out.push('\n');
     if let Some(result) = smime.filter(|result| result.body_authoritative) {
-        // opaque signedData 的已验证正文是唯一可信来源，忽略缓存的外部 HTML/正文。
+        // 权威正文（opaque signedData 或成功解密的内层载荷）是唯一可信来源，
+        // 忽略缓存的外部 HTML/正文。
         push_body_text(&mut out, result.body_text.as_deref());
         return out;
     }

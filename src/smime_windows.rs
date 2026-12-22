@@ -3249,8 +3249,8 @@ foreach ($root in $roots) {
 
             fn cleanup(&self) -> std::result::Result<(), String> {
                 let script = self.cleanup_script();
-                match run_powershell_script(&script) {
-                    Ok(output) if output.status.success() => return Ok(()),
+                let initial_cleanup_ok = match run_powershell_script(&script) {
+                    Ok(output) if output.status.success() => true,
                     Ok(output) => {
                         eprintln!(
                             "warning: PowerShell store cleanup exited {:?}: stdout={} stderr={}",
@@ -3258,12 +3258,17 @@ foreach ($root in $roots) {
                             String::from_utf8_lossy(&output.stdout),
                             String::from_utf8_lossy(&output.stderr)
                         );
+                        false
                     }
                     Err(err) => {
                         eprintln!("warning: failed to run PowerShell store cleanup: {err}");
+                        false
                     }
+                };
+                if !initial_cleanup_ok {
+                    self.certutil_fallback_cleanup();
                 }
-                self.certutil_fallback_cleanup();
+                // 无论首次清理是否成功，都重新执行验证脚本并检查私钥容器残留。
                 match run_powershell_script(&script) {
                     Ok(output) if output.status.success() => {}
                     Ok(output) => {

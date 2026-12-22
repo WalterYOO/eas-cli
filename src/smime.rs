@@ -146,8 +146,9 @@ pub struct SmimeResult {
     pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// opaque attached signedData 已内嵌并校验正文：此时 `body_text` 是唯一可信正文，
-    /// 展示层不得回退到消息缓存的外部正文/HTML（JSON 不输出该内部标记）。
+    /// 当前 S/MIME 结果已提供权威正文来源（opaque attached signedData，或成功解密后的
+    /// 内层载荷）：此时 `body_text` 是唯一可信正文，展示层不得回退到消息缓存的外部
+    /// 正文/HTML（即使正文为空/仅附件；JSON 不输出该内部标记）。
     #[serde(skip)]
     pub body_authoritative: bool,
 }
