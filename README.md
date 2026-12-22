@@ -8,7 +8,7 @@
 
 ## 功能概览
 
-- 账号与凭据：`login` 验证凭据（FolderSync）并把密码存入 macOS Keychain（service `eas-cli`）；`whoami` 查看当前配置。
+- 账号与凭据：`login` 验证凭据（FolderSync）并把密码存入 macOS Keychain（service `eas-cli`）；`whoami` 查看当前配置；`version` / `--version` 查看版本号（`version --json` 输出 `{"name","version"}`）。
 - 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch）、`show`（按序号查看 id/server_id 等元信息，不输出正文、不联网）。`list`/`read` 及邮件命令默认按文件夹内由新到旧的动态**顺序序号**定位（1 = 最新）；`--id` 仍可按本地 message id / ServerId 前缀定位。
 - 附件：`attachments`、`download`（安全文件名、重名去重、原子写入）。
 - 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`）。
@@ -27,6 +27,7 @@
 ```bash
 cargo build --release --offline --locked
 ./target/release/eas-cli --version
+./target/release/eas-cli version
 # 可选：放进 PATH
 install -m 755 target/release/eas-cli ~/.local/bin/eas-cli
 ```

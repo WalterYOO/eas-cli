@@ -71,6 +71,7 @@ fn help_and_version_work_for_all_commands() {
     for needle in [
         "login",
         "whoami",
+        "version",
         "folders",
         "sync",
         "list",
@@ -95,6 +96,7 @@ fn help_and_version_work_for_all_commands() {
     for args in [
         vec!["login", "--help"],
         vec!["whoami", "--help"],
+        vec!["version", "--help"],
         vec!["folders", "--help"],
         vec!["sync", "--help"],
         vec!["list", "--help"],
@@ -127,6 +129,22 @@ fn help_and_version_work_for_all_commands() {
         "version={}",
         stdout(&version)
     );
+
+    let missing_home = Path::new("/nonexistent-eas-cli-version-home");
+    let version_cmd = run(&["version"], Some(missing_home), Stdio::null());
+    assert_eq!(version_cmd.status.code(), Some(0));
+    assert!(stderr(&version_cmd).is_empty());
+    assert_eq!(
+        stdout(&version_cmd).trim(),
+        format!("eas-cli {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let version_json = run(&["--json", "version"], Some(missing_home), Stdio::null());
+    assert_eq!(version_json.status.code(), Some(0));
+    assert!(stderr(&version_json).is_empty());
+    let value: serde_json::Value = serde_json::from_str(stdout(&version_json).trim()).unwrap();
+    assert_eq!(value["name"], "eas-cli");
+    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[test]

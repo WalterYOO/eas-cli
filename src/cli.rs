@@ -1,6 +1,6 @@
 //! CLI 定义（clap derive）。
 //!
-//! 子命令：`login` / `whoami` / `folders` / `sync` / `list` / `search` / `read` / `show` /
+//! 子命令：`login` / `whoami` / `version` / `folders` / `sync` / `list` / `search` / `read` / `show` /
 //! `attachments` / `download` / `send` / `certs` / `mark` / `move` / `delete` /
 //! `smime show`；全局 `--config PATH`、`--json`、`--quiet`。
 
@@ -71,6 +71,9 @@ pub enum Command {
 
     /// 显示当前账号 / 服务器 / device_id（读取本地配置，不联网）
     Whoami,
+
+    /// 显示版本号（与 --version 一致；支持 --json）
+    Version,
 
     /// 列出服务器文件夹（server_id / 名称 / 类型 / 本地总数与未读数）
     Folders,
@@ -494,6 +497,9 @@ mod tests {
         assert_eq!(cli.config, Some(PathBuf::from("/tmp/other.toml")));
         assert!(!cli.json);
         assert_eq!(cli.command, Command::Folders);
+
+        let cli = parse(&["eas-cli", "version"]).expect("parse version");
+        assert_eq!(cli.command, Command::Version);
     }
 
     #[test]

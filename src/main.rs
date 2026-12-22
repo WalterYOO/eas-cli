@@ -46,6 +46,9 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if matches!(cli.command, Command::Version) {
+        return run_version(cli.json);
+    }
     let config_path = config::resolve_config_path(cli.config.as_deref())?;
     match cli.command {
         Command::Login {
@@ -54,6 +57,7 @@ fn run(cli: Cli) -> Result<()> {
             password_stdin,
         } => run_login(&config_path, &email, &server, password_stdin, cli.json),
         Command::Whoami => run_whoami(&config_path, cli.json),
+        Command::Version => unreachable!("version is handled before config resolution"),
         Command::Folders => run_folders(&config_path, cli.json),
         Command::Sync { folder, all } => {
             run_sync(&config_path, folder.as_deref(), all, cli.json, cli.quiet)
@@ -347,6 +351,25 @@ fn run_login(
             "Logged in as {} on {} (device_id: {}, device_type: {})",
             account.email, account.server, account.device_id, account.device_type
         );
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct VersionOutput {
+    name: &'static str,
+    version: &'static str,
+}
+
+fn run_version(json: bool) -> Result<()> {
+    let output = VersionOutput {
+        name: "eas-cli",
+        version: env!("CARGO_PKG_VERSION"),
+    };
+    if json {
+        println!("{}", to_json(&output)?);
+    } else {
+        println!("{} {}", output.name, output.version);
     }
     Ok(())
 }
