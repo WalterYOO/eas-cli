@@ -1097,4 +1097,86 @@ mod tests {
             Some("alice@example.com")
         );
     }
+
+    #[test]
+    fn encrypted_with_inner_signed_data_emits_single_chain_warning() {
+        let (db, store, folder_id) = setup("enc_signed_warning_once");
+        let p7m_path = db.dir.join("smime.p7m");
+        fs::write(&p7m_path, b"p7m").unwrap();
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:enc-signed-warning",
+            None,
+            None,
+            vec![attachment("smime.p7m", "ref-p7m", Some(3))],
+        );
+        store
+            .update_attachment_local_path(
+                store.get_message(id).unwrap().unwrap().attachments[0].id,
+                &p7m_path.to_string_lossy(),
+            )
+            .unwrap();
+        let message = store.get_message(id).unwrap().unwrap();
+        let pfx_dir = TempDb::new("enc_signed_warning_pfx");
+        let pfx = pfx_dir.dir.join("id.p12");
+        fs::write(&pfx, b"p12").unwrap();
+        std::env::set_var("EAS_TEST_PFX_PW_ENC_SIGNED_WARNING", "pw");
+        let config = SmimeConfig {
+            pfx_path: Some(pfx),
+            pfx_password_env: Some("EAS_TEST_PFX_PW_ENC_SIGNED_WARNING".to_string()),
+            ca_file: None,
+            default_mode: None,
+        };
+        let runner = MockRunner::new(|_program, args| {
+            if args.first().map(String::as_str) == Some("pkcs12") {
+                fs::write(arg_value(args, "-out").unwrap(), b"PEM").unwrap();
+                return Ok(CommandOutput::success(Vec::new()));
+            }
+            if args.get(1).map(String::as_str) == Some("-decrypt") {
+                fs::write(
+                    arg_value(args, "-out").unwrap(),
+                    [
+                        0x30u8, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
+                        0x02, 0xa0, 0x03, 0x02, 0x01, 0x00,
+                    ],
+                )
+                .unwrap();
+                return Ok(CommandOutput::success(Vec::new()));
+            }
+            if args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=CA\n".to_vec(),
+                ));
+            }
+            fs::write(
+                arg_value(args, "-out").unwrap(),
+                b"Content-Type: text/plain\r\n\r\nInner verified body\r\n",
+            )
+            .unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let transport = MockTransport::new(vec![]);
+        let outcome = decrypt_message(&store, &transport, &message, &config, &runner)
+            .expect("decrypt signed inner");
+        std::env::remove_var("EAS_TEST_PFX_PW_ENC_SIGNED_WARNING");
+        assert_eq!(outcome.result.kind, SmimeKind::Encrypted);
+        assert_eq!(outcome.result.status, SmimeStatus::DecryptedAndVerified);
+        assert_eq!(
+            outcome.result.body_text.as_deref(),
+            Some("Inner verified body\r\n")
+        );
+        let warning = outcome.result.warning.expect("chain warning");
+        assert_eq!(
+            warning,
+            "certificate chain was not verified (no [smime] ca_file configured)"
+        );
+        assert_eq!(
+            warning
+                .matches("certificate chain was not verified")
+                .count(),
+            1
+        );
+        assert!(!warning.contains("; "));
+    }
 }

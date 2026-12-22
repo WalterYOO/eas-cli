@@ -202,6 +202,8 @@ impl VerifyOutcome {
 pub struct InspectedPayload {
     pub body_text: Option<String>,
     pub verify: Option<VerifyOutcome>,
+    /// 仅承载 payload 解析级别的 warning（如内层 signed MIME 解析失败）；
+    /// 验签 warning 由 `verify.warning` 持有，不在此重复。
     pub warning: Option<String>,
     pub error: Option<String>,
 }
@@ -2202,7 +2204,7 @@ pub fn inspect_decrypted_payload(
 
     if is_der_signed_data(decrypted) {
         let opaque = verify_opaque_signed_data(decrypted, config, runner);
-        let mut warning = opaque.outcome.warning.clone();
+        let mut warning: Option<String> = None;
         let (body_text, error) = match &opaque.content {
             Some(content) => match body_text_from_content(content) {
                 Ok(text) => (text, None),
@@ -2253,7 +2255,7 @@ pub fn inspect_decrypted_payload(
             Ok((content, sig_der)) => {
                 let candidates = body_candidates_for_multipart_signed(&content);
                 let verify = verify_detached_p7s_candidates(&sig_der, &candidates, config, runner);
-                let mut warning = verify.warning.clone();
+                let mut warning: Option<String> = None;
                 let body_text = match body_text_from_content(&content) {
                     Ok(text) => text,
                     Err(message) => {
@@ -2297,7 +2299,7 @@ pub fn inspect_decrypted_payload(
             return match decoded {
                 Ok(der) => {
                     let opaque = verify_opaque_signed_data(&der, config, runner);
-                    let mut warning = opaque.outcome.warning.clone();
+                    let mut warning: Option<String> = None;
                     let body_text = match &opaque.content {
                         Some(content) => match body_text_from_content(content) {
                             Ok(text) => text,
@@ -3423,6 +3425,139 @@ Content-Transfer-Encoding: base64\r\n\
         let signer = verify.signer.expect("signer");
         assert_eq!(signer.email.as_deref(), Some("alice@example.com"));
         assert_eq!(signer.issuer.as_deref(), Some("CN=Test CA"));
+    }
+
+    #[test]
+    fn inspect_decrypted_payload_keeps_verify_warning_out_of_payload_warning() {
+        let content = b"Content-Type: text/plain\r\n\r\nInner signed body\r\n".to_vec();
+        let runner = MockRunner::new(move |call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=Test CA\n"
+                        .to_vec(),
+                ));
+            }
+            fs::write(arg_value(call, "-out").unwrap(), &content).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let inspected = inspect_decrypted_payload(
+            &signed_data_content_info_der(),
+            &SmimeConfig::default(),
+            &runner,
+        );
+        assert_eq!(
+            inspected.body_text.as_deref(),
+            Some("Inner signed body\r\n")
+        );
+        assert_eq!(inspected.warning, None);
+        let verify = inspected.verify.expect("verify outcome");
+        assert_eq!(
+            verify.warning.as_deref(),
+            Some("certificate chain was not verified (no [smime] ca_file configured)")
+        );
+    }
+
+    #[test]
+    fn inspect_decrypted_payload_keeps_parse_failure_warning_separate_from_verify_warning() {
+        let malformed = b"Content-Type: text/plain\r\nmalformed header line\r\n\r\nbody".to_vec();
+        let runner = MockRunner::new(move |call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=Test CA\n".to_vec(),
+                ));
+            }
+            fs::write(arg_value(call, "-out").unwrap(), &malformed).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let inspected = inspect_decrypted_payload(
+            &signed_data_content_info_der(),
+            &SmimeConfig::default(),
+            &runner,
+        );
+        assert_eq!(inspected.body_text, None);
+        assert!(inspected.error.is_none());
+        let warning = inspected.warning.expect("payload parse warning");
+        assert!(
+            warning.starts_with("failed to parse signed MIME content: "),
+            "warning={warning}"
+        );
+        assert!(!warning.contains("certificate chain"), "warning={warning}");
+        let verify = inspected.verify.expect("verify outcome");
+        assert_eq!(
+            verify.warning.as_deref(),
+            Some("certificate chain was not verified (no [smime] ca_file configured)")
+        );
+    }
+
+    #[test]
+    fn mime_signed_payload_branches_keep_parse_and_verify_warnings_separate() {
+        // multipart/signed：验签 warning 只由 verify.warning 持有。
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode([0x30, 0x82, 0x03]);
+        let multipart = format!(
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Signed inner body\r\n\
+--s\r\n\
+Content-Type: application/pkcs7-signature\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{sig_b64}\r\n\
+--s--\r\n"
+        );
+        let runner = MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=Test CA\n"
+                        .to_vec(),
+                ));
+            }
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let inspected =
+            inspect_decrypted_payload(multipart.as_bytes(), &SmimeConfig::default(), &runner);
+        assert_eq!(inspected.body_text.as_deref(), Some("Signed inner body"));
+        assert_eq!(inspected.warning, None);
+        let verify = inspected.verify.expect("multipart verify");
+        assert_eq!(
+            verify.warning.as_deref(),
+            Some("certificate chain was not verified (no [smime] ca_file configured)")
+        );
+
+        // application/pkcs7-mime; smime-type=signed-data：解析失败 warning 保留，且不含验签 warning。
+        let der_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signed_data_content_info_der());
+        let pkcs7_mime = format!(
+            "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=smime.p7s\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{der_b64}\r\n"
+        );
+        let malformed = b"Content-Type: text/plain\r\nmalformed header line\r\n\r\nbody".to_vec();
+        let parse_fail_runner = MockRunner::new(move |call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=Test CA\n".to_vec(),
+                ));
+            }
+            fs::write(arg_value(call, "-out").unwrap(), &malformed).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let inspected = inspect_decrypted_payload(
+            pkcs7_mime.as_bytes(),
+            &SmimeConfig::default(),
+            &parse_fail_runner,
+        );
+        assert_eq!(inspected.body_text, None);
+        let warning = inspected.warning.expect("payload parse warning");
+        assert!(
+            warning.starts_with("failed to parse signed MIME content: "),
+            "warning={warning}"
+        );
+        assert!(!warning.contains("certificate chain"), "warning={warning}");
+        let verify = inspected.verify.expect("pkcs7-mime verify");
+        assert_eq!(
+            verify.warning.as_deref(),
+            Some("certificate chain was not verified (no [smime] ca_file configured)")
+        );
     }
 
     #[test]
