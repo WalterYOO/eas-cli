@@ -172,10 +172,16 @@ fn missing_cert_error(outcome: &CertLookupOutcome, params: &SendParams) -> Error
 
 fn sign_with_pfx(
     content: &[u8],
+    sender_email: &str,
     smime_config: &SmimeConfig,
     pfx_password_override: Option<&str>,
     runner: &dyn CommandRunner,
 ) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    if smime_config.pfx_path.is_none() {
+        return crate::smime_windows::sign_native(content, sender_email, smime_config);
+    }
+    let _ = sender_email;
     let pfx_path = smime_config.pfx_path.as_ref().ok_or_else(|| {
         Error::Config(
             "S/MIME signing requires a PKCS#12 identity: set [smime] pfx_path, pass --pfx PATH, or pass the pfx password via stdin".to_string(),
@@ -270,6 +276,7 @@ pub fn send_secure_message(
     let signed = if mode.needs_sign() {
         Some(sign_with_pfx(
             &inner,
+            &params.from,
             smime_config,
             pfx_password_override,
             runner,
@@ -279,7 +286,7 @@ pub fn send_secure_message(
     };
     let payload = if mode.needs_encrypt() {
         let content = signed.as_deref().unwrap_or(&inner);
-        smime::encrypt_content(content, &recipient_certs, runner)?
+        smime::encrypt_content_for_config(content, &recipient_certs, smime_config, runner)?
     } else {
         signed.ok_or_else(|| {
             Error::InvalidInput(
@@ -786,6 +793,7 @@ mod tests {
             pfx_password_env: Some("EAS_TEST_SEND_PFX_PW".to_string()),
             ca_file: None,
             default_mode: None,
+            cert_thumbprint: None,
         }
     }
 
@@ -1304,6 +1312,9 @@ mod tests {
         )
         .expect_err("no pfx configured");
         assert!(matches!(err, Error::Config(_)), "err={err:?}");
+        #[cfg(windows)]
+        assert!(err.to_string().contains("cert_thumbprint"), "err={err}");
+        #[cfg(not(windows))]
         assert!(err.to_string().contains("pfx_path"), "err={err}");
         assert!(raw_transport.calls().is_empty());
     }

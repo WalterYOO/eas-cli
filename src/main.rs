@@ -10,7 +10,7 @@ mod mime;
 mod secure_fs;
 mod service;
 mod smime;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod smime_windows;
 mod store;
 mod terminal;
@@ -1048,6 +1048,11 @@ fn process_smime_for_message(
             result: SmimeResult {
                 kind,
                 status: SmimeStatus::Unverified,
+                backend: if kind == SmimeKind::Signed {
+                    Some(crate::smime::verify_backend(&config.smime))
+                } else {
+                    None
+                },
                 signer: None,
                 body_text: if kind == SmimeKind::Signed {
                     message.body_text.clone()
@@ -3653,6 +3658,7 @@ mod tests {
         let result = SmimeResult {
             kind: SmimeKind::Encrypted,
             status: SmimeStatus::DecryptedAndVerified,
+            backend: Some(crate::smime::SmimeBackend::OpensslPfx),
             signer: Some(crate::smime::SignerInfo {
                 subject: Some("CN=Alice, emailAddress=alice@example.com".to_string()),
                 issuer: Some("CN=Test CA".to_string()),
@@ -3678,6 +3684,7 @@ mod tests {
         let failed = SmimeResult {
             kind: SmimeKind::Encrypted,
             status: SmimeStatus::Unverified,
+            backend: None,
             signer: None,
             body_text: None,
             warning: None,
@@ -3701,6 +3708,7 @@ mod tests {
         let base = SmimeResult {
             kind: SmimeKind::Signed,
             status: SmimeStatus::Verified,
+            backend: Some(crate::smime::SmimeBackend::Openssl),
             signer: Some(crate::smime::SignerInfo {
                 subject: None,
                 issuer: None,
@@ -4414,6 +4422,7 @@ mod tests {
         let smime = SmimeResult {
             kind: SmimeKind::Encrypted,
             status: SmimeStatus::Decrypted,
+            backend: Some(crate::smime::SmimeBackend::OpensslPfx),
             signer: None,
             body_text: Some("Decrypted body".to_string()),
             warning: None,
@@ -4431,6 +4440,7 @@ mod tests {
         let smime = SmimeResult {
             kind: SmimeKind::Encrypted,
             status: SmimeStatus::Decrypted,
+            backend: Some(crate::smime::SmimeBackend::OpensslPfx),
             signer: None,
             body_text: Some("Decrypted body".to_string()),
             warning: Some("certificate chain was not verified".to_string()),
@@ -4452,6 +4462,7 @@ mod tests {
         assert_eq!(value["id"], 4);
         assert_eq!(value["smime"]["kind"], "encrypted");
         assert_eq!(value["smime"]["status"], "decrypted");
+        assert_eq!(value["smime"]["backend"], "openssl_pfx");
         assert_eq!(value["smime"]["body_text"], "Decrypted body");
         assert_eq!(
             value["smime"]["warning"],

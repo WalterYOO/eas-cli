@@ -718,7 +718,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 - **P8b 实现**（已完成）：`src/eas/resolve.rs`（page 10 请求/响应）；`src/service/certs.rs` + `src/store/cert_cache.rs`（证书校验、选择最新有效、缓存优先→GAL→自身 pfx 兜底、`certs` 命令）；`src/smime.rs` + `src/service/send.rs` + `src/mime.rs`（pfx 提取→sign→encrypt，sign-only/encrypt-only/sign-then-encrypt，外层 `application/pkcs7-mime`，用户可见输出不泄露 Bcc；任一收件人缺有效证书则失败不发送）；`[smime] default_mode` 与 CLI `--sign/--encrypt/--pfx/--pfx-pass-stdin`。
 - **真实公司 pfx 联调（2026-12-22 已完成）**：`eas-cli send --sign --encrypt --pfx ~/path/to/identity.pfx --pfx-pass-stdin` 从本人发给本人成功；同步回取 `smime.p7m` 后经钥匙串 `security cms -D` + 内层 `openssl cms -verify` 得到 `decrypted_and_verified`（签名者 `CN=张三, emailAddress=alice@example.com`，issuer EXAMPLE-CA），解密正文与发送内容一致（CRLF 归一化）；另用从 pfx 提取的 EXAMPLE-CA 公共证书作临时 `ca_file` 重跑，证书链校验通过且无 warning。测试信已永久删除；pfx 密码仅经 stdin 传入子进程，临时 CA/config/输出已清理。Apple Mail GUI 打开未单独执行。
 
-### 8.3 Windows 原生证书库（P10 计划）
+### 8.3 Windows 原生证书库（P10c 已实现）
 
 - **后端选择**：`[smime] pfx_path` / `--pfx` 配置时仍优先 openssl（跨平台不变）；未配置时 macOS 用 `security cms`，Windows 用原生证书库（`SmimeBackend::WindowsStore`）。
 - **证书库**：默认只打开 `CurrentUser\My`（只读）；找不到身份时报错并提示用 `[smime] cert_thumbprint` 指定。
@@ -732,6 +732,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
   - 加密：`CryptEncryptMessage`（AES-128-CBC `szOID_NIST_AES128_CBC`，收件人证书沿用 `cert_cache`/GAL）
   - 私钥只通过系统 store/CNG 使用，不导出、不落临时文件；可能触发智能卡/PIN 系统弹窗，需在文档说明
 - **分平台抽象**：证书选择、错误映射、pipeline 衔接通过 trait 封装以便离线 mock 单测；CryptoAPI 调用保持薄封装；不提交任何测试证书/私钥（Windows CI 运行时生成临时证书并清理）。
+- **实现/验证（2026-12-22）**：`src/smime_windows.rs` 已实现上述后端与 `cert_thumbprint` 消歧；Windows 真机验证了原生加密、attached/detached 验签、`ca_file` 链校验、`CurrentUser\My` 身份查找错误映射及配置/状态 JSON 的 `backend` 字段。因 4090-1win 仅有 SSH 网络登录会话无法导入私钥密钥容器，真实邮件签名/解密端到端联调待交互式桌面会话复验（详见 PLAN 10c 验收记录）。
 
 ---
 

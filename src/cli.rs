@@ -27,8 +27,8 @@ use clap::{Parser, Subcommand};
   - 配置文件默认 ~/.config/eas-cli/config.toml（Windows 为 %APPDATA%\\eas-cli\\config.toml，并兼容 ~/.config/eas-cli/config.toml），可用 --config PATH 覆盖；--json 输出结构化 JSON（错误始终写 stderr）。\n  \
   - 默认文件夹为收件箱（server_id 1）；-f/--folder 接受显示名或 server_id。\n  \
   - read 默认显示纯文本（为空时自动回退到 HTML 并转可读文本）；read --html 显示原始 HTML 正文。\n  \
-  - S/MIME 收信：默认用 macOS 钥匙串身份（security cms），也可在 [smime] 配置 pfx_path + 环境变量密码（默认 EAS_PFX_PASSWORD，仅传子进程环境，不入配置/日志）。\n  \
-  - S/MIME 发信：--sign/--encrypt 使用 [smime] pfx_path 或 --pfx PATH，密码来自 pfx_pass_env 指定环境变量或 --pfx-pass-stdin。\n  \
+  - S/MIME 收信：未配置 [smime] pfx_path 时，macOS 用登录钥匙串身份（security cms），Windows 用原生证书库 CurrentUser\\My（可用 [smime] cert_thumbprint 指定证书）；配置 pfx_path 时用 openssl（密码来自 pfx_pass_env 默认 EAS_PFX_PASSWORD，仅传子进程环境，不入配置/日志）。\n  \
+  - S/MIME 发信：--sign/--encrypt 使用 [smime] pfx_path 或 --pfx PATH（openssl；密码来自 pfx_pass_env 或 --pfx-pass-stdin）；Windows 未配置 pfx_path 时签名取原生证书库 CurrentUser\\My 身份、加密走原生 CryptoAPI。\n  \
   - 退出码：0 成功；1 一般/配置/数据库错误；2 用法错误；3 认证失败；4 网络错误；5 协议/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断。"
 )]
 pub struct Cli {
@@ -295,6 +295,8 @@ pub enum Command {
     /// 供路由，但 dry-run/JSON/human 输出只显示数量不展示地址。--dry-run 不联网、不取密码、
     /// 不读 pfx/证书。S/MIME 模式：--sign 仅签名、--encrypt 仅加密、两者同用为先签名后加密；
     /// 收件人证书优先读本地缓存，缺失时查询 GAL（certs 命令可预热/查看）。
+    /// Windows 未配置 --pfx / [smime] pfx_path 时，签名使用 CurrentUser\My 原生证书库身份
+    /// （多张匹配可用 [smime] cert_thumbprint 指定），加密使用原生 CryptoAPI。
     #[command(group(
         clap::ArgGroup::new("body_source")
             .required(true)
@@ -341,7 +343,7 @@ pub enum Command {
         #[arg(long = "no-save-sent")]
         no_save_sent: bool,
 
-        /// 对邮件做 S/MIME 签名（opaque signed-data；需要 pfx 身份）
+        /// 对邮件做 S/MIME 签名（opaque signed-data；Windows 默认用当前用户证书库身份，其它平台需要 pfx 身份）
         #[arg(long = "sign")]
         sign: bool,
 
@@ -349,7 +351,7 @@ pub enum Command {
         #[arg(long = "encrypt")]
         encrypt: bool,
 
-        /// 覆盖 [smime] pfx_path 的 PKCS#12 身份文件路径
+        /// 覆盖 [smime] pfx_path 的 PKCS#12 身份文件路径（配置后始终用 openssl）
         #[arg(long = "pfx", value_name = "PATH")]
         pfx: Option<PathBuf>,
 
@@ -444,7 +446,7 @@ pub enum Command {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum SmimeAction {
-    /// 解密/验签并显示指定邮件（默认按顺序序号；钥匙串身份或 [smime] pfx_path + 环境变量密码）
+    /// 解密/验签并显示指定邮件（默认按顺序序号；macOS 钥匙串 / Windows 证书库身份，或 [smime] pfx_path + 环境变量密码）
     Show {
         /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
         #[arg(value_name = "TARGET", allow_negative_numbers = true)]
@@ -1520,6 +1522,14 @@ mod tests {
                 "send help missing {needle}: {send_help}"
             );
         }
+        assert!(send_help.contains("CurrentUser\\My"), "{send_help}");
+        assert!(send_help.contains("cert_thumbprint"), "{send_help}");
+
+        let top_help = parse(&["eas-cli", "--help"])
+            .expect_err("help exits")
+            .to_string();
+        assert!(top_help.contains("CurrentUser\\My"), "{top_help}");
+        assert!(top_help.contains("cert_thumbprint"), "{top_help}");
     }
 
     #[test]

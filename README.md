@@ -123,14 +123,15 @@ eas-cli delete 1 --permanent         # 永久删除
 
 ```toml
 [smime]
-pfx_path = "/path/to/identity.pfx"     # PKCS#12 身份文件；设置后优先用 openssl（非交互、不弹钥匙串）
+pfx_path = "/path/to/identity.pfx"     # PKCS#12 身份文件；设置后优先用 openssl（非交互、不弹钥匙串/证书库提示）
 pfx_password_env = "EAS_PFX_PASSWORD"  # p12 密码从该环境变量读取（默认 EAS_PFX_PASSWORD）
 ca_file = "/path/to/chain.pem"         # 可选；验签校验证书链，未设则 -noverify 并标注未校验证书链
 default_mode = "plain"                 # 可选：plain | sign | encrypt | sign_encrypt（CLI --sign/--encrypt 覆盖）
+cert_thumbprint = "AA:BB:CC:..."       # 可选；Windows 原生证书库多张匹配时指定 SHA-1 指纹（大小写/冒号可省略）
 ```
 
 - pfx 密码只经环境变量或 stdin 传给 `openssl` 子进程，不进入命令行参数、配置文件、数据库或日志。
-- `pfx_path` 已配置但对应环境变量未设置时返回明确配置错误（不静默回退钥匙串）。
+- `pfx_path` 已配置但对应环境变量未设置时返回明确配置错误（不静默回退系统证书库：macOS 钥匙串 / Windows 证书库）。
 
 ### 收信（解密 / 验签）
 
@@ -140,8 +141,9 @@ eas-cli read 1               # 默认序号；检测 S/MIME 后自动尝试解�
 eas-cli smime show 1 --json  # 同样按 seq，--id 可改用本地 id / ServerId 前缀
 ```
 
-- 加密邮件（`smime.p7m`）：配置了 `pfx_path` 时用 `openssl pkcs12` + `openssl cms -decrypt`；否则用 `security cms -D`（使用登录钥匙串中的 S/MIME 身份，首次可能弹钥匙串授权框，锁屏/无人值守会等待）。
-- 解密出的 signedData / MIME 会继续拆包：内层签名用 `openssl cms -verify`（未配置 `ca_file` 时 `-noverify`），MIME 正文（text/plain 优先，其次 text/html）解 base64/quoted-printable/charset 后展示。
+- 加密邮件（`smime.p7m`）：配置了 `pfx_path` 时用 `openssl pkcs12` + `openssl cms -decrypt`；未配置时 macOS 用 `security cms -D`（登录钥匙串身份，首次可能弹授权框，锁屏/无人值守会等待），Windows 用原生证书库 `CurrentUser\My`（CryptoAPI，私钥不导出、不落临时文件；可能触发智能卡/PIN 系统提示）。
+- 解密出的 signedData / MIME 会继续拆包：内层签名在 macOS/Linux 用 `openssl cms -verify`（未配置 `ca_file` 时 `-noverify`），在 Windows 未配置 `pfx_path` 时用原生 CryptoAPI 验签；MIME 正文（text/plain 优先，其次 text/html）解 base64/quoted-printable/charset 后展示。配置 `ca_file` 时在 Windows 上原生校验证书链，失败保留正文并给出 warning/error。
+- Windows 身份选择：`CurrentUser\My` 中有私钥、当前有效、EKU 含 `emailProtection`（或无 EKU）、邮箱匹配的证书；多张取 `NotAfter` 最新，仍不唯一时用 `[smime] cert_thumbprint` 指定。
 - 签名邮件（`smime.p7s` detached）：显示签名者证书摘要与正文；EAS 同步下来的 `Body` 是服务器提取后的文本而非原始签名 MIME 实体，验签通常返回 `verification_failed`，不会冒充 valid。
 - 解密/验签过程中产生的临时文件在 0700 临时目录内、权限 0600，结束后自动清理；解密明文不写入 `message.body_text`。
 - 失败时 `read` 不崩溃：human 输出显示 S/MIME 状态与脱敏错误信息，JSON 的 `smime` 字段包含 `kind`/`status`/`signer`/`body_text`/`warning`/`error`。
@@ -153,9 +155,9 @@ eas-cli smime show 1 --json  # 同样按 seq，--id 可改用本地 id / ServerI
 eas-cli certs bob@example.com --json
 eas-cli certs alice@example.com bob@example.com --refresh
 
-# 仅签名（需要 pfx）
+# 仅签名（macOS/Linux 需要 pfx；Windows 未配置 pfx 时用当前用户证书库身份）
 EAS_PFX_PASSWORD=... eas-cli send --to bob@example.com --subject "签名" --body "hi" --sign
-# 仅加密（不需要 pfx；收件人证书 = To + Cc + Bcc + 自己）
+# 仅加密（不需要 pfx；收件人证书 = To + Cc + Bcc + 自己；Windows 未配置 pfx 时用原生 CryptoAPI）
 eas-cli send --to bob@example.com --subject "加密" --body "hi" --encrypt
 # 先签名后加密
 EAS_PFX_PASSWORD=... eas-cli send --to bob@example.com --subject "密文" --body "hi" --sign --encrypt
@@ -168,6 +170,7 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - 证书校验：有效期、EKU `emailProtection`、KeyUsage 加密用途、证书 email 与地址匹配；多张取最新有效（最晚 `notAfter`）。
 - `--dry-run` 不联网、不读 pfx、不取证书，输出模式与外层头摘要（不泄露 Bcc 地址）。
 - pfx 支持旧 PBE 算法回退（`openssl pkcs12 -legacy`）；临时提取的 `key.pem`/`signer.pem`/`chain.pem` 位于 0700 目录、0600 权限，成功/失败后清理。
+- Windows 未配置 pfx 时签名使用 `CryptSignMessage`（SHA-256、opaque attached）、加密使用 `CryptEncryptMessage`（AES-128-CBC），身份来自 `CurrentUser\My`；私钥只通过系统证书库/CNG 使用，不导出。收件人证书元数据解析仍经 `openssl x509`（需要 openssl）。
 
 ## 本地数据
 
@@ -186,7 +189,8 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - 目标服务器上 `SaveInSentItems=1` 不生效，发出的信不会自动出现在「已发送」。
 - 移动邮件（MoveItems）后服务器不会向源/目标文件夹下发 Sync 变更事件；客户端成功后本地 relocate 消息行/更新 ServerId。
 - EAS Body 对加密邮件为空、对签名邮件是提取后的文本，无法离线复现原始签名 MIME 实体，detached 验签可能为 `verification_failed`。
-- `security cms` 访问钥匙串身份可能弹授权框；自动化场景建议配置 `[smime] pfx_path` + 环境变量密码。
+- `security cms` 访问钥匙串身份可能弹授权框；Windows 原生证书库可能触发智能卡/PIN 提示；自动化场景建议配置 `[smime] pfx_path` + 环境变量密码。
+- Windows 未配置 pfx 的收信解密/验签/签名不依赖 openssl；收件人证书元数据解析（`certs`、`send --encrypt` 的 GAL/缓存校验）仍需要 openssl。
 - `cert_cache` 的 `certs` 命令当前仍需能解析凭据/构造 Transport（与其它联网命令一致）；全缓存命中时不会实际发请求。
 - `watch` 在 Ping 遇到 HTTP 5xx 时按非幂等请求失败退出（不会无限重试）；网络错误会指数退避重试（`--once` 不重试）。
 - `watch` 对每个变化的文件夹分别调用一次增量 `sync`（每个文件夹会先做一次 `FolderSync` 刷新文件夹表）。

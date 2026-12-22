@@ -161,6 +161,7 @@ fn missing_attachment_outcome(
         result: SmimeResult {
             kind,
             status: SmimeStatus::Unverified,
+            backend: None,
             signer: None,
             body_text: if kind == SmimeKind::Signed {
                 message.body_text.clone()
@@ -253,6 +254,7 @@ fn handle_encrypted(
         result: SmimeResult {
             kind: SmimeKind::Encrypted,
             status,
+            backend: Some(decrypted.backend),
             signer,
             body_text: inspected.body_text,
             warning,
@@ -280,6 +282,7 @@ fn handle_signed(
                 result: SmimeResult {
                     kind: SmimeKind::Signed,
                     status: SmimeStatus::Unverified,
+                    backend: Some(smime::verify_backend(config)),
                     signer: None,
                     body_text: message.body_text.clone(),
                     warning: None,
@@ -300,6 +303,7 @@ fn handle_signed(
         result: SmimeResult {
             kind: SmimeKind::Signed,
             status,
+            backend: Some(smime::verify_backend(config)),
             signer: verify.signer,
             body_text: message.body_text.clone(),
             warning: verify.warning,
@@ -528,6 +532,14 @@ mod tests {
             pfx_password_env: Some("EAS_TEST_PFX_PW".to_string()),
             ca_file: None,
             default_mode: None,
+            cert_thumbprint: None,
+        }
+    }
+
+    fn openssl_verify_config() -> SmimeConfig {
+        SmimeConfig {
+            pfx_path: Some(PathBuf::from("unused-verify-only.p12")),
+            ..SmimeConfig::default()
         }
     }
 
@@ -617,6 +629,8 @@ mod tests {
             pfx_password_env: Some("EAS_TEST_PFX_PW_FETCH".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         std::env::set_var("EAS_TEST_PFX_PW_FETCH", "pw");
         let id = insert_message(
@@ -863,6 +877,8 @@ mod tests {
             pfx_password_env: Some("EAS_TEST_PFX_PW_STALE".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let transport =
             MockTransport::new(vec![MockReply::Ok(fetch_attachment_response(b"stale-p7m"))]);
@@ -912,7 +928,7 @@ mod tests {
             &store,
             &transport,
             &message,
-            &SmimeConfig::default(),
+            &openssl_verify_config(),
             &runner,
         )
         .expect("verify signed");
@@ -965,7 +981,7 @@ mod tests {
             &store,
             &transport,
             &message,
-            &SmimeConfig::default(),
+            &openssl_verify_config(),
             &runner,
         )
         .expect("verify signed");
@@ -1052,6 +1068,8 @@ mod tests {
             pfx_password_env: Some("EAS_TEST_PFX_PW_ENC_SIGNED".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let runner = MockRunner::new(|_program, args| {
             if args.first().map(String::as_str) == Some("pkcs12") {
@@ -1127,6 +1145,8 @@ mod tests {
             pfx_password_env: Some("EAS_TEST_PFX_PW_ENC_SIGNED_WARNING".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let runner = MockRunner::new(|_program, args| {
             if args.first().map(String::as_str) == Some("pkcs12") {

@@ -39,11 +39,13 @@ pub struct AppConfig {
 
 /// S/MIME 收信配置（DESIGN.md §5.2 / §8.1）。
 ///
-/// - `pfx_path`：PKCS#12 身份文件路径；设置后优先用 `openssl` 本地解密/验签（避免钥匙串弹窗）。
+/// - `pfx_path`：PKCS#12 身份文件路径；设置后优先用 `openssl` 本地解密/验签（避免钥匙串/证书库弹窗）。
+///   未设置时 macOS 用登录钥匙串（`security cms`），Windows 用原生证书库 `CurrentUser\My`。
 ///   路径按原样使用（不展开 `~`；相对路径相对于当前工作目录）。
 /// - `pfx_password_env`：从哪个环境变量读取 p12 密码（默认 `EAS_PFX_PASSWORD`）。
 ///   密码仅通过子进程环境传递（`-passin env:VAR`），绝不写入 config/DB/日志/命令行。
 /// - `ca_file`：可选信任链 PEM；设置后验签校验证书链，未设置则用 `-noverify` 并标注未校验证书链。
+/// - `cert_thumbprint`：可选证书 SHA-1 指纹（Windows 原生证书库身份消歧；接受大小写与冒号/空格分隔）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SmimeConfig {
@@ -57,15 +59,18 @@ pub struct SmimeConfig {
     /// CLI 的 `--sign`/`--encrypt` 显式覆盖。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<crate::smime::SignMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert_thumbprint: Option<String>,
 }
 
 impl SmimeConfig {
-    /// 配置的 `pfx_path` / `ca_file` / `default_mode` 是否都未设置（用于序列化时省略空 `[smime]` 段）。
+    /// 配置的 `pfx_path` / `ca_file` / `default_mode` 等是否都未设置（用于序列化时省略空 `[smime]` 段）。
     pub fn is_default(&self) -> bool {
         self.pfx_path.is_none()
             && self.pfx_password_env.is_none()
             && self.ca_file.is_none()
             && self.default_mode.is_none()
+            && self.cert_thumbprint.is_none()
     }
 
     /// 发信默认安全模式（未配置时 `plain`）。
@@ -978,6 +983,7 @@ device_type = "eascli"
         assert!(config.smime.pfx_path.is_none());
         assert!(config.smime.pfx_password_env.is_none());
         assert!(config.smime.ca_file.is_none());
+        assert!(config.smime.cert_thumbprint.is_none());
         assert_eq!(
             config.smime.effective_pfx_password_env(),
             DEFAULT_PFX_PASSWORD_ENV
@@ -999,6 +1005,7 @@ device_type = "eascli"
 pfx_path = "/tmp/test-id.p12"
 pfx_password_env = "MY_PFX_PW"
 ca_file = "/tmp/ca.pem"
+cert_thumbprint = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD"
 future_option = "ignored"
 "#,
         )
@@ -1015,12 +1022,17 @@ future_option = "ignored"
             with_unknown.smime.ca_file,
             Some(PathBuf::from("/tmp/ca.pem"))
         );
+        assert_eq!(
+            with_unknown.smime.cert_thumbprint.as_deref(),
+            Some("AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD")
+        );
 
         let path = temp_path("smime_roundtrip");
         save(&with_unknown, &path).expect("save smime config");
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("[smime]"));
         assert!(text.contains("pfx_path"));
+        assert!(text.contains("cert_thumbprint"));
         // 配置里只出现环境变量名，不出现密码值字段。
         assert!(text.contains("MY_PFX_PW"));
         assert!(!text.contains("passphrase"));

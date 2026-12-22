@@ -4,9 +4,10 @@
 //! - 配置了 `[smime] pfx_path` 时优先用 `openssl`（PKCS#12 提取临时密钥/证书 + `openssl cms -decrypt`），
 //!   不触碰钥匙串、不弹窗。p12 密码只从环境变量读取，并通过子进程 env + `-passin env:VAR` 传递，
 //!   绝不写入 argv / 日志 / 错误信息。
-//! - 否则用 macOS 自带 `security cms -D -i <file>`（使用登录钥匙串里的 S/MIME 身份）。
-//! - 解密结果若内层是 PKCS#7 signedData 或 `multipart/signed`，继续用 `openssl cms -verify` 验签；
-//!   未配置 `[smime] ca_file` 时使用 `-noverify` 并标注「未校验证书链」。
+//! - 未配置 `pfx_path` 时：macOS 用自带 `security cms -D -i <file>`（登录钥匙串身份）；
+//!   Windows 用原生证书库 `CurrentUser\My`（`smime_windows.rs`，见 DESIGN §8.3）。
+//! - 解密结果若内层是 PKCS#7 signedData 或 `multipart/signed`，继续验签；
+//!   未配置 `[smime] ca_file` 时仅验签名并标注「未校验证书链」。
 //!
 //! 所有子进程调用通过 [`CommandRunner`] 抽象，便于离线单测（mock runner）。
 //! 临时文件均位于 0700 临时目录、文件权限 0600，离开作用域自动清理。
@@ -28,6 +29,7 @@ use crate::store::{StoredAttachment, StoredMessage};
 /// openssl 命令超时。
 pub const OPENSSL_TIMEOUT: Duration = Duration::from_secs(30);
 /// `security cms` 可能触发钥匙串授权弹窗，给更长的等待时间。
+#[cfg(not(windows))]
 pub const SECURITY_TIMEOUT: Duration = Duration::from_secs(90);
 
 const MAX_MIME_DEPTH: usize = 16;
@@ -133,6 +135,9 @@ pub struct SignerInfo {
 pub struct SmimeResult {
     pub kind: SmimeKind,
     pub status: SmimeStatus,
+    /// 实际使用的 S/MIME 后端（解密或验签）；无法确定时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<SmimeBackend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signer: Option<SignerInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -148,6 +153,7 @@ impl SmimeResult {
         Self {
             kind,
             status: SmimeStatus::Unverified,
+            backend: None,
             signer: None,
             body_text: None,
             warning: None,
@@ -160,7 +166,21 @@ impl SmimeResult {
 #[serde(rename_all = "snake_case")]
 pub enum SmimeBackend {
     OpensslPfx,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Openssl,
+    #[cfg_attr(windows, allow(dead_code))]
     SecurityCms,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowsStore,
+}
+
+/// 验签实际使用的后端：Windows 未配置 pfx 时为原生证书库，其余走 openssl。
+pub fn verify_backend(config: &SmimeConfig) -> SmimeBackend {
+    if config.pfx_path.is_none() && cfg!(windows) {
+        SmimeBackend::WindowsStore
+    } else {
+        SmimeBackend::Openssl
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +206,7 @@ pub struct VerifyOutcome {
 }
 
 impl VerifyOutcome {
-    fn error(status: SmimeVerifyStatus, message: impl Into<String>) -> Self {
+    pub(crate) fn error(status: SmimeVerifyStatus, message: impl Into<String>) -> Self {
         Self {
             status,
             signer: None,
@@ -517,17 +537,33 @@ fn run_checked(
 // 解密后端
 // ---------------------------------------------------------------------------
 
+fn default_identity_backend_hint() -> &'static str {
+    if cfg!(windows) {
+        "use the Windows certificate store"
+    } else {
+        "use the macOS keychain (security cms)"
+    }
+}
+
 /// 解密 `smime.p7m`（DER PKCS#7 enveloped-data）。
 ///
 /// 配置了 `pfx_path` 时从 `pfx_password_env`（默认 `EAS_PFX_PASSWORD`）读取 p12 密码并用 openssl；
-/// 未配置 `pfx_path` 时使用 `security cms -D -i <file>`（登录钥匙串身份）。
+/// 未配置 `pfx_path` 时：Windows 使用原生证书库 `CurrentUser\\My`，macOS 使用
+/// `security cms -D -i <file>`（登录钥匙串身份）。
 pub fn decrypt_p7m_bytes(
     p7m_der: &[u8],
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
 ) -> Result<DecryptedSmime> {
     if config.pfx_path.is_none() {
-        return decrypt_with_security_cms(p7m_der, runner);
+        #[cfg(windows)]
+        {
+            return crate::smime_windows::decrypt_p7m_native(p7m_der);
+        }
+        #[cfg(not(windows))]
+        {
+            return decrypt_with_security_cms(p7m_der, runner);
+        }
     }
     let env_name = config.effective_pfx_password_env();
     let password = match std::env::var(env_name) {
@@ -535,13 +571,15 @@ pub fn decrypt_p7m_bytes(
         Ok(_) => {
             return Err(Error::Config(format!(
                 "[smime] pfx_path is configured but environment variable {env_name} is empty; \
-                 export {env_name} or unset pfx_path to use the macOS keychain (security cms)"
+                 export {env_name} or unset pfx_path to {}",
+                default_identity_backend_hint()
             )))
         }
         Err(std::env::VarError::NotPresent) => {
             return Err(Error::Config(format!(
                 "[smime] pfx_path is configured but environment variable {env_name} is not set; \
-                 export {env_name} or unset pfx_path to use the macOS keychain (security cms)"
+                 export {env_name} or unset pfx_path to {}",
+                default_identity_backend_hint()
             )))
         }
         Err(std::env::VarError::NotUnicode(_)) => {
@@ -575,7 +613,16 @@ pub fn decrypt_p7m_bytes_with_password(
             })?;
             decrypt_with_openssl_pfx(p7m_der, pfx_path, config, password, runner)
         }
-        None => decrypt_with_security_cms(p7m_der, runner),
+        None => {
+            #[cfg(windows)]
+            {
+                crate::smime_windows::decrypt_p7m_native(p7m_der)
+            }
+            #[cfg(not(windows))]
+            {
+                decrypt_with_security_cms(p7m_der, runner)
+            }
+        }
     }
 }
 
@@ -742,6 +789,7 @@ fn ensure_non_empty_file(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn decrypt_with_security_cms(p7m_der: &[u8], runner: &dyn CommandRunner) -> Result<DecryptedSmime> {
     let workspace = TempWorkspace::new("smime-decrypt")?;
     let p7m_path = workspace.write_file("input.p7m", p7m_der)?;
@@ -815,7 +863,10 @@ fn trust_arguments(
     }
 }
 
-fn signer_info_from_parts(subject: Option<String>, issuer: Option<String>) -> Option<SignerInfo> {
+pub(crate) fn signer_info_from_parts(
+    subject: Option<String>,
+    issuer: Option<String>,
+) -> Option<SignerInfo> {
     let subject = subject.filter(|value| !value.is_empty());
     let issuer = issuer.filter(|value| !value.is_empty());
     if subject.is_none() && issuer.is_none() {
@@ -1018,7 +1069,7 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
     }
 }
 
-fn extract_email_from_dn(dn: &str) -> Option<String> {
+pub(crate) fn extract_email_from_dn(dn: &str) -> Option<String> {
     for part in dn.split(',') {
         if let Some((key, value)) = part.split_once('=') {
             let key = key.trim().trim_start_matches('\\');
@@ -1173,6 +1224,10 @@ pub fn verify_detached_p7s_candidates(
         Ok(der) => der,
         Err(message) => return VerifyOutcome::error(SmimeVerifyStatus::Unverified, message),
     };
+    #[cfg(windows)]
+    if config.pfx_path.is_none() {
+        return crate::smime_windows::verify_detached_native(&der, candidates, config);
+    }
     let signer = extract_signer_info(&der, runner);
 
     let workspace = match TempWorkspace::new("smime-verify") {
@@ -1318,9 +1373,9 @@ pub fn verify_detached_p7s(
     }
 }
 
-struct OpaqueVerify {
-    outcome: VerifyOutcome,
-    content: Option<Vec<u8>>,
+pub(crate) struct OpaqueVerify {
+    pub(crate) outcome: VerifyOutcome,
+    pub(crate) content: Option<Vec<u8>>,
 }
 
 fn verify_opaque_signed_data(
@@ -1328,6 +1383,10 @@ fn verify_opaque_signed_data(
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
 ) -> OpaqueVerify {
+    #[cfg(windows)]
+    if config.pfx_path.is_none() {
+        return crate::smime_windows::verify_opaque_native(der, config);
+    }
     let signer = extract_signer_info(der, runner);
     let workspace = match TempWorkspace::new("smime-opaque") {
         Ok(workspace) => workspace,
@@ -2295,30 +2354,46 @@ pub fn der_to_pem_certificate(der: &[u8]) -> String {
     pem
 }
 
-/// PEM 证书 → DER（取第一段 `BEGIN CERTIFICATE`；忽略前后空白与文本）。
-pub fn pem_certificate_to_der(pem: &[u8]) -> Result<Vec<u8>> {
+/// PEM 证书 → DER 列表（按顺序解析所有 `BEGIN CERTIFICATE` 块；忽略前后空白与文本）。
+pub(crate) fn pem_certificates_to_der(pem: &[u8]) -> Result<Vec<Vec<u8>>> {
     let text = std::str::from_utf8(pem)
         .map_err(|_| Error::Protocol("PEM certificate is not valid UTF-8".to_string()))?;
-    let begin = "-----BEGIN CERTIFICATE-----";
-    let end = "-----END CERTIFICATE-----";
-    let start = text
-        .find(begin)
-        .ok_or_else(|| Error::Protocol("PEM certificate missing BEGIN CERTIFICATE".to_string()))?
-        + begin.len();
-    let rest = &text[start..];
-    let finish = rest
-        .find(end)
-        .ok_or_else(|| Error::Protocol("PEM certificate missing END CERTIFICATE".to_string()))?;
-    let body: String = rest[..finish]
-        .chars()
-        .filter(|ch| !ch.is_ascii_whitespace())
-        .collect();
-    if body.is_empty() {
-        return Err(Error::Protocol("PEM certificate body is empty".to_string()));
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certificates = Vec::new();
+    let mut rest = text;
+    while let Some(begin_index) = rest.find(BEGIN) {
+        let after_begin = &rest[begin_index + BEGIN.len()..];
+        let end_index = after_begin.find(END).ok_or_else(|| {
+            Error::Protocol("PEM certificate missing END CERTIFICATE".to_string())
+        })?;
+        let body: String = after_begin[..end_index]
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace())
+            .collect();
+        if body.is_empty() {
+            return Err(Error::Protocol("PEM certificate body is empty".to_string()));
+        }
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(body.as_bytes())
+            .map_err(|err| {
+                Error::Protocol(format!("PEM certificate contains invalid base64: {err}"))
+            })?;
+        certificates.push(der);
+        rest = &after_begin[end_index + END.len()..];
     }
-    base64::engine::general_purpose::STANDARD
-        .decode(body.as_bytes())
-        .map_err(|err| Error::Protocol(format!("PEM certificate contains invalid base64: {err}")))
+    if certificates.is_empty() {
+        return Err(Error::Protocol(
+            "PEM certificate missing BEGIN CERTIFICATE".to_string(),
+        ));
+    }
+    Ok(certificates)
+}
+
+/// PEM 证书 → DER（取第一段 `BEGIN CERTIFICATE`；忽略前后空白与文本）。
+pub fn pem_certificate_to_der(pem: &[u8]) -> Result<Vec<u8>> {
+    let mut certificates = pem_certificates_to_der(pem)?;
+    Ok(certificates.remove(0))
 }
 
 fn ensure_non_empty_output_file(path: &Path, label: &str) -> Result<Vec<u8>> {
@@ -2562,6 +2637,23 @@ pub fn encrypt_content(
     ensure_non_empty_output_file(&output_path, "envelopedData")
 }
 
+/// 按配置选择 S/MIME 加密后端：
+/// - Windows 且未配置 `pfx_path`：原生证书库 `CryptEncryptMessage`（AES-128-CBC）；
+/// - 其余情况（含配置了 `pfx_path`）：`openssl cms -encrypt`。
+pub fn encrypt_content_for_config(
+    content_bytes: &[u8],
+    recipient_certs_der: &[Vec<u8>],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    if config.pfx_path.is_none() {
+        return crate::smime_windows::encrypt_native(content_bytes, recipient_certs_der);
+    }
+    let _ = config;
+    encrypt_content(content_bytes, recipient_certs_der, runner)
+}
+
 /// 从 PKCS#12 提取 signer 证书（`-clcerts`）并返回 DER（自身证书兜底用）。
 ///
 /// 密码只经 env + `-passin env:VAR` 传递；临时文件 0700/0600 并自动清理。
@@ -2655,6 +2747,15 @@ mod tests {
     #[cfg(not(unix))]
     fn assert_mode(_path: &Path, _expected: u32) {}
 
+    /// 强制走 openssl 验签（而非 Windows 原生证书库）以测试既有 mock pipeline。
+    fn openssl_verify_config(ca_file: Option<PathBuf>) -> SmimeConfig {
+        SmimeConfig {
+            pfx_path: Some(PathBuf::from("unused-verify-only.p12")),
+            ca_file,
+            ..SmimeConfig::default()
+        }
+    }
+
     #[derive(Debug, Clone)]
     struct Call {
         program: String,
@@ -2727,6 +2828,7 @@ mod tests {
         SmimeResult {
             kind: SmimeKind::Encrypted,
             status: SmimeStatus::DecryptedAndVerified,
+            backend: Some(SmimeBackend::OpensslPfx),
             signer: Some(SignerInfo {
                 subject: Some("CN=Alice, emailAddress=alice@example.com".to_string()),
                 issuer: Some("CN=Test CA".to_string()),
@@ -2751,9 +2853,30 @@ mod tests {
         let json = serde_json::to_value(sample_result()).unwrap();
         assert_eq!(json["kind"], "encrypted");
         assert_eq!(json["status"], "decrypted_and_verified");
+        assert_eq!(json["backend"], "openssl_pfx");
         assert_eq!(json["body_text"], "decrypted body");
         assert_eq!(json["signer"]["email"], "alice@example.com");
         assert!(json.get("error").is_none());
+    }
+
+    #[test]
+    fn backend_serializes_platform_names() {
+        assert_eq!(
+            serde_json::to_string(&SmimeBackend::Openssl).unwrap(),
+            "\"openssl\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SmimeBackend::OpensslPfx).unwrap(),
+            "\"openssl_pfx\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SmimeBackend::SecurityCms).unwrap(),
+            "\"security_cms\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SmimeBackend::WindowsStore).unwrap(),
+            "\"windows_store\""
+        );
     }
 
     #[test]
@@ -3089,6 +3212,8 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let decrypted =
             decrypt_p7m_bytes_with_password(b"p7m-der-bytes", &config, Some("s3cr3t"), &runner)
@@ -3135,6 +3260,8 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let err = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("s3cr3t"), &runner)
             .expect_err("should fail");
@@ -3185,6 +3312,8 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let decrypted = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("s3cr3t"), &runner)
             .expect("legacy fallback should succeed");
@@ -3221,6 +3350,8 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let err = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("s3cr3t"), &runner)
             .expect_err("both attempts should fail");
@@ -3245,6 +3376,8 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_password_env: Some("MY_P12_ENV".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let err = decrypt_p7m_bytes_with_password(b"p7m", &config, Some("x"), &runner).unwrap_err();
         assert!(err.to_string().contains("pfx file not found"));
@@ -3254,6 +3387,8 @@ Content-Transfer-Encoding: base64\r\n\
             pfx_password_env: Some("DEFINITELY_UNSET_EAS_TEST_ENV".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let err = decrypt_p7m_bytes(b"p7m", &config, &runner).unwrap_err();
         assert!(err.to_string().contains("DEFINITELY_UNSET_EAS_TEST_ENV"));
@@ -3263,6 +3398,7 @@ Content-Transfer-Encoding: base64\r\n\
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn security_cms_backend_uses_stdout_and_cleans_temp_file() {
         let plain = b"Content-Type: text/plain\r\n\r\nFrom keychain\r\n".to_vec();
         let plain_clone = plain.clone();
@@ -3329,7 +3465,7 @@ Content-Transfer-Encoding: base64\r\n\
         });
         let inspected = inspect_decrypted_payload(
             &signed_data_content_info_der(),
-            &SmimeConfig::default(),
+            &openssl_verify_config(None),
             &runner,
         );
         assert_eq!(inspected.body_text.as_deref(), Some("Verified body\r\n"));
@@ -3360,7 +3496,7 @@ Content-Transfer-Encoding: base64\r\n\
         });
         let inspected = inspect_decrypted_payload(
             &signed_data_content_info_der(),
-            &SmimeConfig::default(),
+            &openssl_verify_config(None),
             &runner,
         );
         assert_eq!(
@@ -3389,7 +3525,7 @@ Content-Transfer-Encoding: base64\r\n\
         });
         let inspected = inspect_decrypted_payload(
             &signed_data_content_info_der(),
-            &SmimeConfig::default(),
+            &openssl_verify_config(None),
             &runner,
         );
         assert_eq!(inspected.body_text, None);
@@ -3432,7 +3568,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
             Ok(CommandOutput::success(Vec::new()))
         });
         let inspected =
-            inspect_decrypted_payload(multipart.as_bytes(), &SmimeConfig::default(), &runner);
+            inspect_decrypted_payload(multipart.as_bytes(), &openssl_verify_config(None), &runner);
         assert_eq!(inspected.body_text.as_deref(), Some("Signed inner body"));
         assert_eq!(inspected.warning, None);
         let verify = inspected.verify.expect("multipart verify");
@@ -3461,7 +3597,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         });
         let inspected = inspect_decrypted_payload(
             pkcs7_mime.as_bytes(),
-            &SmimeConfig::default(),
+            &openssl_verify_config(None),
             &parse_fail_runner,
         );
         assert_eq!(inspected.body_text, None);
@@ -3483,11 +3619,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         let dir = temp_test_dir("ca");
         let ca = dir.join("ca.pem");
         fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").unwrap();
-        let config = SmimeConfig {
-            ca_file: Some(ca),
-            default_mode: None,
-            ..SmimeConfig::default()
-        };
+        let config = openssl_verify_config(Some(ca));
         let content = b"Content-Type: text/plain\r\n\r\nChain fallback body\r\n";
         let content_clone = content.to_vec();
         let seen_args: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
@@ -3562,7 +3694,8 @@ Content-Transfer-Encoding: base64\r\n\r\n\
             Ok(CommandOutput::success(Vec::new()))
         });
 
-        let inspected = inspect_decrypted_payload(&raw_bytes, &SmimeConfig::default(), &runner);
+        let inspected =
+            inspect_decrypted_payload(&raw_bytes, &openssl_verify_config(None), &runner);
         assert_eq!(inspected.body_text.as_deref(), Some("Signed inner body"));
         let verify = inspected.verify.expect("verify");
         assert_eq!(verify.status, SmimeVerifyStatus::Valid);
@@ -3586,7 +3719,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
             ))
         });
         let inspected =
-            inspect_decrypted_payload(&raw_bytes, &SmimeConfig::default(), &failing_runner);
+            inspect_decrypted_payload(&raw_bytes, &openssl_verify_config(None), &failing_runner);
         assert_eq!(inspected.body_text.as_deref(), Some("Signed inner body"));
         let verify = inspected.verify.expect("verify");
         assert_eq!(verify.status, SmimeVerifyStatus::Invalid);
@@ -3623,7 +3756,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         let outcome = verify_detached_p7s(
             &sig,
             Some(b"original"),
-            &SmimeConfig::default(),
+            &openssl_verify_config(None),
             &valid_runner,
         );
         assert_eq!(outcome.status, SmimeVerifyStatus::Valid);
@@ -3644,7 +3777,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         let outcome = verify_detached_p7s(
             &sig,
             Some(b"tampered"),
-            &SmimeConfig::default(),
+            &openssl_verify_config(None),
             &fail_runner,
         );
         assert_eq!(outcome.status, SmimeVerifyStatus::Invalid);
@@ -3652,7 +3785,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         assert!(outcome.signer.is_some());
 
         // 无候选原文：不得标 valid。
-        let outcome = verify_detached_p7s(&sig, None, &SmimeConfig::default(), &fail_runner);
+        let outcome = verify_detached_p7s(&sig, None, &openssl_verify_config(None), &fail_runner);
         assert_eq!(outcome.status, SmimeVerifyStatus::Unverified);
         assert!(outcome.warning.unwrap().contains("not available"));
         assert!(outcome.signer.is_some());
@@ -3661,13 +3794,14 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         let outcome = verify_detached_p7s(
             b"not-der-not-base64!!!",
             Some(b"x"),
-            &SmimeConfig::default(),
+            &openssl_verify_config(None),
             &fail_runner,
         );
         assert_eq!(outcome.status, SmimeVerifyStatus::Unverified);
         assert!(outcome.error.is_some());
 
-        let outcome = verify_detached_p7s(b"", Some(b"x"), &SmimeConfig::default(), &fail_runner);
+        let outcome =
+            verify_detached_p7s(b"", Some(b"x"), &openssl_verify_config(None), &fail_runner);
         assert_eq!(outcome.status, SmimeVerifyStatus::Unverified);
     }
 
@@ -3909,6 +4043,8 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
             pfx_password_env: Some("EAS_TEST_PFX_PW".to_string()),
             ca_file: None,
             default_mode: None,
+
+            cert_thumbprint: None,
         };
         let runner = SystemRunner;
         let p7m = fs::read(dir.join("msg.p7m")).unwrap();

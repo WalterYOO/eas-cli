@@ -29,6 +29,9 @@ use crate::store::{CertCacheMeta, Store};
 pub const SOURCE_GAL: &str = "gal";
 /// 自身 pfx 兜底来源标记（不写缓存，只用于本次查找结果）。
 pub const SOURCE_PFX: &str = "pfx";
+/// 自身 Windows 证书库兜底来源标记（不写缓存，只用于本次查找结果）。
+#[cfg(windows)]
+pub const SOURCE_WINDOWS_STORE: &str = "windows_store";
 /// 向 GAL 请求的每个收件人最大证书数。
 pub const MAX_GAL_CERTIFICATES: u32 = resolve::DEFAULT_MAX_CERTIFICATES;
 
@@ -690,39 +693,64 @@ pub fn apply_own_pfx_fallback(
     let Some(index) = outcome.missing.iter().position(|item| item.email == own) else {
         return Ok(());
     };
-    let Some(pfx_path) = &smime_config.pfx_path else {
-        return Ok(());
-    };
-    let env_name = smime_config.effective_pfx_password_env().to_string();
-    let password = match pfx_pw_override {
-        Some(value) if !value.is_empty() => Some(value.to_string()),
-        _ => match std::env::var(&env_name) {
-            Ok(value) if !value.is_empty() => Some(value),
-            _ => None,
-        },
-    };
-    let Some(password) = password else {
-        outcome.missing[index].reason.push_str(&format!(
-            "; pfx fallback unavailable: environment variable {env_name} is not set"
-        ));
-        return Ok(());
-    };
-    let der = match smime::extract_signer_cert_der_from_pfx(pfx_path, &env_name, &password, runner)
-    {
-        Ok(der) => der,
-        Err(err) => {
-            outcome.missing[index]
-                .reason
-                .push_str(&format!("; pfx fallback failed: {err}"));
-            return Ok(());
+    let (der, source, source_label): (Vec<u8>, String, &str) = match &smime_config.pfx_path {
+        Some(pfx_path) => {
+            let env_name = smime_config.effective_pfx_password_env().to_string();
+            let password = match pfx_pw_override {
+                Some(value) if !value.is_empty() => Some(value.to_string()),
+                _ => match std::env::var(&env_name) {
+                    Ok(value) if !value.is_empty() => Some(value),
+                    _ => None,
+                },
+            };
+            let Some(password) = password else {
+                outcome.missing[index].reason.push_str(&format!(
+                    "; pfx fallback unavailable: environment variable {env_name} is not set"
+                ));
+                return Ok(());
+            };
+            let der = match smime::extract_signer_cert_der_from_pfx(
+                pfx_path, &env_name, &password, runner,
+            ) {
+                Ok(der) => der,
+                Err(err) => {
+                    outcome.missing[index]
+                        .reason
+                        .push_str(&format!("; pfx fallback failed: {err}"));
+                    return Ok(());
+                }
+            };
+            (der, SOURCE_PFX.to_string(), "pfx")
+        }
+        None => {
+            #[cfg(windows)]
+            {
+                match crate::smime_windows::identity_cert_der_native(&own, smime_config) {
+                    Ok(der) => (
+                        der,
+                        SOURCE_WINDOWS_STORE.to_string(),
+                        "Windows certificate store",
+                    ),
+                    Err(err) => {
+                        outcome.missing[index].reason.push_str(&format!(
+                            "; Windows certificate store fallback failed: {err}"
+                        ));
+                        return Ok(());
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return Ok(());
+            }
         }
     };
     let info = match parse_certificate_der(&der, runner) {
         Ok(info) => info,
         Err(err) => {
-            outcome.missing[index]
-                .reason
-                .push_str(&format!("; pfx signer certificate parse failed: {err}"));
+            outcome.missing[index].reason.push_str(&format!(
+                "; {source_label} signer certificate parse failed: {err}"
+            ));
             return Ok(());
         }
     };
@@ -736,7 +764,7 @@ pub fn apply_own_pfx_fallback(
                 not_before: info.not_before,
                 not_after: info.not_after,
                 fingerprint_sha256: info.fingerprint_sha256,
-                source: SOURCE_PFX.to_string(),
+                source,
             };
             outcome.missing.remove(index);
             outcome.found.push(cert);
@@ -751,9 +779,9 @@ pub fn apply_own_pfx_fallback(
             outcome.missing.sort_by_key(|item| position(&item.email));
         }
         Err(reason) => {
-            outcome.missing[index]
-                .reason
-                .push_str(&format!("; pfx signer certificate rejected: {reason}"));
+            outcome.missing[index].reason.push_str(&format!(
+                "; {source_label} signer certificate rejected: {reason}"
+            ));
         }
     }
     Ok(())

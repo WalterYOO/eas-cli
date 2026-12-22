@@ -356,14 +356,21 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 ### 10c Windows 原生证书库 S/MIME
 
 任务：
-- [ ] `src/smime_windows.rs`（`#[cfg(windows)]`）+ trait 抽象：`SmimeBackend::WindowsStore`；未配置 `pfx_path`/`--pfx` 时 Windows 走原生证书库，配置 pfx 仍走 openssl（优先级不变）。
-- [ ] 身份查找：`CurrentUser\My` 只读打开；有私钥 + 有效期内 + EKU emailProtection（或无 EKU）+ SAN/Subject 匹配账号邮箱；多张取最新 NotAfter；仍不唯一报错并提示 `[smime] cert_thumbprint`（新增可选配置，写进 config 模型与帮助）。
-- [ ] 收信：`CryptDecryptMessage` 解密；`CryptVerifyMessageSignature` / `CryptVerifyDetachedMessageSignature` 验签；签名者 Subject/Issuer 通过 CMSG_SIGNER_INFO + 证书库取得，不依赖 openssl；`ca_file` 时额外证书链验证，未配置时保持「未校验证书链」语义。
-- [ ] 发信：`CryptSignMessage`（SHA-256、opaque attached）；`CryptEncryptMessage`（AES-128-CBC，收件人证书沿用 `cert_cache`/GAL）；私钥不导出、不落临时 pfx/key 文件。
-- [ ] 错误/帮助/JSON `backend` 字段平台化（Windows 错误提示证书库而非钥匙串/keychain）。
-- [ ] 离线单测（证书筛选/消歧/错误映射/优先级，trait mock）；Windows CI 运行时生成临时测试证书导入 `CurrentUser\My` 并清理，不提交任何证书/私钥。
+- [x] `src/smime_windows.rs`（`#[cfg(windows)]`）+ trait 抽象：`SmimeBackend::WindowsStore`；未配置 `pfx_path`/`--pfx` 时 Windows 走原生证书库，配置 pfx 仍走 openssl（优先级不变）。
+- [x] 身份查找：`CurrentUser\My` 只读打开；有私钥 + 有效期内 + EKU emailProtection（或无 EKU）+ SAN/Subject 匹配账号邮箱；多张取最新 NotAfter；仍不唯一报错并提示 `[smime] cert_thumbprint`（新增可选配置，写进 config 模型与帮助）。
+- [x] 收信：`CryptDecryptMessage` 解密；`CryptVerifyMessageSignature` / `CryptVerifyDetachedMessageSignature` 验签；签名者 Subject/Issuer 通过 CMSG_SIGNER_INFO + 证书库取得，不依赖 openssl；`ca_file` 时额外证书链验证，未配置时保持「未校验证书链」语义。
+- [x] 发信：`CryptSignMessage`（SHA-256、opaque attached）；`CryptEncryptMessage`（AES-128-CBC，收件人证书沿用 `cert_cache`/GAL）；私钥不导出、不落临时 pfx/key 文件。
+- [x] 错误/帮助/JSON `backend` 字段平台化（Windows 错误提示证书库而非钥匙串/keychain）；`SmimeResult` 新增可选 `backend`（`openssl_pfx`/`openssl`/`security_cms`/`windows_store`）。
+- [x] 离线单测（证书筛选/消歧/错误映射/优先级，trait mock）；Windows 运行时用临时合成证书验证原生加密/验签/链校验与证书库错误路径并清理（不提交任何证书/私钥）。
+- [ ] Windows 交互式会话运行时生成临时测试证书并导入 `CurrentUser\My` 私钥，做 `sign`/`decrypt` 成功路径与真实邮件端到端验收（4090-1win 仅 SSH 网络登录会话时密钥容器创建被拒，见验收记录）。
 
 **验收**：4090-1win 上导入测试/真实 S/MIME 证书到 `CurrentUser\My` 后：真实加密邮件 `read --json` 解密并验签（`decrypted_and_verified`），`send --sign` / `--encrypt` / `--sign --encrypt` 发给本人后回取并验证；多证书用 `cert_thumbprint` 选中正确身份；无身份/证书过期/签名被篡改时报错与状态正确；macOS `security cms` 与 pfx 路径回归通过。
+
+**验收记录（2026-12-22）**：
+- macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 489 + CLI 11 = 500）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；macOS `security cms` 与 pfx 路径既有测试全部通过。
+- 4090-1win：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 492 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿。
+- Windows 真机运行时验证（`smime_windows::tests::windows_runtime_tests`，测试时由 openssl 生成合成证书/密钥并在临时目录清理）：原生 `CryptEncryptMessage`（AES-128-CBC）输出可被 openssl `cms -decrypt` 还原；`CryptVerifyMessageSignature` / `CryptVerifyDetachedMessageSignature` 验证 attached/detached 签名（Subject/Issuer/email 提取正确、篡改判 `invalid`、无 `ca_file` 标注未校验证书链）；`ca_file` 链校验通过、错误 CA 判 `invalid` 且保留正文与 warning；`CurrentUser\My` 只读打开与无身份/无效指纹/不存在指纹错误映射；畸形 p7m 解密错误与无身份签名配置错误路径。
+- 限制：4090-1win 当前仅 SSH 网络登录会话（无交互式桌面会话），无法创建 Windows 私钥密钥容器（`certutil -user -importpfx` 返回 `NTE_BAD_KEYSET`，`New-SelfSignedCertificate` 返回 `NTE_PERM`，`CryptAcquireContext(NEWKEYSET)` 返回访问拒绝），因此未能在该机会话导入私钥做真实邮件 `read`/`send --sign` 端到端联调；原生签名/解密成功路径由 trait mock 单测覆盖，待在交互式桌面会话复验完整验收（导入合成/真实证书后验证 `read --json`、`send --sign`/`--encrypt`/`--sign --encrypt`、多证书 `cert_thumbprint`）。
 
 ### 10d Windows CI 与验收环境
 
