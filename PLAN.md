@@ -340,12 +340,18 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 ### 10b Windows 日常可用
 
 任务：
-- [ ] 配置路径双支持（§DESIGN 5.2）：解析顺序、两者并存提示、错误文案改用 `USERPROFILE`/`APPDATA`、默认保存 APPDATA；测试覆盖 4 种情形。
-- [ ] 数据目录：Windows 用 `dirs::data_local_dir()/eas-cli`（DB、attachments）。
-- [ ] 凭据 `keychain.rs`：新增 `WindowsCredential`（Credential Manager：`CredWriteW`/`CredReadW`，`CRED_TYPE_GENERIC`、`TargetName = eas-cli:<email>`、`CRED_PERSIST_LOCAL_MACHINE`、密码 UTF-16LE blob；`ERROR_NOT_FOUND=1168` 映射 NotFound）；`EAS_PASSWORD` 优先不变；错误文案平台化。
-- [ ] Windows 终端/路径/文件名行为在真机验证；`fs::rename` 冲突重试（如有需要）。
+- [x] 配置路径双支持（§DESIGN 5.2）：解析顺序、两者并存提示、错误文案改用 `USERPROFILE`/`APPDATA`、默认保存 APPDATA；测试覆盖 4 种情形。
+- [x] 数据目录：Windows 用 `dirs::data_local_dir()/eas-cli`（DB、attachments）。
+- [x] 凭据 `keychain.rs`：新增 `WindowsCredential`（Credential Manager：`CredWriteW`/`CredReadW`，`CRED_TYPE_GENERIC`、`TargetName = eas-cli:<email>`、`CRED_PERSIST_LOCAL_MACHINE`、密码 UTF-16LE blob；`ERROR_NOT_FOUND=1168` 映射 NotFound）；`EAS_PASSWORD` 优先不变；错误文案平台化。
+- [x] Windows 终端/路径/文件名行为在真机验证；`fs::rename` 冲突重试（如有需要）。
 
 **验收**：4090-1win 上 `login`（交互隐藏密码与 `--password-stdin`）、`whoami`、`folders`、`sync`、`list`、`read`、`download`、`send` 可跑；`APPDATA` 与 `USERPROFILE\.config` 两种配置路径各跑一次，均存在时按 APPDATA 且提示；密码可在凭据管理器看到并被程序读回；macOS 既有行为不回归。
+
+**验收记录（2026-12-22）**：
+- macOS：`cargo fmt --check`、单元 478 + CLI 11、`cargo clippy --all-targets -- -D warnings` 全绿。
+- 4090-1win：`cargo test --offline --locked`（单元 478 + CLI 12，含 Windows 配置路径集成测试）与 `cargo clippy --all-targets -- -D warnings`、`cargo build` 全绿（测试需 `OPENSSL_CONF=NUL`）。
+- 真机离线验证：仅 `USERPROFILE\.config\eas-cli\config.toml` 时读取 legacy；两者并存时选 `%APPDATA%\eas-cli\config.toml` 且 stderr 提示一次、JSON stdout 干净；仅 canonical 时正常；默认 `%LOCALAPPDATA%\eas-cli\eas.db` 被创建；`login --password-stdin` 空输入给出配置错误且不联网。
+- 限制：4090-1win 当前只有 SSH 网络登录会话（console 无已登录用户），Windows 返回 1312 `ERROR_NO_SUCH_LOGON_SESSION`，`cmdkey /add` 也提示无法从该登录会话保存，因此 Credential Manager 实际写入/读回需在交互式桌面会话运行 `EAS_TEST_WINDOWS_CREDENTIALS=1 cargo test windows_credential_manager_roundtrip_when_enabled` 复验；真实联网 `login`/`folders`/`sync`/`send` 需邮箱凭据与交互会话，未在本机执行。macOS 端到端回归照旧。
 
 ### 10c Windows 原生证书库 S/MIME
 

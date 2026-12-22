@@ -1,7 +1,12 @@
 //! 配置模型、读写与默认值（DESIGN.md §5.2）。
 //!
-//! 配置文件默认位于 `~/.config/eas-cli/config.toml`，可用全局 `--config PATH` 覆盖。
-//! 密码绝不写入配置文件（只存 Keychain 或 `EAS_PASSWORD` 环境变量，见 [`crate::keychain`]）。
+//! 配置文件默认位置：
+//! - macOS/Linux：`~/.config/eas-cli/config.toml`；
+//! - Windows：`%APPDATA%\eas-cli\config.toml`（canonical），并兼容已有的
+//!   `%USERPROFILE%\.config\eas-cli\config.toml`。
+//!
+//! 全局 `--config PATH` 始终优先。密码绝不写入配置文件（只存系统凭据库或 `EAS_PASSWORD`
+//! 环境变量，见 [`crate::keychain`]）。
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -13,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 pub const DEFAULT_CONFIG_RELATIVE_PATH: &str = ".config/eas-cli/config.toml";
+/// Windows canonical 配置相对 `%APPDATA%` 的路径。
+#[cfg(windows)]
+pub const WINDOWS_CONFIG_RELATIVE_PATH: &str = "eas-cli/config.toml";
 pub const DEFAULT_DEVICE_TYPE: &str = "eascli";
 /// `device_id` 最大长度（EAS 要求 ≤ 32 个字母数字字符）。
 pub const MAX_DEVICE_ID_LEN: usize = 32;
@@ -106,21 +114,125 @@ fn default_device_type() -> String {
     DEFAULT_DEVICE_TYPE.to_string()
 }
 
-/// 默认配置文件路径：`~/.config/eas-cli/config.toml`。
-pub fn default_config_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(DEFAULT_CONFIG_RELATIVE_PATH))
+/// 配置路径解析结果：有效路径与可选的 stderr 提示（两处 Windows 配置并存时警告一次）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigPathResolution {
+    pub path: PathBuf,
+    pub warning: Option<String>,
 }
 
-/// 解析有效配置路径：优先 `--config` 覆盖值，否则默认路径。
-pub fn resolve_config_path(cli_override: Option<&Path>) -> Result<PathBuf> {
-    match cli_override {
-        Some(path) => Ok(path.to_path_buf()),
-        None => default_config_path().ok_or_else(|| {
-            Error::Config(
-                "cannot determine home directory; pass --config PATH or set HOME".to_string(),
-            )
-        }),
+#[cfg(windows)]
+fn windows_appdata_config_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)
+        .map(|dir| dir.join(WINDOWS_CONFIG_RELATIVE_PATH))
+}
+
+#[cfg(windows)]
+fn windows_legacy_config_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .map(|home| home.join(DEFAULT_CONFIG_RELATIVE_PATH))
+}
+
+#[cfg(windows)]
+fn missing_config_dir_error() -> String {
+    "cannot determine config directory; pass --config PATH or set APPDATA/USERPROFILE".to_string()
+}
+
+#[cfg(not(windows))]
+fn missing_config_dir_error() -> String {
+    "cannot determine home directory; pass --config PATH or set HOME".to_string()
+}
+
+/// 默认配置文件路径：macOS/Linux 为 `~/.config/eas-cli/config.toml`，
+/// Windows 为 `%APPDATA%\eas-cli\config.toml`。
+#[cfg(test)]
+pub fn default_config_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_appdata_config_path()
     }
+    #[cfg(not(windows))]
+    {
+        dirs::home_dir().map(|home| home.join(DEFAULT_CONFIG_RELATIVE_PATH))
+    }
+}
+
+/// 纯函数：按候选路径规则解析（存在 canonical 优先；两者并存时告警并忽略 legacy）。
+fn resolve_from_candidates(
+    cli_override: Option<&Path>,
+    canonical: Option<PathBuf>,
+    legacy: Option<PathBuf>,
+) -> Result<ConfigPathResolution> {
+    if let Some(path) = cli_override {
+        return Ok(ConfigPathResolution {
+            path: path.to_path_buf(),
+            warning: None,
+        });
+    }
+    let canonical_existing = canonical.as_deref().filter(|path| path.is_file());
+    let legacy_existing = legacy.as_deref().filter(|path| path.is_file());
+    match (canonical_existing, legacy_existing) {
+        (Some(canonical), Some(legacy)) if canonical != legacy => Ok(ConfigPathResolution {
+            warning: Some(format!(
+                "both {} and {} exist; using {} (legacy config path ignored)",
+                canonical.display(),
+                legacy.display(),
+                canonical.display()
+            )),
+            path: canonical.to_path_buf(),
+        }),
+        (Some(path), _) => Ok(ConfigPathResolution {
+            path: path.to_path_buf(),
+            warning: None,
+        }),
+        (None, Some(path)) => Ok(ConfigPathResolution {
+            path: path.to_path_buf(),
+            warning: None,
+        }),
+        (None, None) => canonical
+            .or(legacy)
+            .map(|path| ConfigPathResolution {
+                path,
+                warning: None,
+            })
+            .ok_or_else(|| Error::Config(missing_config_dir_error())),
+    }
+}
+
+/// 解析有效配置路径及可选的并存提示。
+///
+/// 优先级：`--config` > 已存在的 `%APPDATA%\eas-cli\config.toml` >
+/// 已存在的 `%USERPROFILE%\.config\eas-cli\config.toml` > 默认 `%APPDATA%` 路径。
+/// macOS/Linux 仍为 `--config` 或 `~/.config/eas-cli/config.toml`。
+pub fn resolve_config_path_detailed(cli_override: Option<&Path>) -> Result<ConfigPathResolution> {
+    #[cfg(windows)]
+    {
+        resolve_from_candidates(
+            cli_override,
+            windows_appdata_config_path(),
+            windows_legacy_config_path(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_from_candidates(
+            cli_override,
+            dirs::home_dir().map(|home| home.join(DEFAULT_CONFIG_RELATIVE_PATH)),
+            None,
+        )
+    }
+}
+
+/// 解析有效配置路径（仅路径，不显示并存提示；CLI 主流程用 [`resolve_config_path_detailed`]）。
+#[cfg(test)]
+pub fn resolve_config_path(cli_override: Option<&Path>) -> Result<PathBuf> {
+    Ok(resolve_config_path_detailed(cli_override)?.path)
 }
 
 /// 校验并归一化邮箱地址：去首尾空白、转 ASCII 小写。
@@ -322,7 +434,7 @@ pub fn save(config: &AppConfig, path: &Path) -> Result<()> {
             path.display()
         )));
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = crate::secure_fs::replace_file(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(Error::Config(format!(
             "failed to replace config {}: {err}",
@@ -379,7 +491,8 @@ impl AppConfig {
         }
         Some(format!(
             "replacing existing account {old_email} with {new_email} in config; \
-             the old Keychain entry (if any) is left untouched"
+             the old {} entry (if any) is left untouched",
+            crate::keychain::CREDENTIAL_STORE_NAME
         ))
     }
 
@@ -676,7 +789,7 @@ window_size = 10
             .expect("replacement notice");
         assert!(notice.contains("alice@example.com"));
         assert!(notice.contains("bob@example.com"));
-        assert!(notice.contains("Keychain"));
+        assert!(notice.contains(crate::keychain::CREDENTIAL_STORE_NAME));
         assert!(existing
             .account_replacement_notice("alice@example.com")
             .is_none());
@@ -773,6 +886,9 @@ window_size = 10
     #[test]
     fn default_config_path_ends_with_expected_suffix() {
         if let Some(path) = default_config_path() {
+            #[cfg(windows)]
+            assert!(path.ends_with(WINDOWS_CONFIG_RELATIVE_PATH));
+            #[cfg(not(windows))]
             assert!(path.ends_with(DEFAULT_CONFIG_RELATIVE_PATH));
         }
         let explicit = PathBuf::from("/tmp/custom.toml");
@@ -780,6 +896,72 @@ window_size = 10
             resolve_config_path(Some(&explicit)).unwrap(),
             PathBuf::from("/tmp/custom.toml")
         );
+    }
+
+    #[test]
+    fn resolve_config_path_candidates_cover_precedence_and_dual_files() {
+        let base = temp_path("resolve_rules");
+        let root = base.parent().unwrap().parent().unwrap().to_path_buf();
+        let canonical = root.join("appdata").join("eas-cli").join("config.toml");
+        let legacy = root
+            .join("profile")
+            .join(".config")
+            .join("eas-cli")
+            .join("config.toml");
+        fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+
+        // 都不存在 → 默认 canonical（APPDATA）。
+        let resolved =
+            resolve_from_candidates(None, Some(canonical.clone()), Some(legacy.clone())).unwrap();
+        assert_eq!(resolved.path, canonical);
+        assert!(resolved.warning.is_none());
+
+        // 仅 canonical 存在 → 选 canonical。
+        fs::write(&canonical, "canonical = true\n").unwrap();
+        let resolved =
+            resolve_from_candidates(None, Some(canonical.clone()), Some(legacy.clone())).unwrap();
+        assert_eq!(resolved.path, canonical);
+        assert!(resolved.warning.is_none());
+        fs::remove_file(&canonical).unwrap();
+
+        // 仅 legacy 存在 → 选 legacy。
+        fs::write(&legacy, "legacy = true\n").unwrap();
+        let resolved =
+            resolve_from_candidates(None, Some(canonical.clone()), Some(legacy.clone())).unwrap();
+        assert_eq!(resolved.path, legacy);
+        assert!(resolved.warning.is_none());
+        fs::write(&canonical, "canonical = true\n").unwrap();
+
+        // 两者都存在 → 选 canonical 并提示一次（含 legacy 被忽略）。
+        let resolved =
+            resolve_from_candidates(None, Some(canonical.clone()), Some(legacy.clone())).unwrap();
+        assert_eq!(resolved.path, canonical);
+        let warning = resolved.warning.expect("dual config warning");
+        assert!(
+            warning.contains(&canonical.display().to_string()),
+            "{warning}"
+        );
+        assert!(warning.contains(&legacy.display().to_string()), "{warning}");
+        assert!(warning.contains("ignored"), "{warning}");
+
+        // --config 覆盖一切且不告警。
+        let explicit = root.join("explicit.toml");
+        let resolved = resolve_from_candidates(
+            Some(&explicit),
+            Some(canonical.clone()),
+            Some(legacy.clone()),
+        )
+        .unwrap();
+        assert_eq!(resolved.path, explicit);
+        assert!(resolved.warning.is_none());
+
+        // 两个来源都不可用 → 清晰配置错误。
+        let err = resolve_from_candidates(None, None, None).unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains("--config"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

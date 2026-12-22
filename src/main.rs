@@ -56,7 +56,11 @@ fn run(cli: Cli) -> Result<()> {
     if matches!(cli.command, Command::Version) {
         return run_version(cli.json);
     }
-    let config_path = config::resolve_config_path(cli.config.as_deref())?;
+    let resolved_config = config::resolve_config_path_detailed(cli.config.as_deref())?;
+    if let Some(warning) = &resolved_config.warning {
+        eprintln!("eas-cli: warning: {warning}");
+    }
+    let config_path = resolved_config.path;
     match cli.command {
         Command::Login {
             email,

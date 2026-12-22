@@ -58,8 +58,27 @@ fn run(args: &[&str], home: Option<&Path>, stdin: Stdio) -> Output {
     cmd.args(args).stdin(stdin);
     if let Some(home) = home {
         cmd.env("HOME", home);
+        #[cfg(windows)]
+        {
+            cmd.env("USERPROFILE", home);
+            cmd.env("APPDATA", home.join("AppData").join("Roaming"));
+            cmd.env("LOCALAPPDATA", home.join("AppData").join("Local"));
+        }
     }
     cmd.output().expect("run eas-cli")
+}
+
+fn data_dir(home: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        home.join("AppData").join("Local").join("eas-cli")
+    }
+    #[cfg(not(windows))]
+    {
+        home.join("Library")
+            .join("Application Support")
+            .join("eas-cli")
+    }
 }
 
 fn stdout(out: &Output) -> String {
@@ -314,10 +333,7 @@ fn whoami_and_missing_local_data_work_offline() {
     assert!(err.contains("no local mailbox data"), "{err}");
     assert!(err.contains("eas-cli sync"), "{err}");
     // 数据库应落在临时 HOME 下，不触碰真实用户目录。
-    assert!(tmp
-        .path()
-        .join("Library/Application Support/eas-cli")
-        .is_dir());
+    assert!(data_dir(tmp.path()).is_dir());
 }
 
 #[test]
@@ -364,9 +380,7 @@ fn watch_validates_heartbeat_and_local_data_offline() {
     assert!(err.contains("no local mailbox data"), "{err}");
     assert!(err.contains("eas-cli sync"), "{err}");
     assert!(
-        !tmp.path()
-            .join("Library/Application Support/eas-cli/eas.db")
-            .exists(),
+        !data_dir(tmp.path()).join("eas.db").exists(),
         "watch must not create a local database"
     );
 
@@ -498,7 +512,7 @@ fn setup_mail_fixture(tag: &str) -> (TempDir, PathBuf) {
     .unwrap();
     set_private_config_permissions(&config);
 
-    let data_dir = tmp.path().join("Library/Application Support/eas-cli");
+    let data_dir = data_dir(tmp.path());
     fs::create_dir_all(&data_dir).unwrap();
     let conn = rusqlite::Connection::open(data_dir.join("eas.db")).unwrap();
     conn.execute_batch(MAIL_SCHEMA_SQL).unwrap();
@@ -620,7 +634,7 @@ fn setup_html_mail_fixture(tag: &str) -> (TempDir, PathBuf) {
     .unwrap();
     set_private_config_permissions(&config);
 
-    let data_dir = tmp.path().join("Library/Application Support/eas-cli");
+    let data_dir = data_dir(tmp.path());
     fs::create_dir_all(&data_dir).unwrap();
     let conn = rusqlite::Connection::open(data_dir.join("eas.db")).unwrap();
     conn.execute_batch(MAIL_SCHEMA_SQL).unwrap();
@@ -1492,4 +1506,70 @@ fn list_and_search_json_omit_body_html_offline() {
     assert!(!rows.is_empty(), "search should match HTML fixture: {raw}");
     assert!(rows.iter().all(|row| row.get("body_html").is_none()));
     assert!(rows.iter().all(|row| row.get("html_state").is_some()));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_config_path_precedence_and_dual_file_warning_offline() {
+    let tmp = TempDir::new("win-config-paths");
+    let home = tmp.path();
+    let canonical = home
+        .join("AppData")
+        .join("Roaming")
+        .join("eas-cli")
+        .join("config.toml");
+    let legacy = home.join(".config").join("eas-cli").join("config.toml");
+    fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let make = |email: &str| {
+        format!(
+            "[account]\nemail = \"{email}\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n"
+        )
+    };
+
+    // 仅 legacy 存在时兼容读取。
+    fs::write(&legacy, make("legacy@example.com")).unwrap();
+    let out = run(&["--json", "whoami"], Some(home), Stdio::null());
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "stderr={}", stderr(&out));
+    let value: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(value["email"], "legacy@example.com");
+
+    // 两者都存在时优先 APPDATA canonical，并在 stderr 提示一次（JSON stdout 不被污染）。
+    fs::write(&canonical, make("appdata@example.com")).unwrap();
+    let out = run(&["--json", "whoami"], Some(home), Stdio::null());
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let value: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(value["email"], "appdata@example.com");
+    let warning = stderr(&out);
+    assert!(warning.contains("using"), "warning={warning}");
+    assert!(warning.contains("ignored"), "warning={warning}");
+
+    // 仅 canonical 存在时使用它且不告警。
+    fs::remove_file(&legacy).unwrap();
+    let out = run(&["--json", "whoami"], Some(home), Stdio::null());
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "stderr={}", stderr(&out));
+
+    // 两者都不存在时默认报 APPDATA canonical 路径，提示 login。
+    fs::remove_file(&canonical).unwrap();
+    let out = run(&["--json", "whoami"], Some(home), Stdio::null());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "stdout={}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("eas-cli"), "err={err}");
+    assert!(err.contains("config.toml"), "err={err}");
+
+    // --config 覆盖一切。
+    let explicit = home.join("explicit.toml");
+    fs::write(&explicit, make("explicit@example.com")).unwrap();
+    let out = run(
+        &["--json", "--config", explicit.to_str().unwrap(), "whoami"],
+        Some(home),
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let value: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(value["email"], "explicit@example.com");
+    assert!(stderr(&out).is_empty(), "stderr={}", stderr(&out));
 }

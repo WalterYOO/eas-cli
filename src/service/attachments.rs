@@ -666,7 +666,7 @@ fn write_atomic_with_temp(path: &Path, bytes: &[u8], temp_path: &Path) -> Result
         file.flush()?;
         file.sync_all()?;
         drop(file);
-        rename_replace(temp_path, path)?;
+        crate::secure_fs::replace_file(temp_path, path)?;
         Ok(())
     })();
     if let Err(err) = result {
@@ -681,37 +681,6 @@ fn write_atomic_with_temp(path: &Path, bytes: &[u8], temp_path: &Path) -> Result
         ));
     }
     Ok(())
-}
-
-/// 原子替换目标文件：Unix `rename` 覆盖；Windows `MoveFileExW` 带 `REPLACE_EXISTING`。
-fn rename_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let mut source_wide: Vec<u16> = source.as_os_str().encode_wide().collect();
-        source_wide.push(0);
-        let mut destination_wide: Vec<u16> = destination.as_os_str().encode_wide().collect();
-        destination_wide.push(0);
-        let result = unsafe {
-            MoveFileExW(
-                source_wide.as_ptr(),
-                destination_wide.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if result == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(source, destination)
-    }
 }
 
 fn io_with_context(context: String, err: std::io::Error) -> Error {

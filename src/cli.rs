@@ -12,8 +12,8 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "eas-cli",
     version,
-    about = "macOS CLI email client for EAS 12.0 (Exchange ActiveSync)",
-    long_about = "macOS 命令行邮件客户端：通过 EAS 12.0（Exchange ActiveSync）访问公司邮箱。\n\n\
+    about = "Cross-platform CLI email client for EAS 12.0 (Exchange ActiveSync)",
+    long_about = "跨平台（macOS/Windows）命令行邮件客户端：通过 EAS 12.0（Exchange ActiveSync）访问公司邮箱。\n\n\
 常用流程：\n  \
   eas-cli login --email you@example.com --server mail.example.com\n  \
   eas-cli folders\n  \
@@ -23,8 +23,8 @@ use clap::{Parser, Subcommand};
   eas-cli send --to bob@example.com --subject \"hi\" --body \"hello\"\n\n\
 约定：\n  \
   - list/read/show 等邮件命令默认用文件夹内顺序序号（1 = 最新）；--id 可改用本地数字 id 或 ServerId 唯一前缀。\n  \
-  - 密码只存 macOS Keychain（service=\"eas-cli\"，account=邮箱）；EAS_PASSWORD 可临时覆盖（不安全，仅供脚本/测试）。\n  \
-  - 配置文件默认 ~/.config/eas-cli/config.toml，可用 --config PATH 覆盖；--json 输出结构化 JSON（错误始终写 stderr）。\n  \
+  - 密码只存系统凭据库：macOS Keychain / Windows Credential Manager（service=\"eas-cli\"，account=邮箱）；EAS_PASSWORD 可临时覆盖（不安全，仅供脚本/测试）。\n  \
+  - 配置文件默认 ~/.config/eas-cli/config.toml（Windows 为 %APPDATA%\\eas-cli\\config.toml，并兼容 ~/.config/eas-cli/config.toml），可用 --config PATH 覆盖；--json 输出结构化 JSON（错误始终写 stderr）。\n  \
   - 默认文件夹为收件箱（server_id 1）；-f/--folder 接受显示名或 server_id。\n  \
   - read 默认显示纯文本（为空时自动回退到 HTML 并转可读文本）；read --html 显示原始 HTML 正文。\n  \
   - S/MIME 收信：默认用 macOS 钥匙串身份（security cms），也可在 [smime] 配置 pfx_path + 环境变量密码（默认 EAS_PFX_PASSWORD，仅传子进程环境，不入配置/日志）。\n  \
@@ -32,7 +32,7 @@ use clap::{Parser, Subcommand};
   - 退出码：0 成功；1 一般/配置/数据库错误；2 用法错误；3 认证失败；4 网络错误；5 协议/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断。"
 )]
 pub struct Cli {
-    /// 配置文件路径（默认 ~/.config/eas-cli/config.toml）
+    /// 配置文件路径（默认 ~/.config/eas-cli/config.toml；Windows 默认 %APPDATA%\eas-cli\config.toml）
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
@@ -50,12 +50,12 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
-    /// 配置账号、验证凭据（FolderSync）并把密码存入 Keychain
+    /// 配置账号、验证凭据（FolderSync）并把密码存入系统凭据库（Keychain / Credential Manager）
     ///
     /// --email 与 --server 会先校验/归一化（server 只接受裸主机名：
     /// 不带 scheme、端口、路径或空白）。同一账号重复 login 会更新密码/服务器配置
     /// 并保留 device_id；换成不同邮箱会替换配置中的账号、生成新的 device_id，
-    /// 旧 Keychain 条目保留不动。
+    /// 旧 Keychain / Credential Manager 条目保留不动。
     Login {
         /// 邮箱地址（如 you@example.com）
         #[arg(long, value_name = "EMAIL")]

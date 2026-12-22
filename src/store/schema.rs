@@ -14,7 +14,8 @@ use crate::error::{Error, Result};
 /// - v1：初始 schema；
 /// - v2：`message` 增加 `body_html` / `html_state`（HTML 读信缓存）。
 pub const SCHEMA_VERSION: i64 = 2;
-/// 数据目录名：`~/Library/Application Support/eas-cli`（macOS 的 `dirs::data_dir()`）。
+/// 数据目录名：macOS 为 `~/Library/Application Support/eas-cli`，
+/// Windows 为 `%LOCALAPPDATA%\eas-cli`。
 pub const DATA_DIR_NAME: &str = "eas-cli";
 pub const DB_FILE_NAME: &str = "eas.db";
 pub const ATTACHMENTS_DIR_NAME: &str = "attachments";
@@ -69,17 +70,29 @@ fn message_has_column(conn: &Connection, column: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// 默认数据目录：`dirs::data_dir()/eas-cli`。
+/// 默认数据目录：Windows 优先 `%LOCALAPPDATA%\eas-cli`（回退 `dirs::data_local_dir()`），
+/// 其它平台为 `dirs::data_dir()/eas-cli`。
 pub fn default_data_dir() -> Option<PathBuf> {
-    dirs::data_dir().map(|dir| dir.join(DATA_DIR_NAME))
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::data_local_dir);
+        base.map(|dir| dir.join(DATA_DIR_NAME))
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::data_dir().map(|dir| dir.join(DATA_DIR_NAME))
+    }
 }
 
-/// 默认 SQLite 路径：`~/Library/Application Support/eas-cli/eas.db`。
+/// 默认 SQLite 路径：`<数据目录>/eas.db`。
 pub fn default_db_path() -> Option<PathBuf> {
     default_data_dir().map(|dir| dir.join(DB_FILE_NAME))
 }
 
-/// 附件本地存储目录：`~/Library/Application Support/eas-cli/attachments`（`download` 默认落盘位置）。
+/// 附件本地存储目录：`<数据目录>/attachments`（`download` 默认落盘位置）。
 pub fn default_attachments_dir() -> Option<PathBuf> {
     default_data_dir().map(|dir| dir.join(ATTACHMENTS_DIR_NAME))
 }
