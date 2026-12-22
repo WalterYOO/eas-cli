@@ -10,26 +10,63 @@ use rusqlite::Connection;
 use crate::error::{Error, Result};
 
 /// 当前 schema 版本（写入 `PRAGMA user_version`）。
-pub const SCHEMA_VERSION: i64 = 1;
+///
+/// - v1：初始 schema；
+/// - v2：`message` 增加 `body_html` / `html_state`（HTML 读信缓存）。
+pub const SCHEMA_VERSION: i64 = 2;
 /// 数据目录名：`~/Library/Application Support/eas-cli`（macOS 的 `dirs::data_dir()`）。
 pub const DATA_DIR_NAME: &str = "eas-cli";
 pub const DB_FILE_NAME: &str = "eas.db";
 pub const ATTACHMENTS_DIR_NAME: &str = "attachments";
 
-/// 新建/确保 schema 存在，并按 `user_version` 做最小版本检查。
+/// 新建/确保 schema 存在，并按 `user_version` 执行迁移。
 pub fn init(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.execute_batch(SCHEMA_SQL)?;
 
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version == 0 {
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    } else if version > SCHEMA_VERSION {
+    if version > SCHEMA_VERSION {
         return Err(Error::Db(format!(
             "database schema version {version} is newer than supported version {SCHEMA_VERSION}"
         )));
     }
+    if version == 0 {
+        // 新建库：SCHEMA_SQL 已经建出最新完整列。
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        return Ok(());
+    }
+    if version < SCHEMA_VERSION {
+        migrate(conn, version)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
     Ok(())
+}
+
+/// 从旧版本迁移到当前 schema 版本（幂等：已存在的列不重复添加）。
+fn migrate(conn: &Connection, from_version: i64) -> Result<()> {
+    if from_version < 2 {
+        // v1 -> v2：message 增加 HTML 正文缓存列。
+        if !message_has_column(conn, "body_html")? {
+            conn.execute_batch("ALTER TABLE message ADD COLUMN body_html TEXT;")?;
+        }
+        if !message_has_column(conn, "html_state")? {
+            conn.execute_batch(
+                "ALTER TABLE message ADD COLUMN html_state TEXT NOT NULL DEFAULT 'missing';",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn message_has_column(conn: &Connection, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(message)")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in rows {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 默认数据目录：`dirs::data_dir()/eas-cli`。
@@ -88,6 +125,8 @@ CREATE TABLE IF NOT EXISTS message (
     message_class   TEXT,
     body_text       TEXT,
     body_state      TEXT NOT NULL DEFAULT 'missing',
+    body_html       TEXT,
+    html_state      TEXT NOT NULL DEFAULT 'missing',
     has_attachments INTEGER NOT NULL DEFAULT 0,
     smime           TEXT,
     UNIQUE(folder_id, server_id)

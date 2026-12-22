@@ -89,6 +89,11 @@ pub struct StoredMessage {
     pub message_class: Option<String>,
     pub body_text: Option<String>,
     pub body_state: String,
+    /// 缓存的原始 HTML 正文；未缓存时不序列化（避免 list/search JSON 膨胀）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_html: Option<String>,
+    /// HTML 正文状态：missing / partial / full（与 `body_state` 取值一致）。
+    pub html_state: String,
     pub has_attachments: bool,
     pub smime: Option<String>,
     pub attachments: Vec<StoredAttachment>,
@@ -516,6 +521,106 @@ impl Store {
         Ok(updated > 0)
     }
 
+    /// 更新 HTML 正文与 `html_state`（不降级：已有 `full` 不会被 partial/missing 覆盖；
+    /// 空 HTML 不覆盖已有内容）。返回是否找到并更新该消息。
+    pub fn update_message_html(
+        &self,
+        message_id: i64,
+        body_html: &str,
+        html_state: &str,
+    ) -> Result<bool> {
+        if body_html.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let Some((old_html, old_state)) = tx
+            .query_row(
+                "SELECT body_html, html_state FROM message WHERE id = ?1",
+                params![message_id],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let (new_html, new_state) =
+            merge_html(old_html.as_deref(), &old_state, body_html, html_state);
+        tx.execute(
+            "UPDATE message SET body_html = ?1, html_state = ?2 WHERE id = ?3",
+            params![new_html, new_state, message_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 在同一事务里更新 HTML 正文/状态与回退转换出的纯文本正文/状态。
+    ///
+    /// 合并语义与 [`Store::update_message_html`] / [`Store::update_message_body_with_state`]
+    /// 一致：`html_state='full'` 不降级；已有非空 `body_text` 时遵循 `full` 不降级。
+    /// 空 HTML 不更新任何列，返回 `false`。
+    pub fn update_message_html_and_body(
+        &self,
+        message_id: i64,
+        body_html: &str,
+        html_state: &str,
+        body_text: &str,
+        body_state: &str,
+    ) -> Result<bool> {
+        if body_html.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let Some((old_html, old_html_state, old_body, old_body_state)) = tx
+            .query_row(
+                "SELECT body_html, html_state, body_text, body_state FROM message WHERE id = ?1",
+                params![message_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let (new_html, new_html_state) =
+            merge_html(old_html.as_deref(), &old_html_state, body_html, html_state);
+        let old_body_is_empty = old_body
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty());
+        let (new_body, new_body_state) = if old_body_is_empty {
+            if body_text.is_empty() {
+                (old_body, old_body_state)
+            } else {
+                (Some(body_text.to_string()), body_state.to_string())
+            }
+        } else {
+            merge_body(
+                &old_body_state,
+                old_body.as_deref(),
+                body_state,
+                Some(body_text),
+            )
+        };
+        tx.execute(
+            "UPDATE message SET body_html = ?1, html_state = ?2, body_text = ?3, body_state = ?4
+             WHERE id = ?5",
+            params![
+                new_html,
+                new_html_state,
+                new_body,
+                new_body_state,
+                message_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// 记录附件已下载到本地的路径。
     ///
     /// 返回 `true` 表示更新成功；`false` 表示找不到该附件行，调用方应视为失败
@@ -841,8 +946,8 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params_vec.iter()), |row| {
             let message = map_message_base(row)?;
-            let folder_server_id: String = row.get(15)?;
-            let folder_name: String = row.get(16)?;
+            let folder_server_id: String = row.get(17)?;
+            let folder_name: String = row.get(18)?;
             Ok(SearchResult {
                 message,
                 folder_server_id,
@@ -963,12 +1068,13 @@ fn map_folder(row: &Row<'_>) -> rusqlite::Result<StoredFolder> {
 }
 
 const MESSAGE_COLUMNS: &str = "id, folder_id, server_id, subject, from_addr, to_addrs, cc_addrs, \
-     received_at, read, importance, message_class, body_text, body_state, has_attachments, smime";
+     received_at, read, importance, message_class, body_text, body_state, has_attachments, smime, \
+     body_html, html_state";
 
 /// 与 [`MESSAGE_COLUMNS`] 顺序一致，但带 `m.` 表别名供 join 查询使用。
 const SEARCH_MESSAGE_COLUMNS: &str = "m.id, m.folder_id, m.server_id, m.subject, m.from_addr, \
      m.to_addrs, m.cc_addrs, m.received_at, m.read, m.importance, m.message_class, m.body_text, \
-     m.body_state, m.has_attachments, m.smime";
+     m.body_state, m.has_attachments, m.smime, m.body_html, m.html_state";
 
 fn map_message_base(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
     map_message_base_at(row, 0)
@@ -996,6 +1102,8 @@ fn map_message_base_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<StoredM
         body_state: row.get(offset + 12)?,
         has_attachments: raw_has_attachments != 0,
         smime: row.get(offset + 14)?,
+        body_html: row.get(offset + 15)?,
+        html_state: row.get(offset + 16)?,
         attachments: Vec::new(),
     })
 }
@@ -1250,6 +1358,22 @@ fn normalize_received_at(raw: Option<&str>) -> Option<&str> {
 }
 
 /// 合并正文状态：已有 full 永不降级为 partial/missing；partial/missing 可升级为 full。
+/// 合并 HTML 状态：空 HTML 不覆盖；已有 full 永不降级。
+fn merge_html(
+    old_html: Option<&str>,
+    old_state: &str,
+    new_html: &str,
+    new_state: &str,
+) -> (Option<String>, String) {
+    if new_html.is_empty() {
+        return (old_html.map(str::to_string), old_state.to_string());
+    }
+    if old_state == BODY_STATE_FULL && new_state != BODY_STATE_FULL {
+        return (old_html.map(str::to_string), BODY_STATE_FULL.to_string());
+    }
+    (Some(new_html.to_string()), new_state.to_string())
+}
+
 fn merge_body(
     old_state: &str,
     old_text: Option<&str>,
@@ -2620,6 +2744,232 @@ mod tests {
         assert_eq!(value["folder_server_id"], "1");
         assert_eq!(value["folder_name"], "收件箱");
         assert!(value.get("folders_extra").is_none());
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2_preserving_data_and_rejects_newer() {
+        let db = TempDb::new("migrate_v1");
+        fs::create_dir_all(db.path.parent().unwrap()).unwrap();
+        const V1_SCHEMA_SQL: &str = r#"
+CREATE TABLE account (
+    id          INTEGER PRIMARY KEY,
+    email       TEXT NOT NULL UNIQUE,
+    server      TEXT NOT NULL,
+    device_id   TEXT NOT NULL,
+    device_type TEXT NOT NULL DEFAULT 'eascli',
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE folder (
+    id          INTEGER PRIMARY KEY,
+    account_id  INTEGER NOT NULL REFERENCES account(id),
+    server_id   TEXT NOT NULL,
+    parent_id   TEXT NOT NULL DEFAULT '0',
+    name        TEXT NOT NULL,
+    type        INTEGER NOT NULL DEFAULT 0,
+    last_sync   TEXT,
+    UNIQUE(account_id, server_id)
+);
+CREATE TABLE message (
+    id              INTEGER PRIMARY KEY,
+    folder_id       INTEGER NOT NULL REFERENCES folder(id),
+    server_id       TEXT NOT NULL,
+    subject         TEXT,
+    from_addr       TEXT,
+    to_addrs        TEXT,
+    cc_addrs        TEXT,
+    received_at     TEXT,
+    read            INTEGER NOT NULL DEFAULT 0,
+    importance      INTEGER NOT NULL DEFAULT 1,
+    message_class   TEXT,
+    body_text       TEXT,
+    body_state      TEXT NOT NULL DEFAULT 'missing',
+    has_attachments INTEGER NOT NULL DEFAULT 0,
+    smime           TEXT,
+    UNIQUE(folder_id, server_id)
+);
+PRAGMA user_version = 1;
+"#;
+        {
+            let conn = Connection::open(&db.path).unwrap();
+            conn.execute_batch(V1_SCHEMA_SQL).unwrap();
+            conn.execute_batch(
+                "INSERT INTO account (id, email, server, device_id, device_type, created_at)
+                 VALUES (1, 'alice@example.com', 'mail.example.com', 'eascli-12345678', 'eascli', '2026-12-22T00:00:00Z');
+                 INSERT INTO folder (id, account_id, server_id, parent_id, name, type)
+                 VALUES (1, 1, '1', '0', '收件箱', 2);
+                 INSERT INTO message (
+                     id, folder_id, server_id, subject, from_addr, to_addrs, cc_addrs, received_at,
+                     read, importance, message_class, body_text, body_state, has_attachments, smime
+                 ) VALUES (
+                     1, 1, '1:old', 'Legacy', 'Alice <alice@example.com>', '[\"bob@example.com\"]', '[]',
+                     '2026-12-20T10:00:00Z', 0, 1, 'IPM.Note', 'legacy body', 'full', 0, NULL
+                 );",
+            )
+            .unwrap();
+        }
+
+        {
+            let store = Store::open(&db.path).expect("open v1 database");
+            let version: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, schema::SCHEMA_VERSION);
+            assert_eq!(version, 2);
+            let mut columns = Vec::new();
+            {
+                let mut stmt = store.conn.prepare("PRAGMA table_info(message)").unwrap();
+                let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+                for name in rows {
+                    columns.push(name.unwrap());
+                }
+            }
+            assert!(columns.contains(&"body_html".to_string()), "{columns:?}");
+            assert!(columns.contains(&"html_state".to_string()), "{columns:?}");
+            let message = store.get_message(1).unwrap().unwrap();
+            assert_eq!(message.subject.as_deref(), Some("Legacy"));
+            assert_eq!(message.body_text.as_deref(), Some("legacy body"));
+            assert_eq!(message.body_state, BODY_STATE_FULL);
+            assert_eq!(message.body_html, None);
+            assert_eq!(message.html_state, BODY_STATE_MISSING);
+            let listed = store.list_messages(1, false, None, None).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].body_text.as_deref(), Some("legacy body"));
+        }
+
+        // 再次打开正常且幂等。
+        let store = Store::open(&db.path).expect("reopen migrated database");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+
+        // 高于当前版本的数据库仍报错。
+        store.conn.pragma_update(None, "user_version", 99).unwrap();
+        drop(store);
+        let err = match Store::open(&db.path) {
+            Ok(_) => panic!("newer schema must fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Db(_)), "got {err:?}");
+        assert!(err.to_string().contains("newer"), "{err}");
+    }
+
+    #[test]
+    fn html_update_methods_merge_without_downgrade_and_sync_preserves_html() {
+        let (db, store, _aid, folder_id) = setup();
+        let id = store
+            .upsert_message(folder_id, &sample_message("html-1"))
+            .unwrap();
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html, None);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
+        let value = serde_json::to_value(&stored).unwrap();
+        assert!(value.get("body_html").is_none(), "{value}");
+        assert_eq!(value["html_state"], BODY_STATE_MISSING);
+
+        // partial 可升级到 full。
+        assert!(store
+            .update_message_html(id, "<p>part</p>", BODY_STATE_PARTIAL)
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>part</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_PARTIAL);
+        assert!(store
+            .update_message_html(id, "<p>full</p>", BODY_STATE_FULL)
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>full</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
+        let value = serde_json::to_value(&stored).unwrap();
+        assert_eq!(value["body_html"], "<p>full</p>");
+        assert_eq!(value["html_state"], BODY_STATE_FULL);
+
+        // full 不被 partial/missing/空 HTML 降级或覆盖。
+        assert!(store
+            .update_message_html(id, "<p>short</p>", BODY_STATE_PARTIAL)
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>full</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
+        assert!(store
+            .update_message_html(id, "<p>missing</p>", BODY_STATE_MISSING)
+            .unwrap());
+        assert_eq!(
+            store.get_message(id).unwrap().unwrap().body_html.as_deref(),
+            Some("<p>full</p>")
+        );
+        assert!(!store
+            .update_message_html(id, "", BODY_STATE_PARTIAL)
+            .unwrap());
+        assert_eq!(
+            store.get_message(id).unwrap().unwrap().body_html.as_deref(),
+            Some("<p>full</p>")
+        );
+        assert!(!store
+            .update_message_html(999_999, "<p>x</p>", BODY_STATE_FULL)
+            .unwrap());
+
+        // Sync/upsert（含 body present）不覆盖已缓存 HTML。
+        let mut incoming = sample_message("html-1");
+        incoming.body_text = Some("synced body".to_string());
+        incoming.body_state = BODY_STATE_FULL.to_string();
+        store.upsert_message(folder_id, &incoming).unwrap();
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some("synced body"));
+        assert_eq!(stored.body_html.as_deref(), Some("<p>full</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
+
+        // 删除消息后 HTML 也随行删除。
+        assert_eq!(store.delete_message(folder_id, "html-1").unwrap(), 1);
+        assert!(store.get_message(id).unwrap().is_none());
+
+        // 合并正文 + HTML（回退转换写回），语义与单独更新一致。
+        let id2 = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "html-2".to_string(),
+                    body_text: None,
+                    body_state: BODY_STATE_MISSING.to_string(),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        assert!(store
+            .update_message_html_and_body(
+                id2,
+                "<p>Hello</p>",
+                BODY_STATE_FULL,
+                "Hello",
+                BODY_STATE_FULL
+            )
+            .unwrap());
+        let stored = store.get_message(id2).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>Hello</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
+        assert_eq!(stored.body_text.as_deref(), Some("Hello"));
+        assert_eq!(stored.body_state, BODY_STATE_FULL);
+        assert!(store
+            .update_message_html_and_body(
+                id2,
+                "<p>cut</p>",
+                BODY_STATE_PARTIAL,
+                "cut",
+                BODY_STATE_PARTIAL
+            )
+            .unwrap());
+        let stored = store.get_message(id2).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>Hello</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
+        assert_eq!(stored.body_text.as_deref(), Some("Hello"));
+        assert_eq!(stored.body_state, BODY_STATE_FULL);
+        assert!(!store
+            .update_message_html_and_body(id2, "", BODY_STATE_FULL, "x", BODY_STATE_FULL)
+            .unwrap());
+        drop(store);
+        drop(db);
     }
 }
 

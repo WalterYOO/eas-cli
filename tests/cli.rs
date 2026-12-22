@@ -600,6 +600,77 @@ fn setup_mail_fixture(tag: &str) -> (TempDir, PathBuf) {
     (tmp, config)
 }
 
+/// 临时 HOME + 有效 config + v2 本地库：id1 仅缓存了完整 HTML（body_text=NULL），
+/// id2 为普通纯文本邮件。
+fn setup_html_mail_fixture(tag: &str) -> (TempDir, PathBuf) {
+    let tmp = TempDir::new(tag);
+    let config = tmp.path().join("config.toml");
+    fs::write(
+        &config,
+        "[account]\nemail = \"alice@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let data_dir = tmp.path().join("Library/Application Support/eas-cli");
+    fs::create_dir_all(&data_dir).unwrap();
+    let conn = rusqlite::Connection::open(data_dir.join("eas.db")).unwrap();
+    conn.execute_batch(MAIL_SCHEMA_SQL).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE message ADD COLUMN body_html TEXT;
+         ALTER TABLE message ADD COLUMN html_state TEXT NOT NULL DEFAULT 'missing';
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO account (id, email, server, device_id, device_type, created_at)
+         VALUES (1, 'alice@example.com', 'mail.example.com', 'eascli-12345678', 'eascli', '2026-12-22T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO folder (id, account_id, server_id, parent_id, name, type)
+         VALUES (1, 1, '1', '0', '收件箱', 2)",
+        [],
+    )
+    .unwrap();
+    insert_fixture_message(
+        &conn,
+        1,
+        1,
+        "1:html-only",
+        "HTML Only",
+        "Alice <alice@example.com>",
+        Some("2026-12-21T10:00:00Z"),
+        false,
+        "",
+        false,
+        None,
+    );
+    conn.execute(
+        "UPDATE message SET body_text = NULL, body_state = 'full',
+                body_html = '<html><body><p>Hello <b>HTML</b> &amp; more</p></body></html>',
+                html_state = 'full'
+         WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    insert_fixture_message(
+        &conn,
+        2,
+        1,
+        "1:plain",
+        "Plain",
+        "Alice <alice@example.com>",
+        Some("2026-12-20T10:00:00Z"),
+        true,
+        "plain body",
+        false,
+        None,
+    );
+    (tmp, config)
+}
+
 fn assert_ok(out: &Output) -> String {
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(out));
     assert!(stderr(out).is_empty(), "stderr={}", stderr(out));
@@ -924,6 +995,103 @@ fn read_defaults_to_seq_supports_id_folder_latest_and_reports_errors() {
         );
         assert!(!stderr(&out).is_empty(), "args={args:?}");
     }
+}
+
+#[test]
+fn read_html_shows_raw_html_json_fields_and_default_html_fallback_offline() {
+    let (tmp, config) = setup_html_mail_fixture("read-html");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+    let raw_html = "<html><body><p>Hello <b>HTML</b> &amp; more</p></body></html>";
+
+    // read --html：human 输出原始 HTML（不转文本），头部信息齐全。
+    let text = assert_ok(&run(
+        &["--config", cfg, "read", "1", "--html"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("Subject: HTML Only"), "{text}");
+    assert!(text.contains(raw_html), "{text}");
+    assert!(!text.contains("Hello HTML"), "{text}");
+    assert!(!text.contains("hello html"), "{text}");
+
+    // read --html --json：合法 JSON，自定义字段与消息字段都在。
+    let out = run(
+        &["--json", "--config", cfg, "read", "1", "--html"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["id"], 1);
+    assert_eq!(value["subject"], "HTML Only");
+    assert_eq!(value["body_state"], "full");
+    assert_eq!(value["html_state"], "full");
+    assert_eq!(value["body_html"], raw_html);
+    assert_eq!(value["html_fetched"], false);
+    assert_eq!(value["html_truncated"], false);
+    assert_eq!(value["html_fetch_warning"], serde_json::Value::Null);
+    assert_eq!(value["html_fallback_used"], false);
+    assert_eq!(value["fetched"], false);
+
+    // 默认 read：body_text 为空但已有完整 HTML 缓存 → 离线转成可读文本（不联网、不取凭据）。
+    let out = run(
+        &["--json", "--config", cfg, "read", "1"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["body_text"], "Hello HTML & more");
+    assert_eq!(value["body_state"], "full");
+    assert_eq!(value["html_state"], "full");
+    assert_eq!(value["body_html"], raw_html);
+    assert_eq!(value["html_fallback_used"], true);
+    assert_eq!(value["html_fetched"], false);
+    assert_eq!(value["html_fetch_warning"], serde_json::Value::Null);
+    assert_eq!(value["fetch_warning"], serde_json::Value::Null);
+    assert_eq!(value["fetched"], false);
+    assert_eq!(value["truncated"], false);
+
+    let text = assert_ok(&run(&["--config", cfg, "read", "1"], home, Stdio::null()));
+    assert!(text.contains("Subject: HTML Only"), "{text}");
+    assert!(text.contains("Hello HTML & more"), "{text}");
+    assert!(!text.contains("<b>"), "{text}");
+    assert!(!text.contains("&amp;"), "{text}");
+
+    // 再次读取不改变结果（已写回 body_text，不再触发回退或联网）。
+    let out = run(
+        &["--json", "--config", cfg, "read", "1"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["body_text"], "Hello HTML & more");
+    assert_eq!(value["html_fallback_used"], false);
+    assert_eq!(value["html_fetched"], false);
+
+    // 普通纯文本邮件行为不变，JSON 仍包含 additive 的 html_state。
+    let text = assert_ok(&run(&["--config", cfg, "read", "2"], home, Stdio::null()));
+    assert!(text.contains("Subject: Plain"), "{text}");
+    assert!(text.contains("plain body"), "{text}");
+    let out = run(
+        &["--json", "--config", cfg, "read", "2"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(value["body_text"], "plain body");
+    assert_eq!(value["html_state"], "missing");
+    assert!(value.get("body_html").is_none());
+
+    // 无本地数据/参数错误行为与默认 read 一致。
+    let err = assert_fails_with(
+        &run(
+            &["--config", cfg, "read", "99", "--html"],
+            home,
+            Stdio::null(),
+        ),
+        "sequence 99",
+    );
+    assert!(err.contains("not found"), "{err}");
 }
 
 #[test]

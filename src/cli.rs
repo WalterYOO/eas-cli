@@ -26,6 +26,7 @@ use clap::{Parser, Subcommand};
   - 密码只存 macOS Keychain（service=\"eas-cli\"，account=邮箱）；EAS_PASSWORD 可临时覆盖（不安全，仅供脚本/测试）。\n  \
   - 配置文件默认 ~/.config/eas-cli/config.toml，可用 --config PATH 覆盖；--json 输出结构化 JSON（错误始终写 stderr）。\n  \
   - 默认文件夹为收件箱（server_id 1）；-f/--folder 接受显示名或 server_id。\n  \
+  - read 默认显示纯文本（为空时自动回退到 HTML 并转可读文本）；read --html 显示原始 HTML 正文。\n  \
   - S/MIME 收信：默认用 macOS 钥匙串身份（security cms），也可在 [smime] 配置 pfx_path + 环境变量密码（默认 EAS_PFX_PASSWORD，仅传子进程环境，不入配置/日志）。\n  \
   - S/MIME 发信：--sign/--encrypt 使用 [smime] pfx_path 或 --pfx PATH，密码来自 pfx_pass_env 指定环境变量或 --pfx-pass-stdin。\n  \
   - 退出码：0 成功；1 一般/配置/数据库错误；2 用法错误；3 认证失败；4 网络错误；5 协议/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断。"
@@ -184,6 +185,9 @@ pub enum Command {
     /// 默认位置参数为顺序序号（默认收件箱或 -f 指定文件夹，按 received_at DESC, id DESC 排名）。
     /// --id 时按原有规则解析：纯数字优先本地 message id，否则 ServerId 唯一前缀（不唯一时
     /// 报错并列出候选）。--latest 直接读当前文件夹最新一封（--reverse 取最旧一封）。
+    /// 纯文本正文缺失/为空时默认自动 Fetch HTML（BodyPreference Type=2）并转成可读文本；
+    /// --html 显示原始 HTML 正文（先读本地缓存，html_state != full 或 --fetch 时联网刷新；
+    /// --html --fetch 同时刷新纯文本与 HTML）。
     Read {
         /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
         #[arg(
@@ -212,6 +216,10 @@ pub enum Command {
         /// 强制重新通过 ItemOperations Fetch 取全文
         #[arg(long = "fetch")]
         fetch: bool,
+
+        /// 读取并显示原始 HTML 正文（不转成文本；未缓存时 Fetch BodyPreference Type=2）
+        #[arg(long = "html")]
+        html: bool,
     },
 
     /// 查看邮件元信息（默认按顺序序号；不输出正文、不 Fetch、不联网）
@@ -710,6 +718,7 @@ mod tests {
                 reverse: false,
                 folder: None,
                 fetch: false,
+                html: false,
             }
         );
 
@@ -734,6 +743,7 @@ mod tests {
                 reverse: false,
                 folder: Some("垃圾邮件".to_string()),
                 fetch: true,
+                html: false,
             }
         );
 
@@ -747,6 +757,7 @@ mod tests {
                 reverse: false,
                 folder: Some("5".to_string()),
                 fetch: false,
+                html: false,
             }
         );
 
@@ -760,6 +771,21 @@ mod tests {
                 reverse: true,
                 folder: None,
                 fetch: false,
+                html: false,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "read", "42", "--html", "--fetch"]).expect("read html");
+        assert_eq!(
+            cli.command,
+            Command::Read {
+                target: Some("42".to_string()),
+                by_id: false,
+                latest: false,
+                reverse: false,
+                folder: None,
+                fetch: true,
+                html: true,
             }
         );
 
@@ -774,6 +800,7 @@ mod tests {
                 reverse: false,
                 folder: None,
                 fetch: false,
+                html: false,
             }
         );
 
@@ -1476,6 +1503,7 @@ mod tests {
             .to_string();
         assert!(read_help.contains("ServerId"), "{read_help}");
         assert!(read_help.contains("message id"), "{read_help}");
+        assert!(read_help.contains("--html"), "{read_help}");
 
         let certs_help = parse(&["eas-cli", "certs", "--help"])
             .expect_err("help exits")

@@ -39,12 +39,19 @@ use crate::wbxml::{decode, encode, WbxmlNode, WbxmlValue};
 
 /// Fetch 正文默认截断大小（DESIGN.md §4.3）。
 pub const DEFAULT_FETCH_TRUNCATION_SIZE: u32 = 50000;
+/// Fetch HTML 正文默认截断大小（HTML 体积通常远大于纯文本）。
+pub const DEFAULT_FETCH_HTML_TRUNCATION_SIZE: u32 = 500000;
+/// `AirSyncBase:Body/Type`：纯文本。
+pub const BODY_TYPE_TEXT: u8 = 1;
+/// `AirSyncBase:Body/Type`：HTML。
+pub const BODY_TYPE_HTML: u8 = 2;
 
-/// 构造取正文全文的 ItemOperations Fetch 请求（WBXML bytes）。
-pub fn build_fetch_body_request(
+/// 按指定 `AirSyncBase:BodyPreference/Type` 构造取正文的 ItemOperations Fetch 请求（WBXML bytes）。
+pub fn build_fetch_body_request_with_type(
     folder_id: &str,
     server_id: &str,
     truncation_size: u32,
+    body_type: u8,
 ) -> Result<Vec<u8>> {
     let mut options = vec![WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Store", "Mailbox")];
     options.push(WbxmlNode::text(PAGE_AIRSYNC, "CollectionId", folder_id));
@@ -56,7 +63,7 @@ pub fn build_fetch_body_request(
             PAGE_AIRSYNC_BASE,
             "BodyPreference",
             vec![
-                WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", "1"),
+                WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", body_type.to_string()),
                 WbxmlNode::text(
                     PAGE_AIRSYNC_BASE,
                     "TruncationSize",
@@ -71,9 +78,28 @@ pub fn build_fetch_body_request(
     Ok(encode(&root)?)
 }
 
+/// 构造取纯文本正文全文的 ItemOperations Fetch 请求（WBXML bytes）。
+pub fn build_fetch_body_request(
+    folder_id: &str,
+    server_id: &str,
+    truncation_size: u32,
+) -> Result<Vec<u8>> {
+    build_fetch_body_request_with_type(folder_id, server_id, truncation_size, BODY_TYPE_TEXT)
+}
+
 /// 使用默认 `TruncationSize=50000` 构造 Fetch 正文请求。
 pub fn build_fetch_body_request_default(folder_id: &str, server_id: &str) -> Result<Vec<u8>> {
     build_fetch_body_request(folder_id, server_id, DEFAULT_FETCH_TRUNCATION_SIZE)
+}
+
+/// 使用默认 HTML 截断大小构造 Fetch HTML 正文请求（`BodyPreference/Type=2`）。
+pub fn build_fetch_html_body_request_default(folder_id: &str, server_id: &str) -> Result<Vec<u8>> {
+    build_fetch_body_request_with_type(
+        folder_id,
+        server_id,
+        DEFAULT_FETCH_HTML_TRUNCATION_SIZE,
+        BODY_TYPE_HTML,
+    )
 }
 
 /// 构造按 FileReference 取附件的 ItemOperations Fetch 请求（WBXML bytes）。
@@ -182,6 +208,8 @@ pub struct FetchBody {
     pub data: Option<String>,
     pub truncated: bool,
     pub estimated_data_size: u32,
+    /// `AirSyncBase:Body/Type`：缺失或非法时为 `None`。
+    pub body_type: Option<u8>,
 }
 
 impl FetchBody {
@@ -280,10 +308,15 @@ pub fn parse_fetch_body_response(bytes: &[u8]) -> Result<FetchBody> {
         .and_then(WbxmlNode::text_value)
         .and_then(|text| text.trim().parse::<u32>().ok())
         .unwrap_or(0);
+    let body_type = body
+        .child_named(PAGE_AIRSYNC_BASE, "Type")
+        .and_then(WbxmlNode::text_value)
+        .and_then(|text| text.trim().parse::<u8>().ok());
     Ok(FetchBody {
         data,
         truncated,
         estimated_data_size,
+        body_type,
     })
 }
 
@@ -364,6 +397,83 @@ mod tests {
             build_fetch_body_request_default("1", "abc").expect("build default fetch request"),
             expected
         );
+    }
+
+    #[test]
+    fn build_html_request_uses_body_type_2_and_html_truncation() {
+        let raw = build_fetch_body_request_with_type("1", "abc", 500000, 2)
+            .expect("build html fetch request");
+        let nodes = crate::wbxml::decode(&raw).expect("decode html request");
+        let root = &nodes[0];
+        let fetch = root
+            .child_named(PAGE_ITEM_OPERATIONS, "Fetch")
+            .expect("Fetch");
+        assert_eq!(
+            fetch
+                .child_named(PAGE_ITEM_OPERATIONS, "Store")
+                .and_then(WbxmlNode::text_value),
+            Some("Mailbox")
+        );
+        assert_eq!(
+            fetch
+                .child_named(PAGE_AIRSYNC, "CollectionId")
+                .and_then(WbxmlNode::text_value),
+            Some("1")
+        );
+        assert_eq!(
+            fetch
+                .child_named(PAGE_AIRSYNC, "ServerId")
+                .and_then(WbxmlNode::text_value),
+            Some("abc")
+        );
+        assert_eq!(
+            fetch
+                .find(PAGE_AIRSYNC_BASE, "Type")
+                .and_then(WbxmlNode::text_value),
+            Some("2")
+        );
+        assert_eq!(
+            fetch
+                .find(PAGE_AIRSYNC_BASE, "TruncationSize")
+                .and_then(WbxmlNode::text_value),
+            Some("500000")
+        );
+        assert_eq!(
+            fetch
+                .find(PAGE_AIRSYNC_BASE, "AllOrNone")
+                .and_then(WbxmlNode::text_value),
+            Some("0")
+        );
+        assert_eq!(
+            build_fetch_html_body_request_default("1", "abc").expect("html default request"),
+            raw
+        );
+        assert_eq!(DEFAULT_FETCH_HTML_TRUNCATION_SIZE, 500000);
+        // Type=1 与 Type=2 的请求只在 BodyPreference/Type 文本上不同。
+        let text = build_fetch_body_request("1", "abc", 500000).expect("text request");
+        assert_ne!(text, raw);
+    }
+
+    #[test]
+    fn parses_body_type_and_tolerates_missing_or_invalid_type() {
+        let with_type = |ty: Option<&str>| {
+            let mut children = Vec::new();
+            if let Some(ty) = ty {
+                children.push(WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", ty));
+            }
+            children.push(WbxmlNode::text(PAGE_AIRSYNC_BASE, "Data", "<p>hi</p>"));
+            let body = WbxmlNode::with_children(PAGE_AIRSYNC_BASE, "Body", children);
+            let raw = fetch_response("1", Some("1"), Some(properties_with(Some(body))));
+            parse_fetch_body_response(&raw).expect("parse response")
+        };
+
+        let parsed = with_type(Some("2"));
+        assert_eq!(parsed.body_type, Some(2));
+        assert_eq!(parsed.data.as_deref(), Some("<p>hi</p>"));
+        assert_eq!(with_type(Some("1")).body_type, Some(1));
+        assert_eq!(with_type(None).body_type, None);
+        assert_eq!(with_type(Some("nope")).body_type, None);
+        assert_eq!(with_type(Some("")).body_type, None);
     }
 
     #[test]

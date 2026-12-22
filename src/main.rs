@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod eas;
 mod error;
+mod html_text;
 mod keychain;
 mod mime;
 mod service;
@@ -115,6 +116,7 @@ fn run(cli: Cli) -> Result<()> {
             reverse,
             folder,
             fetch,
+            html,
         } => run_read(
             &config_path,
             target.as_deref(),
@@ -123,6 +125,7 @@ fn run(cli: Cli) -> Result<()> {
             reverse,
             folder.as_deref(),
             fetch,
+            html,
             cli.json,
         ),
         Command::Show {
@@ -750,6 +753,7 @@ fn run_read(
     reverse: bool,
     folder: Option<&str>,
     force_fetch: bool,
+    html: bool,
     json: bool,
 ) -> Result<()> {
     if let Some(target) = target {
@@ -768,15 +772,19 @@ fn run_read(
     let resolve_password =
         |email: &str| keychain::resolve_password(email).map(|(_source, password)| password);
 
-    let fetch_outcome = fetch_for_read(
+    let fetch_outcome = fetch_for_read_mode(
         &store,
         account,
         &mut message,
         force_fetch,
+        html,
         &resolve_password,
     )?;
 
     if let Some(warning) = &fetch_outcome.warning {
+        eprintln!("eas-cli: warning: {warning}");
+    }
+    if let Some(warning) = &fetch_outcome.html_warning {
         eprintln!("eas-cli: warning: {warning}");
     }
     let smime_hint = read_service::smime_hint(&message);
@@ -794,10 +802,19 @@ fn run_read(
             fetched: fetch_outcome.fetched,
             truncated: fetch_outcome.truncated,
             fetch_warning: fetch_outcome.warning.as_deref(),
+            html_fetched: fetch_outcome.html_fetched,
+            html_truncated: fetch_outcome.html_truncated,
+            html_fetch_warning: fetch_outcome.html_warning.as_deref(),
+            html_fallback_used: fetch_outcome.html_fallback_used,
             smime_hint,
             smime: smime_result.as_ref(),
         };
         println!("{}", to_json(&output)?);
+    } else if html {
+        print!(
+            "{}",
+            format_html_message_detail(&message, smime_hint, smime_result.as_ref())
+        );
     } else {
         print!(
             "{}",
@@ -1834,55 +1851,118 @@ fn resolve_body_text(body: Option<&str>, body_file: Option<&Path>) -> Result<Str
     }
 }
 
-/// 解析凭据并在需要时 Fetch 正文；Fetch 所需的凭据解析遇到 Auth 错误且本地已有正文时
-/// 降级为 warning，仍输出本地缓存内容（本地无正文时继续返回错误）。
+/// 解析凭据并在需要时 Fetch 正文（默认读信：纯文本优先，空则回退 HTML）；
+/// 凭据解析遇到 Auth 错误且本地已有正文/HTML 缓存时降级为 warning，仍输出本地缓存内容
+/// （本地无内容时继续返回错误）。
 fn fetch_for_read(
     store: &Store,
     account: &AccountConfig,
     message: &mut StoredMessage,
     force_fetch: bool,
     resolve_credentials: &dyn Fn(&str) -> Result<String>,
-) -> Result<read_service::FetchOutcome> {
-    if !read_service::needs_fetch(message, force_fetch) {
-        return Ok(read_service::FetchOutcome {
-            fetched: false,
-            truncated: false,
-            warning: None,
-        });
+) -> Result<read_service::ReadFetchOutcome> {
+    fetch_for_read_mode(
+        store,
+        account,
+        message,
+        force_fetch,
+        false,
+        resolve_credentials,
+    )
+}
+
+/// `fetch_for_read` 的统一实现：`html = true` 对应 `read --html`（HTML 读信；
+/// `--fetch` 同时强制刷新纯文本与 HTML）。
+fn fetch_for_read_mode(
+    store: &Store,
+    account: &AccountConfig,
+    message: &mut StoredMessage,
+    force_fetch: bool,
+    html: bool,
+    resolve_credentials: &dyn Fn(&str) -> Result<String>,
+) -> Result<read_service::ReadFetchOutcome> {
+    let body_empty = message
+        .body_text
+        .as_deref()
+        .is_none_or(|text| text.trim().is_empty());
+    let html_cached = message
+        .body_html
+        .as_deref()
+        .is_some_and(|html| !html.is_empty());
+    let encrypted = read_service::is_smime_encrypted(message);
+
+    if html {
+        let need_html = read_service::needs_html_fetch(message, force_fetch);
+        if !need_html && !force_fetch {
+            return Ok(read_service::ReadFetchOutcome::default());
+        }
+        if encrypted && !force_fetch {
+            return Ok(read_service::ReadFetchOutcome {
+                html_warning: Some(format!(
+                    "message {} is S/MIME encrypted; skipping HTML body fetch and keeping existing HTML state",
+                    message.server_id
+                )),
+                ..read_service::ReadFetchOutcome::default()
+            });
+        }
+    } else {
+        let need_plain = read_service::needs_fetch(message, force_fetch);
+        if !body_empty && !need_plain {
+            return Ok(read_service::ReadFetchOutcome::default());
+        }
+        if body_empty
+            && !need_plain
+            && html_cached
+            && !read_service::needs_html_fetch(message, false)
+        {
+            // 纯文本为空但已有完整 HTML 缓存：本地转换，不联网、不取凭据。
+            let html_fallback_used = read_service::apply_html_fallback(store, message)?;
+            return Ok(read_service::ReadFetchOutcome {
+                html_fallback_used,
+                ..read_service::ReadFetchOutcome::default()
+            });
+        }
+        let need_html = body_empty && read_service::needs_html_fetch(message, false);
+        if !need_plain && !need_html {
+            return Ok(read_service::ReadFetchOutcome::default());
+        }
+        // 已知 S/MIME 加密邮件的自动 Fetch 不需要服务器正文，也不需要密码库凭据：
+        // 直接返回提示，保证离线本地已有 p7m 时仍可解密。
+        if encrypted && !force_fetch {
+            return Ok(read_service::ReadFetchOutcome {
+                warning: Some(format!(
+                    "message {} is S/MIME encrypted; skipping body fetch and keeping existing body state",
+                    message.server_id
+                )),
+                ..read_service::ReadFetchOutcome::default()
+            });
+        }
     }
-    // 已知 S/MIME 加密邮件的自动 Fetch 不需要服务器正文，也不需要密码库凭据：
-    // 直接返回提示，保证离线本地已有 p7m 时仍可解密。
-    if read_service::is_smime_encrypted(message) && !force_fetch {
-        return Ok(read_service::FetchOutcome {
-            fetched: false,
-            truncated: false,
-            warning: Some(format!(
-                "message {} is S/MIME encrypted; skipping body fetch and keeping existing body state",
-                message.server_id
-            )),
-        });
-    }
+
     let local_smime_available = smime_service::has_local_smime_attachment(message);
+    let local_content_available = !body_empty || html_cached || local_smime_available;
     match resolve_credentials(&account.email) {
         Ok(password) => {
             let transport = Transport::new(TransportConfig::from_account(account, &password));
-            read_service::ensure_full_body(store, &transport, message, force_fetch)
+            if html {
+                read_service::ensure_html_read(store, &transport, message, force_fetch)
+            } else {
+                read_service::ensure_read_body(store, &transport, message, force_fetch)
+            }
         }
-        Err(err)
-            if matches!(err, Error::Auth(_))
-                && (message
-                    .body_text
-                    .as_deref()
-                    .is_some_and(|text| !text.is_empty())
-                    || local_smime_available) =>
-        {
-            Ok(read_service::FetchOutcome {
-                fetched: false,
-                truncated: false,
+        Err(err) if matches!(err, Error::Auth(_)) && local_content_available => {
+            let html_fallback_used = if html {
+                false
+            } else {
+                read_service::apply_html_fallback(store, message)?
+            };
+            Ok(read_service::ReadFetchOutcome {
                 warning: Some(format!(
                     "failed to resolve credentials for {}: {err}; showing locally cached content",
                     account.email
                 )),
+                html_fallback_used,
+                ..read_service::ReadFetchOutcome::default()
             })
         }
         Err(err) => Err(err),
@@ -1895,6 +1975,10 @@ struct ReadOutput<'a> {
     fetched: bool,
     truncated: bool,
     fetch_warning: Option<&'a str>,
+    html_fetched: bool,
+    html_truncated: bool,
+    html_fetch_warning: Option<&'a str>,
+    html_fallback_used: bool,
     smime_hint: Option<&'static str>,
     smime: Option<&'a SmimeResult>,
 }
@@ -1922,6 +2006,10 @@ impl<'a> Serialize for ReadOutput<'a> {
         map.serialize_entry("fetched", &self.fetched)?;
         map.serialize_entry("truncated", &self.truncated)?;
         map.serialize_entry("fetch_warning", &self.fetch_warning)?;
+        map.serialize_entry("html_fetched", &self.html_fetched)?;
+        map.serialize_entry("html_truncated", &self.html_truncated)?;
+        map.serialize_entry("html_fetch_warning", &self.html_fetch_warning)?;
+        map.serialize_entry("html_fallback_used", &self.html_fallback_used)?;
         map.serialize_entry("smime_hint", &self.smime_hint)?;
         match self.smime {
             Some(result) => map.serialize_entry("smime", result)?,
@@ -2499,6 +2587,51 @@ fn format_message_detail_with_smime(
     out
 }
 
+/// `read --html` 的 human 输出：邮件头 + S/MIME 状态（沿用现有逻辑）+ 原始 HTML 正文。
+fn format_html_message_detail(
+    message: &StoredMessage,
+    smime_hint: Option<&str>,
+    smime: Option<&SmimeResult>,
+) -> String {
+    let mut out = String::new();
+    push_message_headers(&mut out, message);
+    if let Some(result) = smime {
+        out.push_str(&sanitize_cell(&format_smime_status_line(result)));
+        out.push('\n');
+        if let Some(warning) = &result.warning {
+            out.push_str(&format!("S/MIME warning: {}\n", sanitize_cell(warning)));
+        }
+        if let Some(error) = &result.error {
+            out.push_str(&format!("S/MIME error: {}\n", sanitize_cell(error)));
+        }
+        let degraded = result.error.is_some()
+            || matches!(
+                result.status,
+                SmimeStatus::VerificationFailed | SmimeStatus::Unverified
+            );
+        if degraded {
+            if let Some(hint) = smime_hint {
+                out.push_str(&format!("Note: {}\n", sanitize_cell(hint)));
+            }
+        }
+    } else if let Some(hint) = smime_hint {
+        out.push_str(&format!("Note: {}\n", sanitize_cell(hint)));
+    }
+    out.push('\n');
+    let html = message.body_html.as_deref().filter(|html| !html.is_empty());
+    if html.is_some() {
+        push_body_text(&mut out, html);
+    } else if let Some(result) = smime {
+        push_body_text(
+            &mut out,
+            result.body_text.as_deref().or(message.body_text.as_deref()),
+        );
+    } else {
+        out.push_str("(empty body)\n");
+    }
+    out
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct FolderRow {
     server_id: String,
@@ -2786,6 +2919,7 @@ mod tests {
     use crate::eas::transport::test_support::{MockResponse, MockServer};
     use crate::eas::transport::Scheme;
     use crate::service::watch::WatchReporter;
+    use crate::store::NewMessage;
     use crate::wbxml::{self, tokens, WbxmlNode};
     use std::cell::{Cell, RefCell};
     use std::net::TcpListener;
@@ -3478,6 +3612,8 @@ mod tests {
             message_class: Some("IPM.Note".to_string()),
             body_text: Some("Hello body".to_string()),
             body_state: "full".to_string(),
+            body_html: None,
+            html_state: "missing".to_string(),
             has_attachments: false,
             smime: None,
             attachments: vec![],
@@ -4055,6 +4191,133 @@ mod tests {
     }
 
     #[test]
+    fn fetch_for_read_mode_handles_html_cache_and_credential_degradation() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-html-mode",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account_id = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-12345678",
+                "eascli",
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        let folder_id = folders[0].id;
+        let message_id = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "1:html-cached".to_string(),
+                    body_text: None,
+                    body_state: "full".to_string(),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        store
+            .update_message_html(message_id, "<p>Cached <b>HTML</b></p>", "full")
+            .unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+
+        // 默认读信：已有完整 HTML 缓存时本地转换，不联网、不取凭据。
+        let mut message = store.get_message(message_id).unwrap().unwrap();
+        let calls = Cell::new(0);
+        let outcome = fetch_for_read(&store, &account, &mut message, false, &|_email| {
+            calls.set(calls.get() + 1);
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect("cached html fallback should work offline");
+        assert_eq!(calls.get(), 0);
+        assert!(outcome.html_fallback_used);
+        assert!(!outcome.html_fetched);
+        assert_eq!(message.body_text.as_deref(), Some("Cached HTML"));
+        assert_eq!(message.body_state, "full");
+        assert_eq!(
+            store
+                .get_message(message_id)
+                .unwrap()
+                .unwrap()
+                .body_text
+                .as_deref(),
+            Some("Cached HTML")
+        );
+
+        // --html 且 html_state=full：离线不取凭据。
+        let mut message = store.get_message(message_id).unwrap().unwrap();
+        let calls = Cell::new(0);
+        let outcome = fetch_for_read_mode(&store, &account, &mut message, false, true, &|_email| {
+            calls.set(calls.get() + 1);
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+        assert!(!outcome.html_fetched);
+        assert!(outcome.html_warning.is_none());
+        assert_eq!(
+            message.body_html.as_deref(),
+            Some("<p>Cached <b>HTML</b></p>")
+        );
+
+        // --html 且 HTML 仅 partial：需要联网；Auth 失败时若本地已有缓存则降级。
+        store
+            .update_message_html(message_id, "<p>partial</p>", "full")
+            .unwrap();
+        let mut message = store.get_message(message_id).unwrap().unwrap();
+        message.html_state = "partial".to_string();
+        let calls = Cell::new(0);
+        let outcome = fetch_for_read_mode(&store, &account, &mut message, false, true, &|_email| {
+            calls.set(calls.get() + 1);
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect("auth failure should degrade when cached html exists");
+        assert_eq!(calls.get(), 1);
+        let warning = outcome.html_warning.or(outcome.warning).expect("warning");
+        assert!(warning.contains("credentials"), "warning={warning}");
+        assert!(warning.contains("cached"), "warning={warning}");
+        assert_eq!(message.body_html.as_deref(), Some("<p>partial</p>"));
+
+        // 本地既无正文也无 HTML 缓存：Auth 错误照常返回。
+        let empty_id = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "1:no-local".to_string(),
+                    body_text: None,
+                    body_state: "missing".to_string(),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        let mut empty = store.get_message(empty_id).unwrap().unwrap();
+        let err = fetch_for_read_mode(&store, &account, &mut empty, false, true, &|_email| {
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect_err("no local content should surface auth error");
+        assert!(matches!(err, Error::Auth(_)), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fetch_for_read_skips_credentials_for_encrypted_smime() {
         let dir = std::env::temp_dir().join(format!(
             "eas-cli-main-test-{}-smime-offline",
@@ -4195,6 +4458,10 @@ mod tests {
             fetched: true,
             truncated: true,
             fetch_warning: Some("truncated body"),
+            html_fetched: false,
+            html_truncated: false,
+            html_fetch_warning: None,
+            html_fallback_used: false,
             smime_hint: None,
             smime: None,
         };
@@ -4204,8 +4471,76 @@ mod tests {
         assert_eq!(value["truncated"], true);
         assert_eq!(value["fetch_warning"], "truncated body");
         assert_eq!(value["id"], 4);
+        assert_eq!(value["html_fetched"], false);
+        assert_eq!(value["html_truncated"], false);
+        assert_eq!(value["html_fetch_warning"], serde_json::Value::Null);
+        assert_eq!(value["html_fallback_used"], false);
+        assert_eq!(value["html_state"], "missing");
+        // 未缓存 HTML 时不输出 body_html 字段（避免 list/search JSON 膨胀）。
+        assert!(value.get("body_html").is_none());
         // 无 S/MIME 时 smime 保持消息原值（null），旧 JSON 语义兼容。
         assert_eq!(value["smime"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn read_output_json_includes_html_fields_and_raw_html() {
+        let mut message = sample_stored_message(4);
+        message.body_html = Some("<p>Hello <b>HTML</b></p>".to_string());
+        message.html_state = "full".to_string();
+        let output = ReadOutput {
+            message: &message,
+            fetched: false,
+            truncated: false,
+            fetch_warning: None,
+            html_fetched: true,
+            html_truncated: true,
+            html_fetch_warning: Some("html truncated"),
+            html_fallback_used: true,
+            smime_hint: None,
+            smime: None,
+        };
+        let value: serde_json::Value = serde_json::from_str(&to_json(&output).unwrap()).unwrap();
+        assert_eq!(value["id"], 4);
+        assert_eq!(value["html_state"], "full");
+        assert_eq!(value["body_html"], "<p>Hello <b>HTML</b></p>");
+        assert_eq!(value["html_fetched"], true);
+        assert_eq!(value["html_truncated"], true);
+        assert_eq!(value["html_fetch_warning"], "html truncated");
+        assert_eq!(value["html_fallback_used"], true);
+        // 旧字段保持不变。
+        assert_eq!(value["fetched"], false);
+        assert_eq!(value["truncated"], false);
+        assert_eq!(value["fetch_warning"], serde_json::Value::Null);
+        assert_eq!(value["body_text"], "Hello body");
+    }
+
+    #[test]
+    fn format_html_message_detail_prints_raw_html_and_preserves_smime_lines() {
+        let mut message = sample_stored_message(8);
+        message.body_html = Some("<div>Raw <b>HTML</b></div>".to_string());
+        message.html_state = "full".to_string();
+        let detail = format_html_message_detail(&message, None, None);
+        assert!(detail.contains("Subject: A very long subject"), "{detail}");
+        assert!(
+            detail.contains("<div>Raw <b>HTML</b></div>"),
+            "raw HTML must be printed untransformed: {detail}"
+        );
+        assert!(!detail.contains("Raw HTML"), "{detail}");
+
+        message.body_html = None;
+        message.body_text = None;
+        let smime = SmimeResult {
+            kind: SmimeKind::Encrypted,
+            status: SmimeStatus::Decrypted,
+            signer: None,
+            body_text: Some("Decrypted body".to_string()),
+            warning: None,
+            error: None,
+        };
+        let detail =
+            format_html_message_detail(&message, Some("S/MIME encrypted message"), Some(&smime));
+        assert!(detail.contains("S/MIME: encrypted; decrypted"), "{detail}");
+        assert!(detail.contains("Decrypted body"), "{detail}");
     }
 
     #[test]
@@ -4224,6 +4559,10 @@ mod tests {
             fetched: false,
             truncated: false,
             fetch_warning: None,
+            html_fetched: false,
+            html_truncated: false,
+            html_fetch_warning: None,
+            html_fallback_used: false,
             smime_hint: Some("S/MIME encrypted message"),
             smime: Some(&smime),
         };
