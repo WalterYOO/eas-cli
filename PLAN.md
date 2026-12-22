@@ -20,7 +20,7 @@
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | ✅ 已完成 2026-12-22 | 二次 `sync` 只拉变化；`search` 有结果 |
 | P8 | S/MIME 解密/验签 | ✅ 8a/8b 完成 2026-12-22（钥匙串解密 + 真实公司 pfx 签名+加密实测通过） | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
-| P10 | Windows 兼容（计划中） | ⏳ 未开始 | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
+| P10 | Windows 兼容 | 🟡 10a–10d 实现/本地验证完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/私钥全链路待复验） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10。P10a/P10b 可并行，P10c 依赖 P10a。
 
@@ -375,12 +375,20 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 ### 10d Windows CI 与验收环境
 
 任务：
-- [ ] 准备 4090-1win 开发环境（Rust MSVC 工具链 + VS Build Tools，git/Strawberry OpenSSL 已有；确认 `cargo build` 可编译 `rusqlite`/`ring`）。
-  - 2026-12-22 已准备：VS 2022 Build Tools 已存在；Rust 1.98.1 `x86_64-pc-windows-msvc`（含 rustfmt/clippy）已安装，`rustc` hello world 经 MSVC 链接通过。Windows 主机直连 crates.io/static.rust-lang.org 受限，工具链由 Mac 经 rsproxy 中转；后续依赖也需离线 vendor 或镜像。
-- [ ] CI 增加 `windows-latest`（fmt/clippy/test/build），macOS 保持不变（如暂无 CI 则补最小 workflow）。
-- [ ] 4090-1win 真机验收记录写入 PLAN/CHANGELOG；文档更新 README（平台说明、Windows 安装/证书导入/配置路径）、DESIGN、AGENTS 项目描述。
+- [x] 准备 4090-1win 开发环境（Rust MSVC 工具链 + VS Build Tools，git/Strawberry OpenSSL 已有；确认 `cargo build` 可编译 `rusqlite`/`ring`）。
+  - 2026-12-22 已准备：VS 2022 Build Tools 已存在；Rust 1.98.1 `x86_64-pc-windows-msvc`（含 rustfmt/clippy）已安装，`rustc` hello world 经 MSVC 链接通过。Windows 主机直连 crates.io/static.rust-lang.org 受限，工具链由 Mac 经 rsproxy 中转；依赖通过本地离线 vendor 目录构建（见验收记录）。
+- [x] CI 增加 `windows-latest`（fmt/clippy/test/build），macOS 保持不变（如暂无 CI 则补最小 workflow）。
+- [x] 4090-1win 真机验收记录写入 PLAN/CHANGELOG；文档更新 README（平台说明、Windows 安装/证书导入/配置路径）、DESIGN、AGENTS 项目描述。
 
 **验收**：Windows CI 全绿；4090-1win 上完整验收命令与结果记录；macOS 既有测试全绿；无凭据/证书/私钥进入仓库。
+
+**验收记录（2026-12-22）**：
+- CI：新增 `.github/workflows/ci.yml`，矩阵 `macos-latest` + `windows-latest`，步骤为 `cargo fmt --all -- --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`、`cargo build --locked --release`；Windows 设置 `OPENSSL_CONF=NUL` 与 `EAS_TEST_WINDOWS_CERT_STORE=1`。仓库按约定不执行 `git push`，workflow 尚未在 GitHub 远端实际运行；上述等价命令已在本机 macOS 与 4090-1win 本地全绿。
+- 4090-1win（Windows 11 Pro，SSH 直连）：Rust 1.98.1 `x86_64-pc-windows-msvc`（rustfmt/clippy 齐备）+ VS 2022 Build Tools + Strawberry OpenSSL 3.6.1；用户级 `.cargo/config.toml` 指向项目旁本地离线 vendor 目录（不入库）。
+- 4090-1win 命令与实际结果：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked` → 单元 492 passed + CLI 集成 12 passed；`cargo clippy --offline --locked --all-targets -- -D warnings` → 0 警告；`cargo build --offline --locked --release` → 成功；`target\release\eas-cli.exe --version` → `eas-cli 0.1.1`，`version --json` 正常，`send --help` 输出 Windows 证书库与 `cert_thumbprint` 说明。
+- macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 489 + CLI 11 = 500）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
+- 仓库卫生：无凭据、证书、私钥、真实邮件内容或本机个人路径入库；Windows 真机运行时测试的合成临时证书在测试中生成并清理（不提交）。
+- 未完成的环境受限项（与 10b/10c 相同）：4090-1win 仅有 SSH 网络登录会话，无法写入 Credential Manager（1312）或创建私钥密钥容器（`NTE_BAD_KEYSET`/`NTE_PERM`），因此真实联网 `login`/`folders`/`sync`/`read`/`send` 与 Windows 原生 `sign`/`decrypt` 真实邮件端到端验收需在交互式桌面会话（导入真实/合成证书）复验；Windows CI 首次远端运行需在有远端权限时触发。
 
 ---
 

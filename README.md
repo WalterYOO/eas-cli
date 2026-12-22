@@ -1,6 +1,6 @@
 # eas-cli
 
-用 Rust 写的 macOS 命令行邮件客户端，通过 **EAS 12.0**（Exchange ActiveSync）访问邮箱：同步、长轮询监听、本地查看/搜索、附件下载、发信、已读/移动/删除、S/MIME 收信解密/验签与发信签名/加密。
+用 Rust 写的 macOS / Windows 命令行邮件客户端，通过 **EAS 12.0**（Exchange ActiveSync）访问邮箱：同步、长轮询监听、本地查看/搜索、附件下载、发信、已读/移动/删除、S/MIME 收信解密/验签与发信签名/加密。
 
 - 设计文档：[DESIGN.md](DESIGN.md)
 - 开发计划与验收记录：[PLAN.md](PLAN.md)
@@ -8,21 +8,23 @@
 
 ## 功能概览
 
-- 账号与凭据：`login` 验证凭据（FolderSync）并把密码存入 macOS Keychain（service `eas-cli`）；`whoami` 查看当前配置；`version` / `--version` 查看版本号（`version --json` 输出 `{"name","version"}`）。
+- 账号与凭据：`login` 验证凭据（FolderSync）并把密码存入系统凭据库（macOS Keychain / Windows Credential Manager）；`whoami` 查看当前配置；`version` / `--version` 查看版本号（`version --json` 输出 `{"name","version"}`）。
 - 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`watch`（Ping 长轮询，有变化时自动对变化文件夹增量同步；`--heartbeat`、`--all`、`-f`、`--once`、`--json` NDJSON）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch；纯文本缺失/为空时自动 Fetch HTML 并转成可读文本；`--html` 查看原始 HTML）、`show`（按序号查看 id/server_id 等元信息，不输出正文、不联网）。`list`/`read` 及邮件命令默认按文件夹内由新到旧的动态**顺序序号**定位（1 = 最新）；`--id` 仍可按本地 message id / ServerId 前缀定位。
 - 附件：`attachments`、`download`（安全文件名、重名去重、原子写入）。
 - 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`）。
 - 状态变更：`mark`（已读/未读）、`move`、`delete`（默认移入已删除，`--permanent` 永久删除）。
-- S/MIME 收信：自动检测 `smime.p7m`（加密）/ `smime.p7s`（签名），`read` / `smime show` 解密/验签后展示正文与签名者摘要；不把解密明文写回数据库。
-- S/MIME 发信：`certs` 查询/缓存收件人证书（GAL ResolveRecipients），`send --sign` / `--encrypt` / `--sign --encrypt` 生成 CMS 签名/加密邮件；缺任一收件人有效证书时报错不发送。
+- S/MIME 收信：自动检测 `smime.p7m`（加密）/ `smime.p7s`（签名），`read` / `smime show` 解密/验签后展示正文与签名者摘要（macOS 登录钥匙串 / Windows `CurrentUser\My` 原生证书库，或 pfx + openssl）；不把解密明文写回数据库。
+- S/MIME 发信：`certs` 查询/缓存收件人证书（GAL ResolveRecipients），`send --sign` / `--encrypt` / `--sign --encrypt` 生成 CMS 签名/加密邮件；Windows 未配置 pfx 时签名/加密走原生 CryptoAPI；缺任一收件人有效证书时报错不发送。
 
 ## 依赖
 
-- macOS（Keychain 读写与默认 S/MIME 解密/验签依赖系统自带 `security` 命令）
-- Rust 工具链（edition 2021，离线构建使用仓库内 `Cargo.lock`）
-- `openssl`（合成证书测试需要 OpenSSL >= 3.5 才启用 `-not_before/-not_after` 用例，否则自动跳过）
+- macOS 或 Windows 10/11（macOS 使用系统自带 `security` 命令访问 Keychain；Windows 通过系统证书库 / Credential Manager 原生 API，未配置 pfx 的原生 S/MIME 不依赖 openssl）
+- Rust 工具链（edition 2021，离线构建使用仓库内 `Cargo.lock`）；Windows 需要 MSVC Build Tools（`rusqlite` bundled / `ring` 需要 C 编译器）
+- `openssl`（可选：`pfx_path` 路径、收件人证书元数据解析与测试；合成证书测试需 OpenSSL >= 3.5 才启用部分用例，否则自动跳过）。Windows 使用 Strawberry OpenSSL 等时如遇编译期配置路径错误，设置 `OPENSSL_CONF=NUL`
 
 ## 构建与安装
+
+macOS / Linux：
 
 ```bash
 cargo build --release --offline --locked
@@ -30,6 +32,16 @@ cargo build --release --offline --locked
 ./target/release/eas-cli version
 # 可选：放进 PATH
 install -m 755 target/release/eas-cli ~/.local/bin/eas-cli
+```
+
+Windows（PowerShell）：
+
+```powershell
+cargo build --release --offline --locked
+.\target\release\eas-cli.exe --version
+.\target\release\eas-cli.exe version
+# 可选：复制到 PATH 中的目录（例如 %USERPROFILE%\bin）
+Copy-Item .\target\release\eas-cli.exe "$env:USERPROFILE\bin\eas-cli.exe"
 ```
 
 ## 快速开始
@@ -55,10 +67,14 @@ eas-cli send --to bob@example.com --subject "测试主题" --body "hello from ea
 
 ### 登录与凭据
 
-- 密码默认存入 macOS Keychain（`security add-generic-password -s eas-cli -a <email>`）；也可用环境变量 `EAS_PASSWORD` 临时覆盖（不安全，仅供脚本/测试）。
-- 配置文件默认 `~/.config/eas-cli/config.toml`（权限 0600），可用全局 `--config PATH` 覆盖。
-- 同一账号重复 `login` 会更新密码/服务器并**保留 `device_id`**；换成不同邮箱会替换配置中的账号、生成新的 `device_id`，旧 Keychain 条目保留不动并在 stderr 提示。
+- 密码默认存入系统凭据库：macOS Keychain（`security add-generic-password -s eas-cli -a <email>`）；Windows Credential Manager（通用凭据，TargetName `eas-cli:<email>`，UTF-16 LE blob，当前用户本机持久化）。也可用环境变量 `EAS_PASSWORD` 临时覆盖（不安全，仅供脚本/测试）。
+- 配置文件：macOS/Linux 默认 `~/.config/eas-cli/config.toml`（权限 0600）；Windows 支持两种路径（均可读写）：
+  1. `%APPDATA%\eas-cli\config.toml`（canonical，默认保存位置）
+  2. `%USERPROFILE%\.config\eas-cli\config.toml`（兼容已有配置）
+  解析顺序：`--config PATH` > 存在的 APPDATA 配置 > 存在的 `%USERPROFILE%\.config` 配置 > 默认 APPDATA。两者同时存在时使用 APPDATA 并在 stderr 提示一次。
+- 同一账号重复 `login` 会更新密码/服务器并**保留 `device_id`**；换成不同邮箱会替换配置中的账号、生成新的 `device_id`，旧凭据库条目保留不动并在 stderr 提示。
 - `--server` 必须为裸主机名；`--email` 必须为 `local@domain` 形式；非法输入在联网前报错（退出码 1，stdout 为空）。
+- Windows 的 Credential Manager 与私钥密钥容器需要交互式用户桌面会话；通过 SSH / 服务以网络登录会话运行时，凭据读写可能返回 1312 `ERROR_NO_SUCH_LOGON_SESSION`，证书私钥导入/生成可能返回 `NTE_BAD_KEYSET`/`NTE_PERM`，请在已登录桌面的终端中运行。
 
 ## 命令行示例
 
@@ -132,6 +148,7 @@ cert_thumbprint = "AA:BB:CC:..."       # 可选；Windows 原生证书库多张�
 
 - pfx 密码只经环境变量或 stdin 传给 `openssl` 子进程，不进入命令行参数、配置文件、数据库或日志。
 - `pfx_path` 已配置但对应环境变量未设置时返回明确配置错误（不静默回退系统证书库：macOS 钥匙串 / Windows 证书库）。
+- Windows 不配置 `pfx_path` 时使用当前用户个人证书库 `CurrentUser\My`：将 S/MIME 证书连同私钥导入该库（如 `certutil -user -importpfx identity.pfx`、`certmgr.msc` 或 PowerShell `Import-PfxCertificate`）；程序只读打开证书库，私钥不导出、不落临时 pfx/key 文件。多张可用身份并存时用 `cert_thumbprint` 指定 SHA-1 指纹（大小写与冒号/空格可省略）。
 
 ### 收信（解密 / 验签）
 
@@ -146,7 +163,7 @@ eas-cli smime show 1 --json  # 同样按 seq，--id 可改用本地 id / ServerI
 - Windows 身份选择：`CurrentUser\My` 中有私钥、当前有效、EKU 含 `emailProtection`（或无 EKU）、邮箱匹配的证书；多张取 `NotAfter` 最新，仍不唯一时用 `[smime] cert_thumbprint` 指定。
 - 签名邮件（`smime.p7s` detached）：显示签名者证书摘要与正文；EAS 同步下来的 `Body` 是服务器提取后的文本而非原始签名 MIME 实体，验签通常返回 `verification_failed`，不会冒充 valid。
 - 解密/验签过程中产生的临时文件在 0700 临时目录内、权限 0600，结束后自动清理；解密明文不写入 `message.body_text`。
-- 失败时 `read` 不崩溃：human 输出显示 S/MIME 状态与脱敏错误信息，JSON 的 `smime` 字段包含 `kind`/`status`/`signer`/`body_text`/`warning`/`error`。
+- 失败时 `read` 不崩溃：human 输出显示 S/MIME 状态与脱敏错误信息，JSON 的 `smime` 字段包含 `kind`/`status`/`backend`（`openssl_pfx`/`openssl`/`security_cms`/`windows_store`）/`signer`/`body_text`/`warning`/`error`。
 
 ### 发信（签名 / 加密）
 
@@ -174,9 +191,10 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 
 ## 本地数据
 
-- SQLite：`~/Library/Application Support/eas-cli/eas.db`（`message` / `attachment` / `folder` / `sync_state` / `cert_cache` / `account` 等表）
-- 附件默认目录：`~/Library/Application Support/eas-cli/attachments`
-- 上述路径随 `HOME` 变化；测试/演练可用隔离的 `HOME` + `--config PATH`。
+- 数据目录：macOS/Unix `~/Library/Application Support/eas-cli`（`dirs::data_dir()/eas-cli`）；Windows `%LOCALAPPDATA%\eas-cli`（`dirs::data_local_dir()`，不用 Roaming）。
+- SQLite：`<数据目录>/eas.db`（`message` / `attachment` / `folder` / `sync_state` / `cert_cache` / `account` 等表）。
+- 附件默认目录：`<数据目录>/attachments`。
+- Windows 路径随 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE` 变化；测试/演练可用隔离的 `HOME` 或 Windows 对应环境变量 + `--config PATH`。
 
 ## 输出约定与退出码
 
@@ -191,6 +209,7 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - EAS Body 对加密邮件为空、对签名邮件是提取后的文本，无法离线复现原始签名 MIME 实体，detached 验签可能为 `verification_failed`。
 - `security cms` 访问钥匙串身份可能弹授权框；Windows 原生证书库可能触发智能卡/PIN 提示；自动化场景建议配置 `[smime] pfx_path` + 环境变量密码。
 - Windows 未配置 pfx 的收信解密/验签/签名不依赖 openssl；收件人证书元数据解析（`certs`、`send --encrypt` 的 GAL/缓存校验）仍需要 openssl。
+- Windows 原生 S/MIME 身份需要有效私钥（`CurrentUser\My`），私钥访问可能触发智能卡/PIN 系统提示；非交互网络登录会话下无法导入/使用私钥密钥容器。
 - `cert_cache` 的 `certs` 命令当前仍需能解析凭据/构造 Transport（与其它联网命令一致）；全缓存命中时不会实际发请求。
 - `watch` 在 Ping 遇到 HTTP 5xx 时按非幂等请求失败退出（不会无限重试）；网络错误会指数退避重试（`--once` 不重试）。
 - `watch` 对每个变化的文件夹分别调用一次增量 `sync`（每个文件夹会先做一次 `FolderSync` 刷新文件夹表）。
@@ -200,11 +219,21 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 ## 开发与测试
 
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo build --offline --locked
 cargo test --offline --locked                              # 单元测试 + tests/cli.rs 集成测试
 cargo clippy --offline --locked --all-targets -- -D warnings
 cargo build --release --offline --locked
 ```
+
+Windows（PowerShell）：
+
+```powershell
+$env:OPENSSL_CONF = "NUL"                  # 使用 Strawberry OpenSSL 时避免编译期配置路径错误
+$env:EAS_TEST_WINDOWS_CERT_STORE = "1"     # 可选：启用真实 CurrentUser\My 只读身份查找测试
+cargo test --offline --locked
+```
+
+`EAS_TEST_WINDOWS_CREDENTIALS=1` 可在交互式 Windows 桌面会话中启用 Credential Manager 真实往返测试。CI（`.github/workflows/ci.yml`）在 `macos-latest` 与 `windows-latest` 上运行 fmt、clippy、test 与 release build。
 
 测试全部离线运行：使用 mock transport、临时目录与测试时生成的合成证书/密钥/消息，不含真实凭据、私钥或邮件内容。

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Set OpenSSL config for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: echo "OPENSSL_CONF=NUL" >> $env:GITHUB_ENV
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        env:
+          EAS_TEST_WINDOWS_CERT_STORE: "1"
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --locked --release

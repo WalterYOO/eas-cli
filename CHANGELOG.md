@@ -5,6 +5,24 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- Windows 平台支持（P10）：
+  - `terminal` / `secure_fs` 分平台实现，Windows 支持控制台隐藏输入、Ctrl-C 退出码 130、临时文件/目录当前用户权限与重命名替换；附件文件名统一应用 Windows 非法字符、保留设备名、结尾点/空格与大小写不敏感冲突规则，并拒绝 reparse point/junction 附件目录。
+  - 配置路径双支持：`%APPDATA%\eas-cli\config.toml`（canonical）与 `%USERPROFILE%\.config\eas-cli\config.toml`（兼容），`--config` 始终优先；两者并存时选 APPDATA 并向 stderr 提示一次。Windows 数据目录改为 `%LOCALAPPDATA%\eas-cli`。
+  - 凭据库支持 Windows Credential Manager（`CredWriteW`/`CredReadW`，通用凭据 `TargetName = eas-cli:<email>`，UTF-16 LE blob）；`EAS_PASSWORD` 覆盖逻辑不变。
+  - Windows 原生证书库 S/MIME（`src/smime_windows.rs`）：未配置 `pfx_path`/`--pfx` 时走 `CurrentUser\My` 只读身份选择（私钥、有效期、EKU、邮箱匹配，多张取最新 `NotAfter`），支持 `[smime] cert_thumbprint` 消歧；`CryptDecryptMessage` 解密、`CryptVerifyMessageSignature`/`CryptVerifyDetachedMessageSignature` 验签与 `ca_file` 证书链校验、`CryptSignMessage`（SHA-256 opaque）签名、`CryptEncryptMessage`（AES-128-CBC）加密；私钥不导出、不落临时文件。配置 `pfx_path` 时仍走 openssl。
+  - S/MIME JSON 结果新增可选 `backend` 字段（`openssl_pfx` / `openssl` / `security_cms` / `windows_store`）；Windows 错误/帮助文案平台化。
+  - `.github/workflows/ci.yml` 增加 `macos-latest` / `windows-latest` 矩阵（fmt、clippy、test、release build）。
+
+### 验证
+
+- 2026-12-22 macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 489 + CLI 11）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
+- 2026-12-22 4090-1win（Windows 11 Pro，Rust 1.98.1 MSVC）：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 492 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿；运行时验证原生 AES-CBC 加密、attached/detached 验签、`ca_file` 链校验、`CurrentUser\My` 只读查找错误路径（测试临时合成证书，无证书/私钥入库）。
+- 限制：4090-1win 仅有 SSH 网络登录会话，Credential Manager 写入/读回返回 1312 `ERROR_NO_SUCH_LOGON_SESSION`，私钥密钥容器创建被拒（`NTE_BAD_KEYSET`/`NTE_PERM`），因此真实联网 `login`/`folders`/`sync`/`send` 与 Windows 原生 `sign`/`decrypt` 真实邮件端到端联调待在交互式桌面会话复验；CI workflow 已添加但尚未 push 运行。
+
 ## [0.1.1] - 2026-12-22
 
 ### 新增

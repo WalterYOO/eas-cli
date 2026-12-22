@@ -540,7 +540,7 @@ window_size  = 25
 max_pages    = 40
 
 [smime]                 # 可选；整段缺失时使用默认值（macOS 钥匙串 security cms / Windows 原生证书库）
-pfx_path         = "/path/to/signer.pfx"  # 设置后优先 openssl 本地解密/验签（不弹钥匙串）
+pfx_path         = "/path/to/signer.pfx"  # 设置后优先 openssl 本地解密/验签（不弹钥匙串/证书库提示）
 pfx_password_env = "EAS_PFX_PASSWORD"     # p12 密码从该环境变量读取，绝不入 config/DB/日志
 ca_file          = "/path/to/chain.pem"   # 可选；未设置时验签用 -noverify 并标注未校验证书链
 default_mode     = "sign_encrypt"         # 可选：plain | sign | encrypt | sign_encrypt（CLI --sign/--encrypt 覆盖）
@@ -564,7 +564,7 @@ eas-cli [--config PATH] [--json] <command> [args]
 
 认证/配置
   login --email E --server HOST [--password-stdin] [--json]
-                             校验/归一化参数，验证凭据（FolderSync）并写 Keychain + config（0600）；
+                             校验/归一化参数，验证凭据（FolderSync）并写系统凭据库 + config（0600）；
                              同账号重复登录保留 device_id；交互式 TTY 不回显
   whoami                     显示当前账号 / 服务器 / device_id（不联网）
 
@@ -608,7 +608,7 @@ eas-cli [--config PATH] [--json] <command> [args]
 
 S/MIME（P8）
   smime show <TARGET> [-f FOLDER] [--id] [--json]
-                             解密/验签后显示（钥匙串身份或 [smime] pfx_path + 环境变量密码）
+                             解密/验签后显示（macOS 钥匙串 / Windows 证书库身份，或 [smime] pfx_path + 环境变量密码）
 ```
 
 设计约定：
@@ -641,7 +641,7 @@ S/MIME（P8）
   - 如需更可控，再换 `Security.framework`（`objc2-security` / `security-framework` CMSDecoder）
 - **验证样例**：spike 里 `sync_items` 的 `1:1:1tbiEXAMPLEID`（Subject 业务创新部…）附件 `smime.p7m`（FileReference `1:1tbiEXAMPLEID:1`，39498 bytes）
 - **钥匙串**：`security find-identity -v -p smime` 已有 2 个有效身份
-- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/signer/body_text/warning/error`）。签名邮件 detached `smime.p7s`：EAS 的 `Body` 是提取后的纯文本，不等于原始签名 MIME 实体，验签通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。
+- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/backend/signer/body_text/warning/error`）。签名邮件 detached `smime.p7s`：EAS 的 `Body` 是提取后的纯文本，不等于原始签名 MIME 实体，验签通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。
 - **真实钥匙串联调（2026-12-22 已完成）**：正常 HOME 且用户授权钥匙串时，`security cms -D` 成功解密真实 `smime.p7m`；`read`/`smime show` 对抽查的 7 封真实加密邮件均 exit 0，内层 signedData 得到 `decrypted_and_verified` 并提取签名者摘要；普通加密 MIME 得到 `decrypted`。最大件（13.5MB）约 17.9s 完成。联调中发现并修复无 `ca_file` 时 warning 重复拼接问题（`InspectedPayload.warning` 只保留 payload 解析级 warning，验签 warning 仅由 `verify.warning` 持有，`9d686e5`）。
 
 ### 8.2 发信：签名 + 加密 —— 收件人公钥从哪来
@@ -759,12 +759,9 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | `security cms -S` / `openssl cms -encrypt` 组合的互操作性（算法、编码） | 对方客户端解不开 | 已实测（2026-12-22）：真实公司 pfx 经 eas-cli `send --sign --encrypt` 自发自收，回取附件经钥匙串解密+内层验签得 `decrypted_and_verified`，临时 `ca_file` 验证 EXAMPLE-CA 链通过；Apple Mail/对方客户端实际打开未单独执行 |
 | EAS 12.0 是 2007 年代协议，某些服务器行为不标准（例如 `MoreAvailable`、空响应） | 兼容性 | spike 抓包作回归夹具；改动前后跑 decode 测试 |
 | 文件夹 server_id 可能变化（如服务器重建） | 本地 folder 映射错 | `sync --folders` 刷新；按 name 可查 |
-| Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | 薄封装 + trait mock 单测；4090-1win 上做真实邮件加密/解密/签名/验签联调；失败回退 `pfx_path` + openssl |
-| Windows 证书库多身份 / 无身份 / 智能卡 PIN 弹窗 | 选错身份或挂起 | 按邮箱 + 有效期选最新；新增 `cert_thumbprint` 消歧；文档说明超时与前端提示 |
-| Windows 无 `openssl`（pfx 路径与部分验证依赖） | 工具链不完整 | 原生证书库作为默认后端，不依赖 openssl；pfx 路径明确报错提示需安装 openssl |
-| Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | 薄封装 + trait mock 单测；4090-1win 上做真实邮件加密/解密/签名/验签联调；失败回退 `pfx_path` + openssl |
-| Windows 证书库多身份 / 无身份 / 智能卡 PIN 弹窗 | 选错身份或挂起 | 按邮箱 + 有效期选最新；新增 `cert_thumbprint` 消歧；文档说明超时与前端提示 |
-| Windows 无 `openssl`（pfx 路径与部分验证依赖） | 工具链不完整 | 原生证书库作为默认后端，不依赖 openssl；pfx 路径明确报错提示需安装 openssl |
+| Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | **已实现并部分真机验证（2026-12-22）**：4090-1win 验证原生 AES-128-CBC 加密、attached/detached 验签、`ca_file` 链校验与错误路径；私钥导入后的真实邮件签名/解密端到端联调待交互式桌面会话复验；失败可回退 `pfx_path` + openssl |
+| Windows 证书库多身份 / 无身份 / 智能卡 PIN 弹窗 / 非交互会话 | 选错身份、挂起或无法访问私钥 | 按邮箱 + 有效期选最新；`[smime] cert_thumbprint` 消歧；文档说明交互式桌面会话要求与智能卡/PIN 提示 |
+| Windows 无 `openssl`（pfx 路径与部分验证依赖） | 工具链不完整 | 原生证书库作为默认后端，收信解密/验签与原生签名不依赖 openssl；pfx 路径与收件人证书元数据解析（`openssl x509`）仍需 openssl，错误提示安装 |
 
 ## 11. 参考资料
 
