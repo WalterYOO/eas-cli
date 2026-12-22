@@ -13,11 +13,12 @@ use crate::config::SmimeConfig;
 use crate::eas::item_ops;
 use crate::eas::transport::CommandTransport;
 use crate::error::{Error, Result};
+use crate::service::read::require_message_exact;
 use crate::smime::{
     self, append_warning, CommandRunner, SignerInfo, SmimeKind, SmimeResult, SmimeStatus,
     SmimeVerifyStatus, VerifyOutcome,
 };
-use crate::store::{Store, StoredAttachment, StoredMessage};
+use crate::store::{MessageIdentity, Store, StoredAttachment, StoredMessage};
 
 /// S/MIME 处理结果（明文只在内存中，不落库）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,36 +55,83 @@ struct AttachmentLoad {
     fetched: bool,
 }
 
+fn attachment_identity_error(expected: &MessageIdentity, attachment_id: i64) -> Error {
+    Error::Config(format!(
+        "attachment {attachment_id} in message {} no longer exists or has changed locally; \
+         run `eas-cli sync` and retry",
+        expected.message_id
+    ))
+}
+
+fn require_attachment_exact(
+    store: &Store,
+    expected: &MessageIdentity,
+    attachment: &StoredAttachment,
+) -> Result<(StoredMessage, StoredAttachment)> {
+    let message = require_message_exact(store, expected)?;
+    let current = message
+        .attachments
+        .iter()
+        .find(|candidate| {
+            candidate.id == attachment.id && candidate.file_reference == attachment.file_reference
+        })
+        .cloned()
+        .ok_or_else(|| attachment_identity_error(expected, attachment.id))?;
+    Ok((message, current))
+}
+
 fn load_attachment_bytes(
+    store: &Store,
+    expected: &MessageIdentity,
     transport: &dyn CommandTransport,
     message: &StoredMessage,
     attachment: &StoredAttachment,
-) -> AttachmentLoad {
-    if let Some(bytes) = attachment_local_bytes(attachment) {
-        return AttachmentLoad {
-            bytes: Ok(bytes),
-            fetched: false,
-        };
+) -> Result<AttachmentLoad> {
+    let (_, current) = require_attachment_exact(store, expected, attachment)?;
+    if current.local_path != attachment.local_path {
+        return Err(attachment_identity_error(expected, attachment.id));
     }
-    let request = match item_ops::build_fetch_attachment_request(&attachment.file_reference) {
+    if let Some(local_path) = current.local_path.as_deref() {
+        if let Some(bytes) = attachment_local_bytes(&current) {
+            // 读取本地文件后再确认消息身份与附件的 local_path 未被并发改写/复用。
+            let (_, after) = require_attachment_exact(store, expected, attachment)?;
+            if after.local_path.as_deref() != Some(local_path) {
+                return Err(attachment_identity_error(expected, attachment.id));
+            }
+            return Ok(AttachmentLoad {
+                bytes: Ok(bytes),
+                fetched: false,
+            });
+        }
+    }
+    // 发起 Fetch 前确认精确身份与附件仍归属于该消息。
+    let (_, before_fetch) = require_attachment_exact(store, expected, attachment)?;
+    if before_fetch.local_path != attachment.local_path {
+        return Err(attachment_identity_error(expected, attachment.id));
+    }
+    let request = match item_ops::build_fetch_attachment_request(&before_fetch.file_reference) {
         Ok(request) => request,
         Err(err) => {
-            return AttachmentLoad {
+            return Ok(AttachmentLoad {
                 bytes: Err(err),
                 fetched: false,
-            }
+            })
         }
     };
-    let response = match transport.post("ItemOperations", &request, true) {
+    let response = transport.post("ItemOperations", &request, true);
+    // Fetch 返回后（包括网络错误）再次复查完整身份；消息被删除或 id 被复用时
+    // 必须返回身份错误，不能继续解密/验签或输出旧消息结果。
+    let _ = require_attachment_exact(store, expected, attachment)?;
+    let response = match response {
         Ok(response) => response,
         Err(err) => {
-            return AttachmentLoad {
+            return Ok(AttachmentLoad {
                 bytes: Err(Error::Protocol(format!(
                     "failed to fetch S/MIME attachment for message {}: {err}",
                     message.server_id
                 ))),
                 fetched: true,
-            }
+            })
         }
     };
     let bytes = item_ops::parse_fetch_attachment_response(&response).map_err(|err| {
@@ -92,10 +140,10 @@ fn load_attachment_bytes(
             message.server_id
         ))
     });
-    AttachmentLoad {
+    Ok(AttachmentLoad {
         bytes,
         fetched: true,
-    }
+    })
 }
 
 fn body_candidates(body_text: Option<&str>) -> Vec<Vec<u8>> {
@@ -126,25 +174,39 @@ fn combine_warning(existing: Option<String>, verification: &VerifyOutcome) -> Op
 
 /// 处理一条已知为 S/MIME 的消息：解密（`smime.p7m`）或验签（`smime.p7s`）。
 ///
-/// - `store` 仅用于保持调用签名一致；**不会**写入或修改 DB（测试断言 DB 未被改写）。
-/// - 解密/验签失败不返回 `Err`（除消息不是 S/MIME），而是返回带 `error`/`warning` 的
-///   [`SmimeOutcome`]，便于 `read` 降级展示原有提示。
+/// - `store` 用于按 `expected` 的完整本地身份复查消息与附件；**不会**写入或修改 DB
+///   （测试断言 DB 未被改写）。
+/// - 消息/附件身份在 Fetch 或本地读取前后失效时返回 `Err(Error::Config)`；
+///   其余解密/验签失败仍降级为带 `error`/`warning` 的 [`SmimeOutcome`]。
 pub fn decrypt_message(
-    _store: &Store,
+    store: &Store,
+    expected: &MessageIdentity,
     transport: &dyn CommandTransport,
     message: &StoredMessage,
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
 ) -> Result<SmimeOutcome> {
-    let Some(kind) = smime::detect_smime(message) else {
+    if message.id != expected.message_id
+        || message.folder_id != expected.folder_id
+        || message.server_id != expected.server_id
+    {
+        return Err(Error::Config(format!(
+            "message {} no longer exists or has changed locally; run `eas-cli sync` and retry",
+            expected.message_id
+        )));
+    }
+    let current = require_message_exact(store, expected)?;
+    let Some(kind) = smime::detect_smime(&current) else {
         return Err(Error::InvalidInput(format!(
             "message {} ({}) is not an S/MIME message",
-            message.id, message.server_id
+            current.id, current.server_id
         )));
     };
     match kind {
-        SmimeKind::Encrypted => Ok(handle_encrypted(transport, message, config, runner)),
-        SmimeKind::Signed => Ok(handle_signed(transport, message, config, runner)),
+        SmimeKind::Encrypted => {
+            handle_encrypted(store, expected, transport, &current, config, runner)
+        }
+        SmimeKind::Signed => handle_signed(store, expected, transport, &current, config, runner),
     }
 }
 
@@ -180,35 +242,41 @@ fn missing_attachment_outcome(
 }
 
 fn handle_encrypted(
+    store: &Store,
+    expected: &MessageIdentity,
     transport: &dyn CommandTransport,
     message: &StoredMessage,
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
-) -> SmimeOutcome {
+) -> Result<SmimeOutcome> {
     let Some(attachment) = smime::find_smime_attachment(message, SmimeKind::Encrypted) else {
-        return missing_attachment_outcome(SmimeKind::Encrypted, message, false);
+        return Ok(missing_attachment_outcome(
+            SmimeKind::Encrypted,
+            message,
+            false,
+        ));
     };
-    let load = load_attachment_bytes(transport, message, attachment);
+    let load = load_attachment_bytes(store, expected, transport, message, attachment)?;
     let fetched = load.fetched;
     let bytes = match load.bytes {
         Ok(bytes) => bytes,
         Err(err) => {
-            return SmimeOutcome {
+            return Ok(SmimeOutcome {
                 result: SmimeResult::error_result(SmimeKind::Encrypted, err.to_string()),
                 fetched,
-            }
+            })
         }
     };
     let decrypted = match smime::decrypt_p7m_bytes(&bytes, config, runner) {
         Ok(decrypted) => decrypted,
         Err(err) => {
-            return SmimeOutcome {
+            return Ok(SmimeOutcome {
                 result: SmimeResult::error_result(
                     SmimeKind::Encrypted,
                     format!("failed to decrypt S/MIME message: {err}"),
                 ),
                 fetched,
-            }
+            })
         }
     };
     let inspected = smime::inspect_decrypted_payload(&decrypted.bytes, config, runner);
@@ -251,7 +319,7 @@ fn handle_encrypted(
             }
         }
     };
-    SmimeOutcome {
+    Ok(SmimeOutcome {
         result: SmimeResult {
             kind: SmimeKind::Encrypted,
             status,
@@ -263,24 +331,30 @@ fn handle_encrypted(
             body_authoritative: inspected.body_authoritative,
         },
         fetched,
-    }
+    })
 }
 
 fn handle_signed(
+    store: &Store,
+    expected: &MessageIdentity,
     transport: &dyn CommandTransport,
     message: &StoredMessage,
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
-) -> SmimeOutcome {
+) -> Result<SmimeOutcome> {
     let Some(attachment) = smime::find_smime_attachment(message, SmimeKind::Signed) else {
-        return missing_attachment_outcome(SmimeKind::Signed, message, false);
+        return Ok(missing_attachment_outcome(
+            SmimeKind::Signed,
+            message,
+            false,
+        ));
     };
-    let load = load_attachment_bytes(transport, message, attachment);
+    let load = load_attachment_bytes(store, expected, transport, message, attachment)?;
     let fetched = load.fetched;
     let bytes = match load.bytes {
         Ok(bytes) => bytes,
         Err(err) => {
-            return SmimeOutcome {
+            return Ok(SmimeOutcome {
                 result: SmimeResult {
                     kind: SmimeKind::Signed,
                     status: SmimeStatus::Unverified,
@@ -292,7 +366,7 @@ fn handle_signed(
                     body_authoritative: false,
                 },
                 fetched,
-            }
+            })
         }
     };
     let candidates = body_candidates(message.body_text.as_deref());
@@ -329,7 +403,7 @@ fn handle_signed(
         (Some(parse), None) => Some(parse),
         (None, verify_warning) => verify_warning,
     };
-    SmimeOutcome {
+    Ok(SmimeOutcome {
         result: SmimeResult {
             kind: SmimeKind::Signed,
             status,
@@ -341,7 +415,7 @@ fn handle_signed(
             body_authoritative,
         },
         fetched,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -393,6 +467,21 @@ mod tests {
                 Some(MockReply::Err(message)) => Err(Error::Network(message)),
                 None => Err(Error::Network("no reply configured".to_string())),
             }
+        }
+    }
+
+    struct MutatingTransport<'a> {
+        store: &'a Store,
+        reply: Vec<u8>,
+        after_post: Box<dyn Fn(&Store)>,
+        posts: RefCell<usize>,
+    }
+
+    impl CommandTransport for MutatingTransport<'_> {
+        fn post(&self, _cmd: &str, _body: &[u8], _idempotent: bool) -> Result<Vec<u8>> {
+            *self.posts.borrow_mut() += 1;
+            (self.after_post)(self.store);
+            Ok(self.reply.clone())
         }
     }
 
@@ -511,6 +600,27 @@ mod tests {
         (db, store, folders[0].id)
     }
 
+    fn identity_for_message(store: &Store, message_id: i64) -> MessageIdentity {
+        let message = store.get_message(message_id).unwrap().unwrap();
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        MessageIdentity::new(folder.account_id, &message)
+    }
+
+    fn mark_attachment_local(store: &Store, message_id: i64, local_path: &str) {
+        let message = store.get_message(message_id).unwrap().unwrap();
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        let identity = crate::store::MessageIdentity::new(folder.account_id, &message);
+        let attachment = &message.attachments[0];
+        assert!(store
+            .update_attachment_local_path(
+                &identity,
+                attachment.id,
+                &attachment.file_reference,
+                local_path,
+            )
+            .unwrap());
+    }
+
     fn insert_message(
         store: &Store,
         folder_id: i64,
@@ -545,6 +655,29 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    fn setup_second_account(store: &Store) -> i64 {
+        let account_id = store
+            .upsert_account(
+                "bob@example.com",
+                "mail.example.com",
+                "eascli-87654321",
+                "eascli",
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        folders[0].id
     }
 
     fn attachment(display_name: &str, file_reference: &str, size: Option<u32>) -> NewAttachment {
@@ -643,9 +776,7 @@ mod tests {
         let mut message = store.get_message(id).unwrap().unwrap();
         message.attachments[0].local_path = Some(p7m_path.to_string_lossy().into_owned());
         // 把 local_path 记入 DB 以验证不会被改变。
-        store
-            .update_attachment_local_path(message.attachments[0].id, &p7m_path.to_string_lossy())
-            .unwrap();
+        mark_attachment_local(&store, id, &p7m_path.to_string_lossy());
         let message = store.get_message(id).unwrap().unwrap();
         let before = message.clone();
 
@@ -662,8 +793,15 @@ mod tests {
             pfx_password_env: Some("EAS_TEST_PFX_PW_SERVICE_LOCAL".to_string()),
             ..config
         };
-        let outcome = decrypt_message(&store, &transport, &message, &config_with_env, &runner)
-            .expect("decrypt");
+        let outcome = decrypt_message(
+            &store,
+            &identity_for_message(&store, id),
+            &transport,
+            &message,
+            &config_with_env,
+            &runner,
+        )
+        .expect("decrypt");
         std::env::remove_var("EAS_TEST_PFX_PW_SERVICE_LOCAL");
 
         assert!(!outcome.fetched);
@@ -737,8 +875,15 @@ mod tests {
         let transport = MockTransport::new(vec![MockReply::Ok(fetch_attachment_response(
             b"fetched-p7m-der",
         ))]);
-        let outcome = decrypt_message(&store, &transport, &message, &config, &runner)
-            .expect("decrypt fetched");
+        let outcome = decrypt_message(
+            &store,
+            &identity_for_message(&store, id),
+            &transport,
+            &message,
+            &config,
+            &runner,
+        )
+        .expect("decrypt fetched");
         std::env::remove_var("EAS_TEST_PFX_PW_FETCH");
 
         assert!(outcome.fetched);
@@ -775,6 +920,7 @@ mod tests {
         let runner = MockRunner::new(|_, _| Err(Error::Protocol("should not run".to_string())));
         let outcome = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &SmimeConfig::default(),
@@ -813,6 +959,7 @@ mod tests {
         let runner = MockRunner::new(|_, _| Err(Error::Protocol("should not run".to_string())));
         let outcome = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &SmimeConfig::default(),
@@ -849,6 +996,7 @@ mod tests {
         let runner = MockRunner::new(|_, _| Err(Error::Protocol("should not run".to_string())));
         let outcome = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &SmimeConfig::default(),
@@ -883,6 +1031,7 @@ mod tests {
         let runner = MockRunner::new(|_, _| Err(Error::Protocol("should not run".to_string())));
         let outcome = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &SmimeConfig::default(),
@@ -908,6 +1057,7 @@ mod tests {
         let runner = MockRunner::new(|_, _| Ok(CommandOutput::success(Vec::new())));
         let err = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &SmimeConfig::default(),
@@ -929,12 +1079,7 @@ mod tests {
             vec![attachment("smime.p7m", "ref-p7m", Some(9))],
         );
         // 本地路径指向不存在的文件。
-        store
-            .update_attachment_local_path(
-                store.get_message(id).unwrap().unwrap().attachments[0].id,
-                "/nonexistent/eas-cli/smime.p7m",
-            )
-            .unwrap();
+        mark_attachment_local(&store, id, "/nonexistent/eas-cli/smime.p7m");
         let message = store.get_message(id).unwrap().unwrap();
         assert!(!has_local_smime_attachment(&message));
         let pfx_dir = TempDb::new("stale_pfx");
@@ -952,8 +1097,15 @@ mod tests {
         let transport =
             MockTransport::new(vec![MockReply::Ok(fetch_attachment_response(b"stale-p7m"))]);
         let runner = success_runner(b"plain stale".to_vec());
-        let outcome = decrypt_message(&store, &transport, &message, &config, &runner)
-            .expect("decrypt fallback");
+        let outcome = decrypt_message(
+            &store,
+            &identity_for_message(&store, id),
+            &transport,
+            &message,
+            &config,
+            &runner,
+        )
+        .expect("decrypt fallback");
         std::env::remove_var("EAS_TEST_PFX_PW_STALE");
         assert!(outcome.fetched);
         assert_eq!(outcome.result.body_text.as_deref(), Some("plain stale"));
@@ -972,12 +1124,7 @@ mod tests {
             None,
             vec![attachment("smime.p7s", "ref-p7s", Some(12))],
         );
-        store
-            .update_attachment_local_path(
-                store.get_message(id).unwrap().unwrap().attachments[0].id,
-                &p7s_path.to_string_lossy(),
-            )
-            .unwrap();
+        mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
         let message = store.get_message(id).unwrap().unwrap();
         let before = message.clone();
         let seen_content: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
@@ -995,6 +1142,7 @@ mod tests {
         let transport = MockTransport::new(vec![]);
         let outcome = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &openssl_verify_config(),
@@ -1035,12 +1183,7 @@ mod tests {
             Some("signed"),
             vec![attachment("smime.p7s", "ref-p7s", Some(p7s.len() as u32))],
         );
-        store
-            .update_attachment_local_path(
-                store.get_message(id).unwrap().unwrap().attachments[0].id,
-                &p7s_path.to_string_lossy(),
-            )
-            .unwrap();
+        mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
         let message = store.get_message(id).unwrap().unwrap();
         let runner = MockRunner::new(|_program, args| {
             if args.first().map(String::as_str) == Some("pkcs7") {
@@ -1054,6 +1197,7 @@ mod tests {
         let transport = MockTransport::new(vec![]);
         let outcome = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &openssl_verify_config(),
@@ -1091,12 +1235,7 @@ mod tests {
             Some("signed"),
             vec![attachment("smime.p7s", "ref-p7s", Some(p7s.len() as u32))],
         );
-        store
-            .update_attachment_local_path(
-                store.get_message(id).unwrap().unwrap().attachments[0].id,
-                &p7s_path.to_string_lossy(),
-            )
-            .unwrap();
+        mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
         let message = store.get_message(id).unwrap().unwrap();
         let runner = MockRunner::new(|_program, args| {
             if args.first().map(String::as_str) == Some("pkcs7") {
@@ -1111,6 +1250,7 @@ mod tests {
         let transport = MockTransport::new(vec![]);
         let outcome = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &openssl_verify_config(),
@@ -1149,12 +1289,7 @@ mod tests {
                 Some("signed"),
                 vec![attachment("smime.p7s", "ref-p7s", Some(p7s.len() as u32))],
             );
-            store
-                .update_attachment_local_path(
-                    store.get_message(id).unwrap().unwrap().attachments[0].id,
-                    &p7s_path.to_string_lossy(),
-                )
-                .unwrap();
+            mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
             let message = store.get_message(id).unwrap().unwrap();
             let runner = MockRunner::new(move |_program, args| {
                 if args.first().map(String::as_str) == Some("pkcs7") {
@@ -1169,6 +1304,7 @@ mod tests {
             let transport = MockTransport::new(vec![]);
             let outcome = decrypt_message(
                 &store,
+                &identity_for_message(&store, id),
                 &transport,
                 &message,
                 &openssl_verify_config(),
@@ -1194,12 +1330,7 @@ mod tests {
             Some("signed"),
             vec![attachment("smime.p7s", "ref-p7s", Some(12))],
         );
-        store
-            .update_attachment_local_path(
-                store.get_message(id).unwrap().unwrap().attachments[0].id,
-                &p7s_path.to_string_lossy(),
-            )
-            .unwrap();
+        mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
         let message = store.get_message(id).unwrap().unwrap();
         let runner = MockRunner::new(|_program, args| {
             assert_eq!(args.first().map(String::as_str), Some("pkcs7"));
@@ -1210,6 +1341,7 @@ mod tests {
         let transport = MockTransport::new(vec![]);
         let outcome = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &openssl_verify_config(),
@@ -1242,12 +1374,7 @@ mod tests {
             Some("signed"),
             vec![attachment("smime.p7s", "ref-p7s", Some(12))],
         );
-        store
-            .update_attachment_local_path(
-                store.get_message(id).unwrap().unwrap().attachments[0].id,
-                &p7s_path.to_string_lossy(),
-            )
-            .unwrap();
+        mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
         let message = store.get_message(id).unwrap().unwrap();
         let runner = MockRunner::new(|_program, args| {
             if args.first().map(String::as_str) == Some("pkcs7") {
@@ -1260,6 +1387,7 @@ mod tests {
         let transport = MockTransport::new(vec![]);
         let outcome = decrypt_message(
             &store,
+            &identity_for_message(&store, id),
             &transport,
             &message,
             &SmimeConfig::default(),
@@ -1284,12 +1412,7 @@ mod tests {
             None,
             vec![attachment("smime.p7m", "ref-p7m", Some(3))],
         );
-        store
-            .update_attachment_local_path(
-                store.get_message(id).unwrap().unwrap().attachments[0].id,
-                &p7m_path.to_string_lossy(),
-            )
-            .unwrap();
+        mark_attachment_local(&store, id, &p7m_path.to_string_lossy());
         let message = store.get_message(id).unwrap().unwrap();
         let pfx_dir = TempDb::new("enc_signed_pfx");
         let pfx = pfx_dir.dir.join("id.p12");
@@ -1332,8 +1455,15 @@ mod tests {
             Ok(CommandOutput::success(Vec::new()))
         });
         let transport = MockTransport::new(vec![]);
-        let outcome = decrypt_message(&store, &transport, &message, &config, &runner)
-            .expect("decrypt signed inner");
+        let outcome = decrypt_message(
+            &store,
+            &identity_for_message(&store, id),
+            &transport,
+            &message,
+            &config,
+            &runner,
+        )
+        .expect("decrypt signed inner");
         std::env::remove_var("EAS_TEST_PFX_PW_ENC_SIGNED");
         assert_eq!(outcome.result.kind, SmimeKind::Encrypted);
         assert_eq!(outcome.result.status, SmimeStatus::DecryptedAndVerified);
@@ -1361,12 +1491,7 @@ mod tests {
             None,
             vec![attachment("smime.p7m", "ref-p7m", Some(3))],
         );
-        store
-            .update_attachment_local_path(
-                store.get_message(id).unwrap().unwrap().attachments[0].id,
-                &p7m_path.to_string_lossy(),
-            )
-            .unwrap();
+        mark_attachment_local(&store, id, &p7m_path.to_string_lossy());
         let message = store.get_message(id).unwrap().unwrap();
         let pfx_dir = TempDb::new("enc_signed_warning_pfx");
         let pfx = pfx_dir.dir.join("id.p12");
@@ -1409,8 +1534,15 @@ mod tests {
             Ok(CommandOutput::success(Vec::new()))
         });
         let transport = MockTransport::new(vec![]);
-        let outcome = decrypt_message(&store, &transport, &message, &config, &runner)
-            .expect("decrypt signed inner");
+        let outcome = decrypt_message(
+            &store,
+            &identity_for_message(&store, id),
+            &transport,
+            &message,
+            &config,
+            &runner,
+        )
+        .expect("decrypt signed inner");
         std::env::remove_var("EAS_TEST_PFX_PW_ENC_SIGNED_WARNING");
         assert_eq!(outcome.result.kind, SmimeKind::Encrypted);
         assert_eq!(outcome.result.status, SmimeStatus::DecryptedAndVerified);
@@ -1467,13 +1599,9 @@ mod tests {
                 Some("encrypted"),
                 vec![attachment("smime.p7m", "ref-p7m", Some(3))],
             );
-            store
-                .update_attachment_local_path(
-                    store.get_message(id).unwrap().unwrap().attachments[0].id,
-                    &p7m_path.to_string_lossy(),
-                )
-                .unwrap();
+            mark_attachment_local(&store, id, &p7m_path.to_string_lossy());
             let message = store.get_message(id).unwrap().unwrap();
+            let identity = identity_for_message(&store, id);
             let pfx = db.dir.join("id.p12");
             fs::write(&pfx, b"p12").unwrap();
             let env_name = format!("EAS_TEST_PFX_PW_{}", name.to_ascii_uppercase());
@@ -1506,8 +1634,9 @@ mod tests {
                 Ok(CommandOutput::success(Vec::new()))
             });
             let transport = MockTransport::new(vec![]);
-            let outcome = decrypt_message(&store, &transport, &message, &config, &runner)
-                .expect("decrypt inner opaque");
+            let outcome =
+                decrypt_message(&store, &identity, &transport, &message, &config, &runner)
+                    .expect("decrypt inner opaque");
             std::env::remove_var(&env_name);
             assert_eq!(
                 outcome.result.status,
@@ -1530,5 +1659,230 @@ mod tests {
                 "case={name}"
             );
         }
+    }
+
+    #[test]
+    fn decrypt_message_returns_identity_error_when_message_deleted_during_fetch() {
+        let (_db, store, folder_id) = setup("fetch_identity_deleted");
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:enc-during-fetch",
+            None,
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "ref-p7m", Some(4))],
+        );
+        let message = store.get_message(id).unwrap().unwrap();
+        let identity = identity_for_message(&store, id);
+        let transport = MutatingTransport {
+            store: &store,
+            reply: fetch_attachment_response(b"new-p7m"),
+            after_post: Box::new(move |store: &Store| {
+                store
+                    .apply_sync_page(
+                        folder_id,
+                        None,
+                        &[],
+                        &[],
+                        &["1:enc-during-fetch".to_string()],
+                        "2026-12-20T10:01:00.000Z",
+                    )
+                    .unwrap();
+            }),
+            posts: RefCell::new(0),
+        };
+        let runner = MockRunner::new(|_, _| -> Result<CommandOutput> {
+            panic!("decrypt runner must not run after identity change")
+        });
+        let err = decrypt_message(
+            &store,
+            &identity,
+            &transport,
+            &message,
+            &SmimeConfig::default(),
+            &runner,
+        )
+        .expect_err("deleted message must return identity error");
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("changed locally"), "{text}");
+        assert!(text.contains("sync"), "{text}");
+        assert_eq!(*transport.posts.borrow(), 1);
+        assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn decrypt_message_returns_identity_error_when_id_reused_during_fetch() {
+        // 另一账号复用被删除消息的 SQLite 行 id。
+        let (_db, store, folder_id) = setup("fetch_identity_reused_other");
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:enc-reuse",
+            None,
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "ref-old-p7m", Some(4))],
+        );
+        let message = store.get_message(id).unwrap().unwrap();
+        let identity = identity_for_message(&store, id);
+        let other_folder = setup_second_account(&store);
+        let transport = MutatingTransport {
+            store: &store,
+            reply: fetch_attachment_response(b"new-p7m"),
+            after_post: Box::new(move |store: &Store| {
+                store
+                    .apply_sync_page(
+                        folder_id,
+                        None,
+                        &[],
+                        &[],
+                        &["1:enc-reuse".to_string()],
+                        "2026-12-20T10:01:00.000Z",
+                    )
+                    .unwrap();
+                let reused = store
+                    .upsert_message(
+                        other_folder,
+                        &NewMessage {
+                            server_id: "1:enc-reuse".to_string(),
+                            subject: Some("Sensitive replacement".to_string()),
+                            body_text: Some("NEW SECRET BODY".to_string()),
+                            body_state: "full".to_string(),
+                            has_attachments: true,
+                            smime: Some("encrypted".to_string()),
+                            attachments: vec![attachment("smime.p7m", "ref-new-p7m", Some(4))],
+                            ..NewMessage::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(reused, id, "SQLite should reuse the deleted message id");
+            }),
+            posts: RefCell::new(0),
+        };
+        let runner = MockRunner::new(|_, _| -> Result<CommandOutput> {
+            panic!("decrypt runner must not run after identity change")
+        });
+        let err = decrypt_message(
+            &store,
+            &identity,
+            &transport,
+            &message,
+            &SmimeConfig::default(),
+            &runner,
+        )
+        .expect_err("reused message id must return identity error");
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(!text.contains("NEW SECRET BODY"), "{text}");
+        assert!(!text.contains("Sensitive replacement"), "{text}");
+        assert_eq!(*transport.posts.borrow(), 1);
+        assert!(runner.calls().is_empty());
+
+        // 同一账号内删除后以不同 server_id 复用行 id。
+        let (_db2, store2, folder_id2) = setup("fetch_identity_reused_same");
+        let id2 = insert_message(
+            &store2,
+            folder_id2,
+            "1:enc-reuse-same",
+            None,
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "ref-old-same", Some(4))],
+        );
+        let message2 = store2.get_message(id2).unwrap().unwrap();
+        let identity2 = identity_for_message(&store2, id2);
+        let transport2 = MutatingTransport {
+            store: &store2,
+            reply: fetch_attachment_response(b"new-p7m"),
+            after_post: Box::new(move |store: &Store| {
+                store
+                    .apply_sync_page(
+                        folder_id2,
+                        None,
+                        &[],
+                        &[],
+                        &["1:enc-reuse-same".to_string()],
+                        "2026-12-20T10:01:00.000Z",
+                    )
+                    .unwrap();
+                let reused = store
+                    .upsert_message(
+                        folder_id2,
+                        &NewMessage {
+                            server_id: "1:enc-reuse-other".to_string(),
+                            subject: Some("Sensitive replacement same".to_string()),
+                            body_text: Some("SAME ACCOUNT NEW SECRET".to_string()),
+                            body_state: "full".to_string(),
+                            has_attachments: true,
+                            smime: Some("encrypted".to_string()),
+                            attachments: vec![attachment("smime.p7m", "ref-new-same", Some(4))],
+                            ..NewMessage::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(reused, id2, "SQLite should reuse the deleted message id");
+            }),
+            posts: RefCell::new(0),
+        };
+        let runner2 = MockRunner::new(|_, _| -> Result<CommandOutput> {
+            panic!("decrypt runner must not run after identity change")
+        });
+        let err2 = decrypt_message(
+            &store2,
+            &identity2,
+            &transport2,
+            &message2,
+            &SmimeConfig::default(),
+            &runner2,
+        )
+        .expect_err("reused same-account message id must return identity error");
+        assert!(matches!(err2, Error::Config(_)), "{err2:?}");
+        assert!(!err2.to_string().contains("SAME ACCOUNT NEW SECRET"));
+        assert_eq!(*transport2.posts.borrow(), 1);
+        assert!(runner2.calls().is_empty());
+    }
+
+    #[test]
+    fn decrypt_message_returns_identity_error_for_stale_local_attachment_message() {
+        let (db, store, folder_id) = setup("local_identity_deleted");
+        let p7m_path = db.dir.join("smime.p7m");
+        fs::write(&p7m_path, b"fake-p7m-der").unwrap();
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:enc-local-stale",
+            None,
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "ref-p7m", Some(11))],
+        );
+        mark_attachment_local(&store, id, &p7m_path.to_string_lossy());
+        let message = store.get_message(id).unwrap().unwrap();
+        let identity = identity_for_message(&store, id);
+        store
+            .apply_sync_page(
+                folder_id,
+                None,
+                &[],
+                &[],
+                &["1:enc-local-stale".to_string()],
+                "2026-12-20T10:01:00.000Z",
+            )
+            .unwrap();
+        let transport = MockTransport::new(vec![]);
+        let runner = MockRunner::new(|_, _| -> Result<CommandOutput> {
+            panic!("decrypt runner must not run for stale local attachment")
+        });
+        let err = decrypt_message(
+            &store,
+            &identity,
+            &transport,
+            &message,
+            &SmimeConfig::default(),
+            &runner,
+        )
+        .expect_err("stale local message must return identity error");
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("changed locally"), "{err}");
+        assert!(transport.requests().is_empty());
+        assert!(runner.calls().is_empty());
     }
 }

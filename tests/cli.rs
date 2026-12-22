@@ -120,6 +120,19 @@ fn help_and_version_work_for_all_commands() {
     ] {
         assert!(help.contains(needle), "top-level help missing {needle}");
     }
+    assert!(
+        help.contains("pfx_password_env"),
+        "top-level help must document pfx_password_env: {help}"
+    );
+    assert!(
+        help.contains("--pfx-password-stdin"),
+        "top-level help must document --pfx-password-stdin: {help}"
+    );
+    assert!(!help.contains("pfx_pass_env"), "{help}");
+    assert!(!help.contains("--pfx-pass-stdin"), "{help}");
+    assert!(!help.contains("list/read/show"), "{help}");
+    assert!(!help.contains("server_id 1"), "{help}");
+    assert!(help.contains("`watch` 抑制"), "{help}");
 
     for args in [
         vec!["login", "--help"],
@@ -149,6 +162,15 @@ fn help_and_version_work_for_all_commands() {
         assert!(text.contains("Usage:"), "args={args:?}: {text}");
         assert!(!text.contains("P5 实现"), "stale help: {text}");
     }
+
+    let send_help = run(&["send", "--help"], None, Stdio::null());
+    assert_eq!(send_help.status.code(), Some(0));
+    let send_text = stdout(&send_help);
+    assert!(
+        send_text.contains("--pfx-password-stdin"),
+        "send help must document --pfx-password-stdin: {send_text}"
+    );
+    assert!(!send_text.contains("--pfx-pass-stdin"), "{send_text}");
 
     let version = run(&["--version"], None, Stdio::null());
     assert_eq!(version.status.code(), Some(0));
@@ -622,6 +644,62 @@ fn setup_mail_fixture(tag: &str) -> (TempDir, PathBuf) {
     (tmp, config)
 }
 
+/// 临时 HOME + 两个账号的本地库：当前配置账号 alice（folder 1 / message 1），
+/// 另一账号 bob（folder 2 / message 2；ServerId `1:bob`）。用于验证 `--id` 只解析当前账号。
+fn setup_two_account_fixture(tag: &str) -> (TempDir, PathBuf) {
+    let tmp = TempDir::new(tag);
+    let config = tmp.path().join("config.toml");
+    fs::write(
+        &config,
+        "[account]\nemail = \"alice@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
+    )
+    .unwrap();
+    set_private_config_permissions(&config);
+
+    let data_dir = data_dir(tmp.path());
+    fs::create_dir_all(&data_dir).unwrap();
+    let conn = rusqlite::Connection::open(data_dir.join("eas.db")).unwrap();
+    conn.execute_batch(MAIL_SCHEMA_SQL).unwrap();
+    conn.execute_batch(
+        "INSERT INTO account (id, email, server, device_id, device_type, created_at)
+         VALUES (1, 'alice@example.com', 'mail.example.com', 'eascli-12345678', 'eascli', '2026-12-22T00:00:00Z');
+         INSERT INTO account (id, email, server, device_id, device_type, created_at)
+         VALUES (2, 'bob@example.com', 'mail.example.com', 'eascli-87654321', 'eascli', '2026-12-22T00:00:00Z');
+         INSERT INTO folder (id, account_id, server_id, parent_id, name, type)
+         VALUES (1, 1, '1', '0', '收件箱', 2);
+         INSERT INTO folder (id, account_id, server_id, parent_id, name, type)
+         VALUES (2, 2, '1', '0', '收件箱', 2);",
+    )
+    .unwrap();
+    insert_fixture_message(
+        &conn,
+        1,
+        1,
+        "1:alice",
+        "Alice mail",
+        "Alice <alice@example.com>",
+        Some("2026-12-21T10:00:00Z"),
+        false,
+        "alice body",
+        false,
+        None,
+    );
+    insert_fixture_message(
+        &conn,
+        2,
+        2,
+        "1:bob",
+        "Bob secret mail",
+        "Bob <bob@example.com>",
+        Some("2026-12-21T10:00:00Z"),
+        false,
+        "bob secret body",
+        false,
+        None,
+    );
+    (tmp, config)
+}
+
 /// 临时 HOME + 有效 config + v2 本地库：id1 仅缓存了完整 HTML（body_text=NULL），
 /// id2 为普通纯文本邮件。
 fn setup_html_mail_fixture(tag: &str) -> (TempDir, PathBuf) {
@@ -929,7 +1007,7 @@ fn read_defaults_to_seq_supports_id_folder_latest_and_reports_errors() {
     ));
     assert!(text.contains("Subject: Newest"), "{text}");
 
-    // --id 保持全局解析（忽略 -f）。
+    // --id 在当前账号范围内解析（忽略 -f）。
     let text = assert_ok(&run(
         &["--config", cfg, "read", "-f", "5", "1", "--id"],
         home,
@@ -1017,6 +1095,45 @@ fn read_defaults_to_seq_supports_id_folder_latest_and_reports_errors() {
         );
         assert!(!stderr(&out).is_empty(), "args={args:?}");
     }
+}
+
+#[test]
+fn cli_id_resolution_is_scoped_to_current_account_offline() {
+    let (tmp, config) = setup_two_account_fixture("account-scope");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+
+    let text = assert_ok(&run(
+        &["--config", cfg, "show", "1", "--id"],
+        home,
+        Stdio::null(),
+    ));
+    assert!(text.contains("1:alice"), "{text}");
+
+    // 另一账号的本地 id 在所有 CLI 邮件命令上都按未找到拒绝，不泄露内容。
+    for args in [
+        vec!["--config", cfg, "read", "2", "--id"],
+        vec!["--config", cfg, "show", "2", "--id"],
+        vec!["--config", cfg, "attachments", "2", "--id"],
+        vec!["--config", cfg, "download", "2", "1", "--id"],
+        vec!["--config", cfg, "mark", "2", "--id", "--read"],
+        vec!["--config", cfg, "move", "2", "--id", "收件箱"],
+        vec!["--config", cfg, "delete", "2", "--id"],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        let err = assert_fails_with(&out, "message not found");
+        assert!(!err.contains("1:bob"), "args={args:?} err={err}");
+        assert!(!err.contains("Bob secret mail"), "args={args:?} err={err}");
+    }
+
+    // 另一账号的 ServerId 前缀同样按未找到处理。
+    let out = run(
+        &["--config", cfg, "read", "1:bob", "--id"],
+        home,
+        Stdio::null(),
+    );
+    let err = assert_fails_with(&out, "message not found");
+    assert!(!err.contains("bob secret body"), "err={err}");
 }
 
 #[test]

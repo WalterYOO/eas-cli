@@ -1,15 +1,17 @@
 //! 读信（DESIGN.md §4.4 / §6）：解析 `<id>`，正文不全时 ItemOperations Fetch 全文并落库。
 //!
 //! `<id>` 解析顺序：
-//! 1. 纯数字先按本地 message id 查找（若存在）；
-//! 2. 否则按 ServerId 唯一前缀匹配（全局）；不唯一给出候选列表报错，找不到给出可读错误。
+//! 1. 纯数字先按本地 message id 查找（若存在，且属于当前账号）；
+//! 2. 否则按当前账号文件夹内 ServerId 唯一前缀匹配；不唯一给出候选列表报错，找不到给出可读错误。
 //!
 //! Fetch 失败时不丢本地已有正文：保留原 `body_text` / `body_state`，在结果里返回可读 warning。
 
 use crate::eas::item_ops;
 use crate::eas::transport::CommandTransport;
 use crate::error::{Error, Result};
-use crate::store::{MessageLookup, Store, StoredMessage, BODY_STATE_FULL, BODY_STATE_PARTIAL};
+use crate::store::{
+    MessageIdentity, MessageLookup, Store, StoredMessage, BODY_STATE_FULL, BODY_STATE_PARTIAL,
+};
 
 /// 读信结果。
 #[derive(Debug, Clone)]
@@ -79,14 +81,37 @@ fn body_text_is_empty(message: &StoredMessage) -> bool {
         .is_none_or(|text| text.trim().is_empty())
 }
 
-/// 解析 `<id>`（本地数字 id 优先，其次 ServerId 唯一前缀）。
+/// 解析 `<id>`（本地数字 id 优先，其次 ServerId 唯一前缀；全局范围，仅供测试使用）。
+///
+/// 生产 CLI 路径不得调用它做无账号约束解析。
+#[cfg(test)]
 pub fn resolve_message(store: &Store, query: &str) -> Result<StoredMessage> {
+    resolve_message_with(store, query, |query| store.get_message_by_ref(query))
+}
+
+/// 解析当前账号的 `<id>`：只匹配属于 `account_id` 文件夹的消息（本地数字 id 优先，
+/// 其次当前账号内 ServerId 唯一前缀）；其他账号的消息视为未找到。
+pub fn resolve_message_for_account(
+    store: &Store,
+    account_id: i64,
+    query: &str,
+) -> Result<StoredMessage> {
+    resolve_message_with(store, query, |query| {
+        store.get_message_by_ref_for_account(account_id, query)
+    })
+}
+
+fn resolve_message_with(
+    store: &Store,
+    query: &str,
+    lookup: impl FnOnce(&str) -> Result<MessageLookup>,
+) -> Result<StoredMessage> {
     let query = query.trim();
     if query.is_empty() {
         return Err(Error::Config("message id must not be empty".to_string()));
     }
 
-    match store.get_message_by_ref(query)? {
+    match lookup(query)? {
         MessageLookup::Found(message) => Ok(*message),
         MessageLookup::NotFound => Err(Error::Config(format!(
             "message not found: {query}; run `eas-cli sync` to download messages and `eas-cli list` to see local ids"
@@ -114,12 +139,33 @@ pub fn resolve_message(store: &Store, query: &str) -> Result<StoredMessage> {
     }
 }
 
+/// 按已解析的完整身份复查本地消息；消息消失或 id 被复用/身份变化时明确失败。
+pub fn require_message_exact(store: &Store, expected: &MessageIdentity) -> Result<StoredMessage> {
+    store
+        .get_message_exact(expected)?
+        .ok_or_else(|| message_identity_changed_error(expected))
+}
+
+fn message_identity_changed_error(expected: &MessageIdentity) -> Error {
+    Error::Config(format!(
+        "message {} no longer exists or has changed locally; run `eas-cli sync` and retry",
+        expected.message_id
+    ))
+}
+
 /// CLI 命令解析得到的邮件 target（消息 + 所在文件夹内顺序序号）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTarget {
+    pub account_id: i64,
     pub message: StoredMessage,
     /// 顺序序号（1 = 文件夹内最新）；`--id` 模式按消息所在文件夹计算。
     pub seq: Option<u32>,
+}
+
+impl ResolvedTarget {
+    pub fn identity(&self) -> MessageIdentity {
+        MessageIdentity::new(self.account_id, &self.message)
+    }
 }
 
 /// 解析默认的顺序序号 target：1-based 正整数，0/负数/越界/非数字均报错。
@@ -162,7 +208,7 @@ pub fn parse_seq_target(raw: &str) -> Result<u32> {
 }
 
 /// 按 CLI 约定解析邮件 target：默认按文件夹内顺序序号（`folder_ref` 省略为收件箱）；
-/// `by_id = true` 时走原有本地 message id / ServerId 唯一前缀全局解析（忽略 `folder_ref`）。
+/// `by_id = true` 时在当前账号范围内按本地 message id / ServerId 唯一前缀解析（忽略 `folder_ref`）。
 pub fn resolve_cli_target(
     store: &Store,
     account_id: i64,
@@ -171,9 +217,13 @@ pub fn resolve_cli_target(
     by_id: bool,
 ) -> Result<ResolvedTarget> {
     if by_id {
-        let message = resolve_message(store, target)?;
+        let message = resolve_message_for_account(store, account_id, target)?;
         let seq = store.message_seq(message.folder_id, message.id)?;
-        return Ok(ResolvedTarget { message, seq });
+        return Ok(ResolvedTarget {
+            account_id,
+            message,
+            seq,
+        });
     }
     let seq = parse_seq_target(target)?;
     let folder = crate::service::sync::resolve_folder(store, account_id, folder_ref)?;
@@ -188,6 +238,7 @@ pub fn resolve_cli_target(
         }
     };
     Ok(ResolvedTarget {
+        account_id,
         message,
         seq: Some(seq),
     })
@@ -217,6 +268,7 @@ pub fn resolve_latest_target(
         ))
     })?;
     Ok(ResolvedTarget {
+        account_id,
         message,
         seq: Some(seq),
     })
@@ -233,17 +285,21 @@ pub fn resolve_latest_target(
 /// - 已知 S/MIME 加密邮件的自动 Fetch 不请求服务器，保留 `smime_hint`。
 pub fn ensure_full_body(
     store: &Store,
+    expected: &MessageIdentity,
     transport: &dyn CommandTransport,
     message: &mut StoredMessage,
     force_fetch: bool,
 ) -> Result<FetchOutcome> {
     if !needs_fetch(message, force_fetch) {
+        require_message_exact(store, expected)?;
         return Ok(FetchOutcome {
             fetched: false,
             truncated: false,
             warning: None,
         });
     }
+
+    require_message_exact(store, expected)?;
 
     let encrypted = is_smime_encrypted(message);
     if encrypted && !force_fetch {
@@ -270,6 +326,9 @@ pub fn ensure_full_body(
         .post("ItemOperations", &request, true)
         .and_then(|bytes| item_ops::parse_fetch_body_response(&bytes));
 
+    // Fetch 期间原消息可能被删除或 id 被复用；响应无论成功/失败都要求身份仍精确匹配。
+    require_message_exact(store, expected)?;
+
     match result {
         Ok(fetched_body) => {
             let truncated = fetched_body.truncated;
@@ -287,11 +346,13 @@ pub fn ensure_full_body(
             if truncated {
                 if let Some(text) = data.as_deref().filter(|text| !text.is_empty()) {
                     if message.body_state != BODY_STATE_FULL {
-                        store.update_message_body_with_state(
-                            message.id,
+                        if !store.update_message_body_with_state(
+                            expected,
                             text,
                             BODY_STATE_PARTIAL,
-                        )?;
+                        )? {
+                            return Err(message_identity_changed_error(expected));
+                        }
                         message.body_text = Some(text.to_string());
                         message.body_state = BODY_STATE_PARTIAL.to_string();
                     }
@@ -309,7 +370,9 @@ pub fn ensure_full_body(
             }
             match data {
                 Some(text) if !text.is_empty() => {
-                    store.update_message_body(message.id, &text)?;
+                    if !store.update_message_body(expected, &text)? {
+                        return Err(message_identity_changed_error(expected));
+                    }
                     message.body_text = Some(text);
                     message.body_state = BODY_STATE_FULL.to_string();
                     Ok(FetchOutcome {
@@ -366,17 +429,21 @@ pub fn ensure_full_body(
 ///   `force_fetch` 时与其他 Fetch 一致会请求并在响应后提示加密、不缓存。
 pub fn ensure_html_body(
     store: &Store,
+    expected: &MessageIdentity,
     transport: &dyn CommandTransport,
     message: &mut StoredMessage,
     force_fetch: bool,
 ) -> Result<FetchOutcome> {
     if !needs_html_fetch(message, force_fetch) {
+        require_message_exact(store, expected)?;
         return Ok(FetchOutcome {
             fetched: false,
             truncated: false,
             warning: None,
         });
     }
+
+    require_message_exact(store, expected)?;
 
     let encrypted = is_smime_encrypted(message);
     if encrypted && !force_fetch {
@@ -402,6 +469,9 @@ pub fn ensure_html_body(
     let result = transport
         .post("ItemOperations", &request, true)
         .and_then(|bytes| item_ops::parse_fetch_body_response(&bytes));
+
+    // Fetch 期间原消息可能被删除或 id 被复用；响应无论成功/失败都要求身份仍精确匹配。
+    require_message_exact(store, expected)?;
 
     match result {
         Ok(fetched_body) => {
@@ -442,7 +512,9 @@ pub fn ensure_html_body(
             if truncated {
                 if let Some(html) = data.as_deref().filter(|html| !html.is_empty()) {
                     if message.html_state != BODY_STATE_FULL {
-                        store.update_message_html(message.id, html, BODY_STATE_PARTIAL)?;
+                        if !store.update_message_html(expected, html, BODY_STATE_PARTIAL)? {
+                            return Err(message_identity_changed_error(expected));
+                        }
                         message.body_html = Some(html.to_string());
                         message.html_state = BODY_STATE_PARTIAL.to_string();
                     }
@@ -460,7 +532,9 @@ pub fn ensure_html_body(
             }
             match data {
                 Some(html) if !html.is_empty() => {
-                    store.update_message_html(message.id, &html, BODY_STATE_FULL)?;
+                    if !store.update_message_html(expected, &html, BODY_STATE_FULL)? {
+                        return Err(message_identity_changed_error(expected));
+                    }
                     message.body_html = Some(html);
                     message.html_state = BODY_STATE_FULL.to_string();
                     Ok(FetchOutcome {
@@ -512,11 +586,12 @@ pub fn ensure_html_body(
 /// - 已有缓存 HTML 且 `body_text` 为空时本地转换，不联网。
 pub fn ensure_read_body(
     store: &Store,
+    expected: &MessageIdentity,
     transport: &dyn CommandTransport,
     message: &mut StoredMessage,
     force_fetch: bool,
 ) -> Result<ReadFetchOutcome> {
-    let plain = ensure_full_body(store, transport, message, force_fetch)?;
+    let plain = ensure_full_body(store, expected, transport, message, force_fetch)?;
     let mut outcome = ReadFetchOutcome::from(plain);
 
     if !body_text_is_empty(message) {
@@ -533,16 +608,16 @@ pub fn ensure_read_body(
             .as_deref()
             .is_some_and(|html| !html.is_empty())
     {
-        outcome.html_fallback_used = apply_html_fallback(store, message)?;
+        outcome.html_fallback_used = apply_html_fallback(store, expected, message)?;
         return Ok(outcome);
     }
 
     if needs_html_fetch(message, false) {
-        let html = ensure_html_body(store, transport, message, false)?;
+        let html = ensure_html_body(store, expected, transport, message, false)?;
         outcome.html_fetched = html.fetched;
         outcome.html_truncated = html.truncated;
         outcome.html_warning = html.warning;
-        outcome.html_fallback_used = apply_html_fallback(store, message)?;
+        outcome.html_fallback_used = apply_html_fallback(store, expected, message)?;
     }
     Ok(outcome)
 }
@@ -550,16 +625,17 @@ pub fn ensure_read_body(
 /// `--html` 读信：需要时 Fetch HTML（`--fetch` 同时强制刷新纯文本与 HTML）。
 pub fn ensure_html_read(
     store: &Store,
+    expected: &MessageIdentity,
     transport: &dyn CommandTransport,
     message: &mut StoredMessage,
     force_fetch: bool,
 ) -> Result<ReadFetchOutcome> {
     let mut outcome = ReadFetchOutcome::default();
     if force_fetch {
-        let plain = ensure_full_body(store, transport, message, true)?;
+        let plain = ensure_full_body(store, expected, transport, message, true)?;
         outcome = ReadFetchOutcome::from(plain);
     }
-    let html = ensure_html_body(store, transport, message, force_fetch)?;
+    let html = ensure_html_body(store, expected, transport, message, force_fetch)?;
     outcome.html_fetched = html.fetched;
     outcome.html_truncated = html.truncated;
     outcome.html_warning = html.warning;
@@ -567,7 +643,11 @@ pub fn ensure_html_read(
 }
 
 /// 用已缓存的 HTML 转换出的可读文本回填空的 `body_text`（本地操作，不联网）。
-pub fn apply_html_fallback(store: &Store, message: &mut StoredMessage) -> Result<bool> {
+pub fn apply_html_fallback(
+    store: &Store,
+    expected: &MessageIdentity,
+    message: &mut StoredMessage,
+) -> Result<bool> {
     if !body_text_is_empty(message) {
         return Ok(false);
     }
@@ -583,13 +663,15 @@ pub fn apply_html_fallback(store: &Store, message: &mut StoredMessage) -> Result
     } else {
         BODY_STATE_PARTIAL
     };
-    store.update_message_html_and_body(
-        message.id,
+    if !store.update_message_html_and_body(
+        expected,
         &html,
         &message.html_state,
         &text,
         body_state,
-    )?;
+    )? {
+        return Err(message_identity_changed_error(expected));
+    }
     message.body_text = Some(text);
     message.body_state = body_state.to_string();
     Ok(true)
@@ -604,7 +686,12 @@ pub fn read_message(
     force_fetch: bool,
 ) -> Result<ReadOutcome> {
     let mut message = resolve_message(store, query)?;
-    let fetch = ensure_full_body(store, transport, &mut message, force_fetch)?;
+    let account_id = store
+        .folder_by_id(message.folder_id)?
+        .ok_or_else(|| Error::Db("test message folder missing".to_string()))?
+        .account_id;
+    let expected = MessageIdentity::new(account_id, &message);
+    let fetch = ensure_full_body(store, &expected, transport, &mut message, force_fetch)?;
     Ok(ReadOutcome {
         message,
         fetched: fetch.fetched,
@@ -844,6 +931,73 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    fn identity_for(store: &Store, message: &StoredMessage) -> MessageIdentity {
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        MessageIdentity::new(folder.account_id, message)
+    }
+
+    fn identity_for_message(store: &Store, message_id: i64) -> MessageIdentity {
+        identity_for(store, &store.get_message(message_id).unwrap().unwrap())
+    }
+
+    fn setup_second_inbox(store: &Store) -> (i64, i64) {
+        let account_id = store
+            .upsert_account(
+                "bob@example.com",
+                "mail.example.com",
+                "eascli-87654321",
+                "eascli",
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        (account_id, folders[0].id)
+    }
+
+    fn replacement_message(server_id: &str, subject: &str, body: &str) -> NewMessage {
+        NewMessage {
+            server_id: server_id.to_string(),
+            subject: Some(subject.to_string()),
+            from_addr: Some("Alice <alice@example.com>".to_string()),
+            to_addrs: vec!["bob@example.com".to_string()],
+            cc_addrs: vec![],
+            received_at: Some("2026-12-20T10:00:00.000Z".to_string()),
+            read: false,
+            importance: 1,
+            message_class: Some("IPM.Note".to_string()),
+            body_text: Some(body.to_string()),
+            body_state: BODY_STATE_MISSING.to_string(),
+            has_attachments: false,
+            smime: None,
+            attachments: vec![],
+            present: crate::eas::models::PresentFields::all(),
+        }
+    }
+
+    struct MutatingTransport<'a> {
+        store: &'a Store,
+        reply: Vec<u8>,
+        after_post: Box<dyn Fn(&Store)>,
+        posts: RefCell<usize>,
+    }
+
+    impl CommandTransport for MutatingTransport<'_> {
+        fn post(&self, _cmd: &str, _body: &[u8], _idempotent: bool) -> Result<Vec<u8>> {
+            *self.posts.borrow_mut() += 1;
+            (self.after_post)(self.store);
+            Ok(self.reply.clone())
+        }
     }
 
     #[test]
@@ -1153,6 +1307,119 @@ mod tests {
         let empty = resolve_latest_target(&store, account_id, Some("空文件夹"), false).unwrap_err();
         assert!(empty.to_string().contains("no messages"), "{empty}");
         assert_eq!(store.message_count(empty_id).unwrap(), 0);
+    }
+
+    #[test]
+    fn resolve_cli_target_by_id_is_scoped_to_current_account() {
+        let (_db, store, inbox_a) = setup("cli_target_account_scope");
+        let account_a = store
+            .account_by_email("alice@example.com")
+            .unwrap()
+            .unwrap()
+            .id;
+        let account_b = store
+            .upsert_account(
+                "bob@example.com",
+                "mail.example.com",
+                "eascli-87654321",
+                "eascli",
+            )
+            .unwrap();
+        let folders_b = store
+            .upsert_folders(
+                account_b,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        let inbox_b = folders_b[0].id;
+        let insert = |folder_id: i64, server_id: &str, subject: &str| {
+            store
+                .upsert_message(
+                    folder_id,
+                    &NewMessage {
+                        server_id: server_id.to_string(),
+                        subject: Some(subject.to_string()),
+                        from_addr: Some("Alice <alice@example.com>".to_string()),
+                        received_at: Some("2026-12-21T00:00:00Z".to_string()),
+                        body_text: Some(format!("body of {subject}")),
+                        body_state: BODY_STATE_FULL.to_string(),
+                        present: crate::eas::models::PresentFields::all(),
+                        ..NewMessage::default()
+                    },
+                )
+                .unwrap()
+        };
+        let a_local = insert(inbox_a, "1:aaa", "A local id");
+        insert(inbox_a, "1:tieA", "A tie");
+        insert(inbox_a, "777:one", "A 777");
+        insert(inbox_a, "888:alpha", "A 888 alpha");
+        insert(inbox_a, "888:beta", "A 888 beta");
+        let a_only_prefix = insert(inbox_a, "only-a:secret", "A only");
+
+        let b_local = insert(inbox_b, "1:bbb", "B local id");
+        let b_tie = insert(inbox_b, "1:tieB", "B tie");
+        let b_777 = insert(inbox_b, "777:two", "B 777");
+
+        // B 用 A 的本地 id（A 的 id 不属于 B 的本地行，且不匹配 B 的 ServerId 前缀）视为不存在。
+        let err = resolve_cli_target(&store, account_b, None, &a_only_prefix.to_string(), true)
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(!err.to_string().contains("only-a:secret"), "{err}");
+        assert!(!err.to_string().contains("A only"), "{err}");
+
+        // 纯数字 "1" 在 B 中不是本地 id，只匹配 B 自己的 ServerId 前缀（A 的 1:aaa/1:tieA 不参与）。
+        let ambiguous_b = resolve_cli_target(&store, account_b, None, "1", true).unwrap_err();
+        assert!(
+            ambiguous_b.to_string().contains("ambiguous"),
+            "{ambiguous_b}"
+        );
+        assert!(ambiguous_b.to_string().contains("1:bbb"), "{ambiguous_b}");
+        assert!(ambiguous_b.to_string().contains("1:tieB"), "{ambiguous_b}");
+        assert!(!ambiguous_b.to_string().contains("1:aaa"), "{ambiguous_b}");
+        assert!(!ambiguous_b.to_string().contains("1:tieA"), "{ambiguous_b}");
+
+        let err = resolve_cli_target(&store, account_b, None, "only-a", true).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(!err.to_string().contains("only-a:secret"), "{err}");
+
+        let err = resolve_cli_target(&store, account_b, None, "888", true).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(!err.to_string().contains("ambiguous"), "{err}");
+        assert!(!err.to_string().contains("888:alpha"), "{err}");
+        assert!(!err.to_string().contains("888:beta"), "{err}");
+
+        // A 的 1:tieA 不参与 B 的歧义统计；B 自己仍正常解析本地 id / 前缀 / 唯一前缀。
+        let b_tie_resolved = resolve_cli_target(&store, account_b, None, "1:tie", true).unwrap();
+        assert_eq!(b_tie_resolved.message.id, b_tie);
+        assert_eq!(b_tie_resolved.seq, Some(2));
+        let b_777_resolved = resolve_cli_target(&store, account_b, None, "777", true).unwrap();
+        assert_eq!(b_777_resolved.message.id, b_777);
+        let b_local_resolved =
+            resolve_cli_target(&store, account_b, None, &b_local.to_string(), true).unwrap();
+        assert_eq!(b_local_resolved.message.id, b_local);
+        assert_eq!(b_local_resolved.seq, Some(3));
+
+        // A 仍可解析自己的消息；A 内部歧义只统计 A 的候选；B 的同前缀不参与。
+        let a_local_resolved =
+            resolve_cli_target(&store, account_a, None, &a_local.to_string(), true).unwrap();
+        assert_eq!(a_local_resolved.message.id, a_local);
+        let a_only_resolved = resolve_cli_target(&store, account_a, None, "only-a", true).unwrap();
+        assert_eq!(a_only_resolved.message.id, a_only_prefix);
+        let a_777_resolved = resolve_cli_target(&store, account_a, None, "777", true).unwrap();
+        assert_eq!(a_777_resolved.message.server_id, "777:one");
+        let a_ambiguous = resolve_cli_target(&store, account_a, None, "888", true).unwrap_err();
+        assert!(
+            a_ambiguous.to_string().contains("ambiguous"),
+            "{a_ambiguous}"
+        );
+        assert!(a_ambiguous.to_string().contains("888:alpha"));
+        assert!(a_ambiguous.to_string().contains("888:beta"));
     }
 
     #[test]
@@ -1467,7 +1734,14 @@ mod tests {
         let transport = MockTransport::new(html_only_replies());
         let mut message = store.get_message(id).unwrap().unwrap();
 
-        let outcome = ensure_read_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_read_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(outcome.fetched, "plain fetch was attempted");
         assert!(
             outcome
@@ -1529,7 +1803,14 @@ mod tests {
         assert_eq!(hits[0].message.html_state, BODY_STATE_FULL);
 
         // 再次读取不重复 Fetch。
-        let outcome2 = ensure_read_body(&store, &transport, &mut message, false).unwrap();
+        let outcome2 = ensure_read_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(!outcome2.fetched);
         assert!(!outcome2.html_fetched);
         assert!(!outcome2.html_fallback_used);
@@ -1545,7 +1826,14 @@ mod tests {
         let full_id = insert_message(&store, folder_id, "1:full", BODY_STATE_FULL, Some("plain"));
         let transport = MockTransport::new(vec![]);
         let mut message = store.get_message(full_id).unwrap().unwrap();
-        let outcome = ensure_read_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_read_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(!outcome.fetched);
         assert!(!outcome.html_fetched);
         assert!(transport.requests().is_empty());
@@ -1565,7 +1853,14 @@ mod tests {
             Some(missing_plain),
         ))]);
         let mut message = store.get_message(part_id).unwrap().unwrap();
-        let outcome = ensure_read_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_read_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(outcome.fetched);
         assert!(!outcome.html_fetched);
         assert!(!outcome.html_fallback_used);
@@ -1590,7 +1885,14 @@ mod tests {
             MockReply::Ok(fetch_response_body_node("1", Some(truncated_html))),
         ]);
         let mut message = store.get_message(id).unwrap().unwrap();
-        let outcome = ensure_read_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_read_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(outcome.fetched);
         assert!(outcome.html_fetched);
         assert!(outcome.html_truncated);
@@ -1611,7 +1913,11 @@ mod tests {
         // 已有 full HTML 时强制 Fetch 遇到截断：保留 full 与旧 HTML。
         let full_id = insert_message(&store, folder_id, "1:html-full", BODY_STATE_MISSING, None);
         store
-            .update_message_html(full_id, "<p>already full</p>", BODY_STATE_FULL)
+            .update_message_html(
+                &identity_for_message(&store, full_id),
+                "<p>already full</p>",
+                BODY_STATE_FULL,
+            )
             .unwrap();
         let truncated_html = body_with_type("2", Some("<p>short</p>"), Some("1"), Some("500"));
         let transport = MockTransport::new(vec![MockReply::Ok(fetch_response_body_node(
@@ -1619,7 +1925,14 @@ mod tests {
             Some(truncated_html),
         ))]);
         let mut message = store.get_message(full_id).unwrap().unwrap();
-        let outcome = ensure_html_body(&store, &transport, &mut message, true).unwrap();
+        let outcome = ensure_html_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            true,
+        )
+        .unwrap();
         assert!(outcome.fetched);
         assert!(outcome.truncated);
         assert!(outcome.warning.is_some());
@@ -1636,7 +1949,11 @@ mod tests {
         // 空 Data：不覆盖已有 HTML，并给出 warning。
         let id = insert_message(&store, folder_id, "1:kept-html", BODY_STATE_MISSING, None);
         store
-            .update_message_html(id, "<p>kept</p>", BODY_STATE_FULL)
+            .update_message_html(
+                &identity_for_message(&store, id),
+                "<p>kept</p>",
+                BODY_STATE_FULL,
+            )
             .unwrap();
         let empty = body_with_type("2", Some(""), None, Some("0"));
         let transport = MockTransport::new(vec![MockReply::Ok(fetch_response_body_node(
@@ -1644,7 +1961,14 @@ mod tests {
             Some(empty),
         ))]);
         let mut message = store.get_message(id).unwrap().unwrap();
-        let outcome = ensure_html_body(&store, &transport, &mut message, true).unwrap();
+        let outcome = ensure_html_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            true,
+        )
+        .unwrap();
         assert!(outcome.fetched);
         let warning = outcome.warning.expect("empty html warning");
         assert!(warning.contains("empty Data"), "warning={warning}");
@@ -1660,7 +1984,14 @@ mod tests {
             Some(wrong_type),
         ))]);
         let mut message = store.get_message(wrong_id).unwrap().unwrap();
-        let outcome = ensure_html_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_html_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(outcome.fetched);
         let warning = outcome.warning.expect("wrong type warning");
         assert!(warning.contains("body type 1"), "warning={warning}");
@@ -1684,7 +2015,14 @@ mod tests {
             Some(invalid_type),
         ))]);
         let mut message = store.get_message(invalid_id).unwrap().unwrap();
-        let outcome = ensure_html_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_html_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(outcome.fetched);
         let warning = outcome.warning.expect("invalid type warning");
         assert!(warning.contains("invalid body type"), "warning={warning}");
@@ -1707,7 +2045,14 @@ mod tests {
             Some(no_type),
         ))]);
         let mut message = store.get_message(no_type_id).unwrap().unwrap();
-        let outcome = ensure_html_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_html_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(outcome.fetched);
         assert!(outcome.warning.is_none(), "warning={:?}", outcome.warning);
         assert_eq!(message.body_html.as_deref(), Some("<p>no type html</p>"));
@@ -1725,11 +2070,22 @@ mod tests {
             Some("local plain body"),
         );
         store
-            .update_message_html(net_id, "<p>partial html</p>", BODY_STATE_PARTIAL)
+            .update_message_html(
+                &identity_for_message(&store, net_id),
+                "<p>partial html</p>",
+                BODY_STATE_PARTIAL,
+            )
             .unwrap();
         let transport = MockTransport::new(vec![MockReply::Err("connection refused".to_string())]);
         let mut message = store.get_message(net_id).unwrap().unwrap();
-        let outcome = ensure_html_read(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_html_read(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(!outcome.html_fetched);
         assert!(!outcome.html_truncated);
         let warning = outcome.html_warning.expect("network warning");
@@ -1767,7 +2123,14 @@ mod tests {
             .unwrap();
         let transport = MockTransport::new(vec![]);
         let mut message = store.get_message(id).unwrap().unwrap();
-        let outcome = ensure_html_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_html_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(!outcome.fetched);
         let warning = outcome.warning.expect("smime warning");
         assert!(warning.contains("S/MIME encrypted"), "warning={warning}");
@@ -1779,7 +2142,14 @@ mod tests {
         // 默认读信（plain + HTML 回退）的自动路径也不请求服务器。
         let transport = MockTransport::new(vec![]);
         let mut message = store.get_message(id).unwrap().unwrap();
-        let outcome = ensure_read_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_read_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(!outcome.fetched);
         assert!(!outcome.html_fetched);
         assert!(outcome.html_warning.is_none());
@@ -1794,7 +2164,14 @@ mod tests {
             Some(html),
         ))]);
         let mut message = store.get_message(id).unwrap().unwrap();
-        let outcome = ensure_html_body(&store, &transport, &mut message, true).unwrap();
+        let outcome = ensure_html_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            true,
+        )
+        .unwrap();
         assert!(outcome.fetched);
         let warning = outcome.warning.expect("smime force warning");
         assert!(warning.contains("S/MIME encrypted"), "warning={warning}");
@@ -1818,11 +2195,22 @@ mod tests {
             )
             .unwrap();
         store
-            .update_message_html(id, "<p>Cached <b>HTML</b></p>", BODY_STATE_FULL)
+            .update_message_html(
+                &identity_for_message(&store, id),
+                "<p>Cached <b>HTML</b></p>",
+                BODY_STATE_FULL,
+            )
             .unwrap();
         let transport = MockTransport::new(vec![]);
         let mut message = store.get_message(id).unwrap().unwrap();
-        let outcome = ensure_read_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_read_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(!outcome.fetched);
         assert!(!outcome.html_fetched);
         assert!(outcome.html_fallback_used);
@@ -1836,7 +2224,14 @@ mod tests {
         // --html 且 html_state=full：离线不取凭据/不请求。
         let transport = MockTransport::new(vec![]);
         let mut message = store.get_message(id).unwrap().unwrap();
-        let outcome = ensure_html_read(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_html_read(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(!outcome.fetched);
         assert!(!outcome.html_fetched);
         assert!(transport.requests().is_empty());
@@ -1853,7 +2248,14 @@ mod tests {
             MockReply::Ok(fetch_response_body_node("1", Some(html))),
         ]);
         let mut message = store.get_message(id).unwrap().unwrap();
-        let outcome = ensure_html_read(&store, &transport, &mut message, true).unwrap();
+        let outcome = ensure_html_read(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            true,
+        )
+        .unwrap();
         assert!(outcome.fetched);
         assert!(outcome.html_fetched);
         let requests = transport.requests();
@@ -1885,7 +2287,14 @@ mod tests {
             MockReply::Ok(fetch_response_body_node("1", Some(html))),
         ]);
         let mut message = store.get_message(id).unwrap().unwrap();
-        let outcome = ensure_read_body(&store, &transport, &mut message, false).unwrap();
+        let outcome = ensure_read_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
         assert!(!outcome.fetched);
         assert!(outcome.warning.unwrap().contains("plain fetch failed"));
         assert!(outcome.html_fetched);
@@ -1893,5 +2302,277 @@ mod tests {
         assert_eq!(message.body_text.as_deref(), Some("Fallback works"));
         assert_eq!(message.body_state, BODY_STATE_FULL);
         assert_eq!(message.html_state, BODY_STATE_FULL);
+    }
+
+    #[test]
+    fn stale_identity_after_cross_account_reuse_fails_without_fetch_or_leak() {
+        let (_db, store, folder_id) = setup("read_stale_reuse");
+        let id_a = insert_message(
+            &store,
+            folder_id,
+            "1:abc",
+            BODY_STATE_PARTIAL,
+            Some("part A"),
+        );
+        let message_a = store.get_message(id_a).unwrap().unwrap();
+        let expected_a = identity_for(&store, &message_a);
+
+        store
+            .apply_sync_page(
+                folder_id,
+                None,
+                &[],
+                &[],
+                &["1:abc".to_string()],
+                "2026-12-20T10:01:00.000Z",
+            )
+            .unwrap();
+        let (_account2, folder2) = setup_second_inbox(&store);
+        let id_b = store
+            .upsert_message(
+                folder2,
+                &replacement_message("1:abc", "Sensitive B", "Sensitive B body"),
+            )
+            .unwrap();
+        assert_eq!(id_b, id_a, "SQLite should reuse the deleted message id");
+
+        let transport = MockTransport::new(vec![]);
+        let err = ensure_full_body(
+            &store,
+            &expected_a,
+            &transport,
+            &mut message_a.clone(),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(!err.to_string().contains("Sensitive B"), "{err}");
+        assert!(!err.to_string().contains("bob@example.com"), "{err}");
+        assert!(transport.requests().is_empty());
+
+        let err = ensure_read_body(
+            &store,
+            &expected_a,
+            &transport,
+            &mut message_a.clone(),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(transport.requests().is_empty());
+
+        let err = ensure_html_body(
+            &store,
+            &expected_a,
+            &transport,
+            &mut message_a.clone(),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(transport.requests().is_empty());
+
+        // 不需要 Fetch 的路径也必须先验证身份。
+        let mut full_plain = message_a.clone();
+        full_plain.body_state = BODY_STATE_FULL.to_string();
+        full_plain.body_text = Some("cached A body".to_string());
+        let err =
+            ensure_full_body(&store, &expected_a, &transport, &mut full_plain, false).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        let mut full_html = message_a.clone();
+        full_html.html_state = BODY_STATE_FULL.to_string();
+        full_html.body_html = Some("<p>cached A html</p>".to_string());
+        let err =
+            ensure_html_body(&store, &expected_a, &transport, &mut full_html, false).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(transport.requests().is_empty());
+
+        // 本地 HTML 回退写回同样按完整身份校验。
+        let mut fallback = message_a.clone();
+        fallback.body_text = None;
+        fallback.body_state = BODY_STATE_MISSING.to_string();
+        fallback.body_html = Some("<p>cached A html</p>".to_string());
+        fallback.html_state = BODY_STATE_FULL.to_string();
+        let err = apply_html_fallback(&store, &expected_a, &mut fallback).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+
+        let untouched = store.get_message(id_b).unwrap().unwrap();
+        assert_eq!(untouched.subject.as_deref(), Some("Sensitive B"));
+        assert_eq!(untouched.body_text.as_deref(), Some("Sensitive B body"));
+        assert_eq!(untouched.folder_id, folder2);
+        assert_eq!(untouched.server_id, "1:abc");
+        assert!(untouched.body_html.is_none());
+        assert_eq!(untouched.html_state, BODY_STATE_MISSING);
+        assert_eq!(store.get_sync_key(folder2).unwrap(), None);
+
+        // 账号 2 的正确身份仍可正常读信。
+        let expected_b = identity_for(&store, &untouched);
+        let transport = MockTransport::new(vec![MockReply::Ok(fetch_response(
+            "1",
+            Some("B fetched body"),
+        ))]);
+        let mut message_b = untouched.clone();
+        let outcome =
+            ensure_full_body(&store, &expected_b, &transport, &mut message_b, false).unwrap();
+        assert!(outcome.fetched);
+        assert_eq!(message_b.body_text.as_deref(), Some("B fetched body"));
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[test]
+    fn mutation_during_fetch_is_rejected_after_exact_recheck() {
+        let (_db, store, folder_id) = setup("read_mutation_during_fetch");
+        let id_a = insert_message(
+            &store,
+            folder_id,
+            "1:abc",
+            BODY_STATE_PARTIAL,
+            Some("part A"),
+        );
+        let mut message_a = store.get_message(id_a).unwrap().unwrap();
+        let expected_a = identity_for(&store, &message_a);
+        let (_account2, folder2) = setup_second_inbox(&store);
+
+        let transport = MutatingTransport {
+            store: &store,
+            reply: fetch_response("1", Some("fetched body for A")),
+            after_post: Box::new(move |store: &Store| {
+                store
+                    .apply_sync_page(
+                        folder_id,
+                        None,
+                        &[],
+                        &[],
+                        &["1:abc".to_string()],
+                        "2026-12-20T10:01:00.000Z",
+                    )
+                    .unwrap();
+                store
+                    .apply_sync_page(
+                        folder2,
+                        Some("K-b"),
+                        &[replacement_message(
+                            "1:abc",
+                            "Sensitive B",
+                            "Sensitive B body",
+                        )],
+                        &[],
+                        &[],
+                        "2026-12-20T10:02:00.000Z",
+                    )
+                    .unwrap();
+            }),
+            posts: RefCell::new(0),
+        };
+
+        let err =
+            ensure_full_body(&store, &expected_a, &transport, &mut message_a, false).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(!err.to_string().contains("Sensitive B"), "{err}");
+        assert_eq!(*transport.posts.borrow(), 1);
+        assert_eq!(message_a.body_text.as_deref(), Some("part A"));
+        assert_eq!(message_a.body_state, BODY_STATE_PARTIAL);
+
+        let b = store.get_message(id_a).unwrap().unwrap();
+        assert_eq!(b.subject.as_deref(), Some("Sensitive B"));
+        assert_eq!(b.body_text.as_deref(), Some("Sensitive B body"));
+        assert_eq!(b.body_state, BODY_STATE_MISSING);
+        assert_eq!(b.folder_id, folder2);
+        assert_eq!(store.get_sync_key(folder2).unwrap().as_deref(), Some("K-b"));
+    }
+
+    #[test]
+    fn mutation_during_failed_fetch_still_returns_identity_error() {
+        let (_db, store, folder_id) = setup("read_mutation_during_failed_fetch");
+        let id_a = insert_message(&store, folder_id, "1:abc", BODY_STATE_MISSING, None);
+        let mut message_a = store.get_message(id_a).unwrap().unwrap();
+        let expected_a = identity_for(&store, &message_a);
+        let (_account2, folder2) = setup_second_inbox(&store);
+
+        let transport = MutatingTransport {
+            store: &store,
+            reply: b"not valid wbxml".to_vec(),
+            after_post: Box::new(move |store: &Store| {
+                store
+                    .apply_sync_page(
+                        folder_id,
+                        None,
+                        &[],
+                        &[],
+                        &["1:abc".to_string()],
+                        "2026-12-20T10:01:00.000Z",
+                    )
+                    .unwrap();
+                store
+                    .upsert_message(
+                        folder2,
+                        &replacement_message("1:abc", "Sensitive B", "Sensitive B body"),
+                    )
+                    .unwrap();
+            }),
+            posts: RefCell::new(0),
+        };
+
+        let err =
+            ensure_full_body(&store, &expected_a, &transport, &mut message_a, false).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert_eq!(*transport.posts.borrow(), 1);
+        let b = store.get_message(id_a).unwrap().unwrap();
+        assert_eq!(b.subject.as_deref(), Some("Sensitive B"));
+        assert_eq!(b.body_text.as_deref(), Some("Sensitive B body"));
+        assert_eq!(b.folder_id, folder2);
+    }
+
+    #[test]
+    fn mutation_during_html_fetch_is_rejected_after_exact_recheck() {
+        let (_db, store, folder_id) = setup("read_mutation_during_html_fetch");
+        let id_a = insert_message(&store, folder_id, "1:abc", BODY_STATE_FULL, Some("part A"));
+        let mut message_a = store.get_message(id_a).unwrap().unwrap();
+        let expected_a = identity_for(&store, &message_a);
+        let (_account2, folder2) = setup_second_inbox(&store);
+        let html = body_with_type("2", Some("<p>html for A</p>"), None, Some("16"));
+
+        let transport = MutatingTransport {
+            store: &store,
+            reply: fetch_response_body_node("1", Some(html)),
+            after_post: Box::new(move |store: &Store| {
+                store
+                    .apply_sync_page(
+                        folder_id,
+                        None,
+                        &[],
+                        &[],
+                        &["1:abc".to_string()],
+                        "2026-12-20T10:01:00.000Z",
+                    )
+                    .unwrap();
+                store
+                    .apply_sync_page(
+                        folder2,
+                        Some("K-b"),
+                        &[replacement_message(
+                            "1:abc",
+                            "Sensitive B",
+                            "Sensitive B body",
+                        )],
+                        &[],
+                        &[],
+                        "2026-12-20T10:02:00.000Z",
+                    )
+                    .unwrap();
+            }),
+            posts: RefCell::new(0),
+        };
+
+        let err =
+            ensure_html_body(&store, &expected_a, &transport, &mut message_a, false).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert_eq!(*transport.posts.borrow(), 1);
+        assert!(message_a.body_html.is_none());
+        let b = store.get_message(id_a).unwrap().unwrap();
+        assert_eq!(b.subject.as_deref(), Some("Sensitive B"));
+        assert_eq!(b.body_text.as_deref(), Some("Sensitive B body"));
+        assert!(b.body_html.is_none());
+        assert_eq!(b.html_state, BODY_STATE_MISSING);
     }
 }

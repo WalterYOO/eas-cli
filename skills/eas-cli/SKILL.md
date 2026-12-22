@@ -1,0 +1,374 @@
+---
+name: eas-cli
+description: >-
+  Operate eas-cli, the cross-platform (macOS/Windows) command-line email client for a company EAS 12.0
+  mailbox: check account, list folders, sync mail into local SQLite, list,
+  search, read (including HTML and S/MIME decrypt/verify), inspect metadata,
+  list/download attachments, send mail (plain/HTML/attachments, S/MIME
+  sign/encrypt), mark read/unread, move, delete, watch for new mail via
+  long-polling, and query/cache recipient S/MIME certificates. Use when the
+  user mentions eas-cli, EAS 邮箱, 公司邮箱, 工作邮箱, 同步邮箱/同步公司邮箱, 收件箱,
+  读邮件, 发邮件, 搜索邮件, 查看文件夹, 附件/下载附件, 标记已读/未读, 移动邮件,
+  删除邮件, 监听新邮件/watch, S/MIME 加密或签名邮件, 证书/certs, or asks to
+  access a company mailbox from the command line.
+---
+
+# eas-cli
+
+`eas-cli` 是跨平台（macOS/Windows）命令行客户端，通过 EAS 12.0（Exchange ActiveSync）访问公司邮箱。
+**平台支持**：官方完整支持 macOS / Windows；Linux 仅有限路径可用（设置 `EAS_PASSWORD`，S/MIME 需显式
+`[smime] pfx_path` + OpenSSL；无可用系统凭据库，未配置 pfx 时不能使用 macOS 登录钥匙串/`security cms`）。
+邮件缓存在本地 SQLite：读/搜默认只访问本地数据（不发网络请求），同步、发信、状态变更联网；
+`read`/`smime show`/`watch`/`certs` 按需联网。不要凭想象拼参数，先看本文件与对应 reference。
+
+## 先读哪个文件
+
+- 本文件：判断流程、选择命令、安全确认边界。
+- `references/commands.md`：每个子命令的完整参数、默认值、输出/JSON 字段、离线/联网行为（需要精确参数或解析 JSON 时读）。
+- `references/smime.md`：`certs`、S/MIME 解密/验签、`--sign/--encrypt`、pfx/系统证书库与证书校验（涉及时读）。
+- `references/troubleshooting.md`：错误信息、退出码、已知限制与踩坑（失败或行为异常时读）。
+
+## 调用前检查
+
+1. 找二进制：`command -v eas-cli`；仓库内用 `./target/release/eas-cli`（不存在先
+   `cargo build --release --offline --locked`）。用 `eas-cli --version` 或
+   `eas-cli --json version`（输出 `{"name","version"}`）确认可用。
+2. 确认账号（离线）：`eas-cli whoami`（或 `--json`）。默认配置路径：
+   - macOS/Linux（Linux 仅有限支持）：`~/.config/eas-cli/config.toml`；
+   - Windows：`%APPDATA%\eas-cli\config.toml`（canonical，兼容 `%USERPROFILE%\.config\eas-cli\config.toml`）；
+   - `--config PATH` 始终优先；Windows 两处配置并存时用 canonical 并在 stderr 警告。Unix 权限 0600；
+     Windows 依赖当前用户 profile ACL。
+3. 默认数据目录：macOS `~/Library/Application Support/eas-cli`；Windows `%LOCALAPPDATA%\eas-cli`；
+   其他 Unix（Linux 等，仅有限支持）为 `dirs::data_dir()/eas-cli`（Linux 下取 `XDG_DATA_HOME` 或
+   `$HOME/.local/share`）。`eas.db` 与 `attachments/` 均在其下（不是所有路径都只跟随 `HOME`；
+   Windows 可能需要 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`，Linux 数据目录还可能继承
+   `XDG_DATA_HOME`，非 Windows 配置依赖 `HOME`）。
+4. 演练隔离：Unix 用 `HOME=/tmp/eas-cli-sandbox eas-cli --config /tmp/eas-cli-sandbox/config.toml ...`；
+   Linux 必须同时把 `XDG_DATA_HOME` 指向临时目录（如 `XDG_DATA_HOME=/tmp/eas-cli-sandbox/data`）
+   或显式 unset（`env -u XDG_DATA_HOME`），否则可能继承宿主机值打开/创建/迁移真实 `eas.db`；
+   macOS 数据目录随 `HOME`（`~/Library/Application Support`），无需额外变量；Windows 同时把
+   `USERPROFILE`/`APPDATA`/`LOCALAPPDATA` 指向临时目录。不要在隔离演练中访问真实
+   Keychain / Windows Credential Manager 或真实邮箱。全局选项：`--config PATH`、`--json`、
+   `-q/--quiet`（只影响 `sync`/`watch` 的 human 输出；`--json` 仍输出，错误/警告仍写 stderr；
+   human `sync` 写在 stdout 的 `max_pages` 警告也会被 `--quiet` 抑制）。
+
+## 核心模型
+
+- **先 `sync` 再本地读**：`list`/`search`/`show`/`attachments` 仅访问本地数据、不发网络请求；未同步过会报
+  `no local mailbox data ... run eas-cli sync first`。它们会打开本地 DB，可能创建父目录/数据库并初始化
+  或迁移 schema；空 `HOME` 下也会先创建 SQLite 再退出 1。`whoami`/`version` 不依赖 DB。
+- **文件夹**：默认收件箱按文件夹类型 type=2 解析（`1` 只是常见 server_id 示例，不保证固定）；
+  默认不带 `-f` 即是收件箱，不要硬编码 `-f 1`。`-f/--folder` 接受显示名（如 `收件箱`、
+  `垃圾邮件`）、实际 server_id（以 `folders`/本地库为准）或类型名（`inbox`/`收件箱` 无同名
+  文件夹时映射到 type=2）。`sync` 每次先 FolderSync 刷新本地表；`watch` 校验监听目标只用已有
+  本地表，检测到变化进入同步时才刷新；`folders` 只查询服务器，不写本地表。
+- **顺序序号 seq**：文件夹内按 `received_at DESC, id DESC` 排名，`1` = 最新。`read`、`show`、
+  `attachments`、`download`、`mark`、`move`、`delete`、`smime show` 的位置参数默认按 seq 解析；
+  `list` 没有目标位置参数（`list 1` 是用法错误，退出 2），只展示 seq 列（`--id` 增加本地 id 列）。
+  seq 随同步、状态变化、移动、删除而漂移——**不要跨操作缓存 seq**；脚本化优先用 `--id`
+  （本地数字 message id，或当前账号内 ServerId 唯一前缀），或在同一时刻解析并操作。
+- **`--id`**：在当前账号范围内解析：本地数字 message id 优先，否则当前账号内 ServerId 唯一前缀；
+  忽略 `-f`；其他账号的消息视为未找到（不唯一会报错并列出候选）。同一数据目录下所有账号仍共用同一个
+  SQLite 数据库，`--config` 只切换配置、不隔离 DB；使用前仍用当前账号的 `list --json` /
+  `search --json` / `show --json` 核对归属，**不要**拿来源不明的缓存 id 直接做
+  `mark`/`move`/`delete`/`download` 等变更或下载。
+- **`--latest`**：`read --latest` / `show --latest` 取当前文件夹最新一封（seq 1）；
+  `--latest --reverse` 取最旧一封（最大 seq）；不能与位置参数或 `--id` 同用。
+- `list --reverse` 只反转展示顺序（旧→新），每行 seq 仍按由新到旧计算。
+  `show <seq>` 查看 id/server_id 等元信息（不输出正文、不 Fetch、不联网、不取凭据）。
+
+## 在线 vs 离线
+
+| 类型 | 命令 | 说明 |
+| --- | --- | --- |
+| 仅本地（不发网络请求） | `whoami` `version` `list` `search` `show` `attachments` | `whoami`/`version` 不打开 DB；后四者需已 `sync`，打开/创建/迁移本地 DB |
+| 联网 | `login` `folders` `sync` `download` `send`（非 dry-run）`mark` `move` `delete` | 需配置账号 + 凭据（macOS Keychain / Windows Credential Manager 或 `EAS_PASSWORD`；Linux 无可用系统凭据库，需 `EAS_PASSWORD`） |
+| 混合 | `read` `smime show` `watch` `certs` | 见下 |
+
+- `read` 有两条**独立**的联网/凭据路径，且**正文阶段先执行**：
+  1. 正文/HTML Fetch（ItemOperations，幂等）：
+     - 默认模式：`--fetch` 或 `body_state != full` 时 Fetch 纯文本（本地正文即使非空，只要 state 非
+       `full` 也会 Fetch）。不需要纯文本 Fetch 且正文非空时完全本地；正文为空/缺失且无需文本 Fetch
+       时，若 `html_state=full` 且本地 `body_html` 非空，直接本地 HTML→文本
+       （`html_fallback_used=true`），**不联网、不取凭据**；否则 `html_state != full` 时 Fetch HTML
+       （`BodyPreference Type=2`）并转文本。已知 S/MIME 加密邮件的自动（非 `--fetch`）路径跳过正文
+       Fetch 并写 `fetch_warning`。
+     - `--html`：`--fetch` 或 `html_state != full` 时 Fetch HTML（不转换文本）；`--html --fetch`
+       同时刷新纯文本与 HTML；`html_state=full` 且非 `--fetch` 时不 Fetch、不取凭据。已知加密邮件在
+       需要 Fetch 且自动（非 `--fetch`）时跳过 HTML Fetch，保留现状态并写 **`html_fetch_warning`**
+       （不是普通 `fetch_warning`）。
+     - 正文/HTML Fetch 失败（网络、协议/解析，以及 Fetch 期间 HTTP 401/403 映射的 `Error::Auth`）：
+       不论本地有无内容都只写 warning（`fetch_warning`/`html_fetch_warning`）并退出 0；本地无内容时
+       可能展示空正文或回退到本地 HTML。`--fetch` 强制 Fetch 与自动 Fetch 走同一降级逻辑。
+     - 凭据解析阶段 `Error::Auth` 失败（解析密码/系统凭据库，不是 Fetch 期间 HTTP 401/403）：本地有
+       可展示内容（非空正文、已缓存 HTML 或本地可读 S/MIME 附件）时 warning + 退出 0；本地无内容时
+       直接报错（退出 3）。
+  2. S/MIME 附件：**只有正文阶段通过后**才处理。检测到 `smime.p7m`/`smime.p7s` 后，若该附件本地
+     `local_path` 可读则纯本地解密/验签，不取凭据、不联网；否则即使正文/HTML 已完整缓存，也会解析
+     凭据并尝试 ItemOperations Fetch 附件。此阶段失败（凭据解析、Fetch——含 Fetch 期间 HTTP 401/403
+     ——或身份复查错误）才降级为 `smime.status=unverified` 并带 `smime.error`，退出 0；若正文阶段
+     已直接返回错误（例如凭据解析 Auth 失败且本地无可展示内容，退出 3；或目标解析/正文阶段身份
+     复查失败，退出 1），不会进入附件降级。
+  - 要严格离线/不取凭据：用 `show`/`list`/`search`/`attachments`；要用 `read` 纯本地，需确认
+    正文/HTML 与 S/MIME 附件都已本地缓存（否则可能触发 Fetch 或因正文阶段直接错误失败）。
+- `smime show`：先解析消息并按读信逻辑执行正文阶段（需要时 Fetch；Fetch 失败按读信规则降级 warning
+  并继续，只有凭据解析 Auth 失败且无本地内容等正文阶段直接错误才失败、不进入 S/MIME 降级）；通过后
+  S/MIME 附件本地可读时不联网，否则解析凭据并 Fetch（凭据解析、Fetch（含 Fetch 期间 401/403）或
+  身份复查失败均降级 `unverified`、退出 0）。`read` 检测到 S/MIME 时也会自动走该管线。
+- `watch`：先在本地校验心跳、配置和目标文件夹（需已有本地库），再取凭据联网。
+- `certs`：始终解析凭据并构造 Transport；缓存全部命中时不实际发 GAL 请求；未命中或
+  `--refresh` 会查 GAL。
+- `send --dry-run`：不联网、不取密码、不读 pfx/证书，但仍需已配置账号（读取 config 与正文/附件
+  文件并构造 MIME）。
+
+## 常用配方
+
+### 同步与文件夹
+
+```bash
+eas-cli folders                                # 服务器文件夹 + 本地 total/unread
+eas-cli sync                                   # 默认收件箱，增量同步
+eas-cli sync -f 垃圾邮件
+eas-cli sync --all                             # 所有邮件类型文件夹
+eas-cli sync --json                            # 结构化结果，含 elapsed_ms
+eas-cli sync --quiet --json                    # 无进度/人类输出，仍输出 JSON
+```
+
+默认只同步 3 个月内邮件（配置文件 `[sync]` 可调 `filter_type=6`、`window_size=25`、
+`max_pages=40`）。`-f` 与 `--all` 互斥（用法错误退出 2）。
+
+### 列表、搜索、读信
+
+```bash
+eas-cli list -f 收件箱 -n 10
+eas-cli list --unread --json
+eas-cli list --reverse --id
+eas-cli search "关键字" -f 收件箱 --unread -n 10 --json
+eas-cli read 1                                 # 收件箱最新一封
+eas-cli read 1 --json
+eas-cli read --latest --reverse -f 收件箱      # 最旧一封
+eas-cli read 1 --html                          # 原始 HTML 正文
+eas-cli read --id 62 --json                    # 当前账号内按本地 id / ServerId 前缀
+eas-cli show 1 --json                          # 元信息（无正文、不联网）
+```
+
+- `list` 默认收件箱、`-n/--limit` 默认 20、`--search TEXT` 本地过滤 subject/from/body。
+- `search` 关键词不能为空（纯空白由 clap 拒绝，退出 2）；匹配 subject/from/body，默认跨当前账号
+  全部本地文件夹（ASCII 大小写不敏感）；`-n` 默认 20。
+- `read` 人类输出含 `ID (ServerId)` 头与正文；`--html` 输出原始 HTML（纯图片 HTML 转文本可能为
+  空，此时用 `--html`）。
+
+### 附件
+
+```bash
+eas-cli attachments 1 --json                 # 先查看附件 id / file_reference
+eas-cli attachments --id 62 --json
+eas-cli download 1 17                        # 17 = 上面输出里的附件 id
+eas-cli download 1 17 -o /tmp/file.bin --json
+```
+
+- 第二个参数是附件本地 id 或 `file_reference`（精确/唯一前缀；可用 `attachments` 查看）。
+  找不到时错误提示 `run \`eas-cli attachments --id <id>\` ...`（不列候选）；只有精确/前缀匹配歧义
+  才列候选（最多 8 项）。提示中的 id 必须带 `--id`（`attachments` 位置参数按 seq 解析），排查前先
+  核对当前账号归属。示例里的 `17` 只是附件 id 形态；不要直接输入 `<...>` 占位，`file_reference`
+  前缀如含 shell 元字符要加引号。
+- 默认保存到 `attachments/<safe_server_id>/<safe_display_name>`；重名（或清洗后同名）自动
+  `-2`/`-3`。**默认目录及 server_id 子目录**要求真实目录（拒绝 symlink/junction/reparse point/
+  非目录）；显式 `-o` 自动创建父目录，拒绝 `..`、空路径、尾部 `/`、非 UTF-8，但**不做**同样的
+  symlink 拒绝检查，使用前确认父目录与已存在目标可信/在授权范围内。
+- 默认重下复用 `local_path` 的条件：候选默认路径与当前 `local_path` 相同（通常此前按默认路径
+  下载）；此前用 `-o` 指到默认目录之外时，下次默认下载不保证复用该路径。
+- 成功取回字节后先备份（目标已存在时）→ 原子写（临时文件 + rename/replace）→ 更新 DB。DB 更新
+  失败时：若覆盖旧文件，仅当当前文件仍是本次写入内容才恢复旧备份；被其他写入改变则保留当前文件
+  与备份并报错；备份缺失不会先删除当前文件。本次新建文件仅在内容仍为本次写入时清理。**覆盖风险**：
+  `-o` 目标已存在时会被覆盖；默认目录重下复用 `local_path` 时也会写回该文件。路径选择/备份/写入/
+  回滚在锁内串行化（Unix 父目录 `flock`，非 Unix 仅进程内互斥）。使用 `-o` 前确认目标不存在或已获
+  用户覆盖授权；大小与元数据不一致只给 warning。
+
+### 发信
+
+```bash
+eas-cli send --to bob@example.com --subject "主题" --body "正文" --dry-run
+eas-cli send --to bob@example.com,carol@example.com --cc dave@example.com \
+  --subject "周报" --body-file report.txt --attach report.pdf --dry-run
+eas-cli send --to bob@example.com --subject "HTML" --body "<b>hi</b>" --html
+printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-file -
+```
+
+- 必须 `--subject` + (`--body` 或 `--body-file`，二选一)；收件人至少一个（`--to/--cc/--bcc`
+  可重复或用逗号分隔）；地址须为 `local@domain`，不能含空白/控制字符/`<>,`。
+- `--body-file -` 读 stdin，不能与 `--pfx-password-stdin` 同用（`invalid input`，
+  退出 1，不是 clap 退出 2）。
+- Bcc 地址写入提交给服务器的 raw MIME `Bcc` 头供路由；**成功输出（human/JSON）、`--dry-run` 摘要
+  与 MIME 摘要**只显示数量（`bcc_count` / `Bcc: (N recipients)`），不展示地址；S/MIME 内层 payload
+  不含 Bcc 头。错误路径中，隐藏 Bcc（不在 To/Cc/From 中可见的 Bcc）在证书查找/校验相关错误
+  （含可见收件人原因、GAL 直接错误、自身证书兜底错误）里以 `[redacted]` 替换；可见收件人的
+  地址/原因仍可能正常显示。
+- 真实发送前先 `--dry-run` 核对。真实发送非幂等、不自动重试；`--no-save-sent` 省略
+  `SaveInSentItems=1`（本服务器上该参数不生效）。
+- S/MIME：`--sign`、`--encrypt` 或两者同用（sign-then-encrypt）；`[smime] default_mode` 仅在未给
+  这两个 flag 时生效。Windows 未配置 pfx 时可使用原生证书库身份/原生 CryptoAPI。详见
+  `references/smime.md`。
+
+### 状态变更（本地校验 → 联网 → 本地更新；失败/不确定时先 sync 核对）
+
+```bash
+eas-cli mark 1 --read
+eas-cli mark 1 --unread
+eas-cli move 1 垃圾邮件
+eas-cli delete 1
+eas-cli delete 1 --permanent
+```
+
+- 失败/结果不确定时按三类处理：
+  1. **明确拒绝**：仅请求前本地校验失败，或可信的失败 Status（Sync 整体/逐项失败 Status、MoveItems
+     `Status != 3`）；本地邮件状态与 SyncKey 不变，服务器未执行。
+  2. **结果不确定**：网络错误/超时、响应异常/解析失败、响应校验不通过（缺响应项、缺/空 SyncKey、
+     `SrcMsgId` 不匹配等）——服务器**可能已执行**。本地 `list`/`show` 只读本地缓存，不能证明服务器
+     未执行；`mark`/`move`/`delete` 均非幂等且不自动重试，**不要直接重试**；优先 `sync` 相关文件夹，
+     必要时用其他可信客户端核实。
+  3. **服务器成功但本地 DB 更新失败**：命令可能退出 1，但服务器已生效。`mark`/`delete` 的 SyncKey
+     与消息状态/删除/relocate 在同一 SQLite 事务原子提交，失败整体回滚（不会只提交 SyncKey 或只
+     更新消息）；`move` 的 relocate 也是单事务。仍应 `sync` 核对，不要直接重复变更。
+- `mark` 必须二选一 `--read`/`--unread`；`mark`/`delete` 需要本地 SyncKey（先 `sync`）。
+- `move` 目标必须是本地已知邮件文件夹（先 `sync` 刷新文件夹表）、邮件类且不能是当前文件夹；成功后
+  本地原地 relocate（保留正文/附件/`local_path`），`local_update` 为 `moved` 或 `merged`。服务器
+  不下发 Sync 变更事件（已知限制）。
+- `delete` 默认移入已删除（`DeletesAsMoves=1`）；`--permanent` 永久删除、不可恢复；`local_update`
+  为 `relocated`/`merged`/`deleted`。
+
+### 监听新邮件（`watch`）
+
+```bash
+eas-cli watch                                  # 监听收件箱，心跳 60s
+eas-cli watch -f 收件箱 -f 垃圾邮件
+eas-cli watch --all --heartbeat 120
+eas-cli watch --once --json                    # 只跑一轮，NDJSON
+```
+
+- 心跳范围 `60..=8000`，默认 60；`-f` 可重复、与 `--all` 互斥；先确保已 `sync`（需本地库和文件夹）。
+  启动校验/解析监听目标只用已有本地表；只有 Ping 有变化并进入增量同步时才 FolderSync 刷新本地
+  文件夹表。
+- 长轮询 Ping；有变化时对变化文件夹分别执行增量 `sync`。`--json` 是 NDJSON：stdout 每行一个对象
+  （`started` / `sync` / `no_changes`），立即 flush；警告与进度写 stderr。`started` 在首次 Ping
+  之前输出，因此首次 Ping 失败（如网络错误退出 4）时 stdout 可能已有 `started`；脚本必须同时检查
+  退出码和已输出事件。
+- 建议在 tmux / 后台 / 独立终端运行；Unix Ctrl-C/SIGINT 退出 130、SIGTERM 143；Windows 上
+  `watch` 未安装全局控制台处理器，Ctrl-C/Ctrl-Break 采用平台默认控制台终止状态（不保证 130；
+  Windows 无 SIGTERM）。
+- 限制：Ping 使用非幂等请求，HTTP 5xx 直接失败（退出码 5，不无限重试）；仅 `Error::Network`
+  指数退避（2s→30s，`--once` 不重试）；本轮**实际同步文件夹数为 0**（`synced == 0`，含 Status=2
+  但只有未监听/重复 folder id）时循环模式短退避 1s，`--once` 输出 `no_changes` 并退出 0。`Status=5`
+  为心跳非法（退出 5），错误含合法范围；服务端建议值可能缺省，不保证总有 `server suggests...`。
+  未监听的变更 folder id 只警告一次并忽略。
+
+### 证书
+
+```bash
+eas-cli certs bob@example.com --json
+eas-cli certs alice@example.com bob@example.com --refresh
+```
+
+默认缓存优先（命中保留原 `cert_cache.source`，可能是 `manual`/`signed_mail` 等；不限于 `gal`/`pfx`），
+未命中查 GAL 并写缓存（source `gal`）；`--refresh` 强制重查。自身证书兜底为 `pfx`（Windows 未配置
+pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结果（`--json` 也会输出数组），再以退出码
+1 报错（stderr 列出原因）。详见 `references/smime.md`。
+
+## 输出与退出码
+
+- 默认 human 输出；`--json` 输出 pretty JSON 到 stdout（`watch --json` 例外：NDJSON 单行）。
+- 错误与输出通道的规则与例外：
+  - 常规错误写 stderr，格式 `eas-cli: <category>: ...`；clap 用法错误（退出 2）格式是
+    `error: ...`，**可能**附 `Usage: ...`（不保证总有）。
+  - stderr 不只错误：进度、提示、警告也写 stderr（如 `read` 的 `eas-cli: warning: ...`、
+    `watch` 进度/`warning:`、`sync` 进度）。
+  - 出错时 stdout 通常为空，例外：`certs` 缺失证书会先输出结果（含完整 JSON）再 stderr 报错
+    （退出 1）；流式 `watch --json` 先输出 `started` 后再失败（如首次 Ping 网络错误退出 4），
+    脚本必须同时检查退出码和已输出事件。
+  - human 模式 `sync` 的摘要与 `max_pages` 警告写 stdout（`--quiet` 会一并抑制；`--json` 看
+    `hit_max_pages` 字段）。
+- 退出码：
+  - `0` 成功（含部分降级：正文/HTML Fetch 失败——含 Fetch 期间 HTTP 401/403，无论本地有无内容——以及凭据解析 Auth 失败但本地有可展示内容时：warning + 退出 0；正文阶段通过后的 S/MIME 失败/身份复查错误返回 `unverified` + `error`；`--once` 无变化）。
+  - `1` 一般/配置/输入/数据库错误（未登录、非法 target、缺本地数据、语义校验失败如 heartbeat 越界、无收件人、`--pfx-password-stdin` 与 `--body-file -` 同用；目标解析/正文阶段及 `download` 的身份复查失败）。
+  - `2` 用法错误（clap：未知子命令、缺必填参数、冲突参数如 `-f`+`--all`、空 search query）。
+  - `3` 认证失败（Keychain / Windows Credential Manager 无凭据或读取失败、HTTP 401/403；Linux/其他非 Windows 非 macOS 无可用系统凭据库，未设 `EAS_PASSWORD` 也归此类）。**例外**：`read`/`smime show` 正文/HTML Fetch 期间的 HTTP 401/403 被降级为 warning + 退出 0（`fetch_warning`/`html_fetch_warning`）；S/MIME 附件阶段的凭据/Fetch 失败（含 Fetch 期间 401/403）在正文阶段通过后降级为 `unverified` + `error`、退出 0；凭据解析阶段 Auth 失败在本地无可展示内容时仍退出 3。
+  - `4` 网络错误（连接失败/超时耗尽）。
+  - `5` 协议/服务器 Status/WBXML 错误（含 HTTP 5xx、3xx 重定向、Sync/ItemOperations Status 非成功）。
+  - `130`/`143` 被 SIGINT/SIGTERM 中断（Unix）；Windows 仅交互式 `login` 密码读取注册了控制台
+    处理器，Ctrl-C/Ctrl-Break 会恢复回显并以 `130` 退出（无 SIGTERM）；`watch` 等其他命令未安装
+    全局处理器，中断采用平台默认控制台终止状态（不保证 `130`）。
+- JSON 形状速查（字段细节见 `references/commands.md`）：`list` = `[{seq, ...message}]`；
+  `search` = `[{...message, folder_server_id, folder_name}]`；`show` = 对象；`read` = message 字段 +
+  额外 HTML/fetch/smime 字段；`attachments` = `[attachment]`；`download` = 对象；`sync` =
+  `{folders, elapsed_ms}`；`folders` = `[folder row]`；`send` = `{sent, dry_run, ...}`；
+  `mark`/`move`/`delete` = 对象；`certs` = `[{email, ..., error?}]`；`smime show` =
+  `{message, smime, fetched, fetch_warning}`。
+- 脚本使用建议：检查退出码，解析 `--json`，不要解析 human 表格；不要把 stderr 当成功数据。
+
+## 安全与确认边界
+
+- **凭据**：macOS 用原生 Security framework 通用密码项（service `eas-cli`，account 为邮箱），
+  不经过外部 `security` CLI 或命令行参数，支持长 UTF-8/换行与更新语义；Windows 用 Credential Manager
+  通用凭据（TargetName `eas-cli:<email>`）。Linux/其他非 Windows 非 macOS 无可用系统凭据库（占位后端
+  读取固定失败、写入报仅 macOS 可用），需设置 `EAS_PASSWORD`。`EAS_PASSWORD` 非空时临时覆盖，供脚本/测试。
+  非交互登录用
+  `eas-cli login --email you@example.com --server mail.example.com --password-stdin`
+  （密码只从 stdin 第一行读）。**不要由你**把密码写进命令行参数、日志、文件、提交或回复；不读取
+  用户的密码库/密码笔记；不自行打开或导出 `.pfx`/`.p12`/私钥文件。pfx 密码只经
+  `[smime] pfx_password_env` 指定的环境变量（默认 `EAS_PFX_PASSWORD`）或
+  `--pfx-password-stdin` 传给子进程；不要在命令行内联设置 `EAS_PFX_PASSWORD` 等变量为值
+  （会覆盖已有环境变量并进入 shell 历史），预先在环境中设置或走 stdin。`security cms` 仅用于 macOS
+  未配置 pfx 时的 S/MIME 收信，不是登录凭据路径。
+- **外发/破坏性操作**：真实 `send`、`delete --permanent`、批量 `move`/`delete`/`mark` 前先向用户
+  确认（除非用户已明确要求）；发信前先用 `--dry-run` 核对。`delete` 默认进已删除，`--permanent`
+  不可恢复。
+- **输入校验**：`--server` 必须是裸主机名（不带 `https://`、端口或路径）；`--email` 必须为
+  `local@domain`；非法输入在联网前报错（退出码 1）。
+- **隐私**：不要把真实邮箱内容、地址、凭据写进仓库或临时文件；演练用隔离 `HOME`（Linux 同时隔离
+  `XDG_DATA_HOME`；Windows 为 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`）/`--config` 和合成数据。
+  不要把解密后的私密邮件内容或
+  凭据写入日志、提交或共享位置（除非用户明确要求并知情）。
+- **失败 stderr 脱敏**：`send` 证书查找/校验相关错误中的隐藏 Bcc 地址（不在 To/Cc/From 中）会替换
+  为 `[redacted]`；可见收件人地址/原因仍可能出现在 stderr 中。向用户汇报时按需最小化地址，不要
+  把原始 stderr 无谓地扩散到共享位置。
+
+## 已知限制/易错点（详见 `references/troubleshooting.md`）
+
+- `SaveInSentItems=1` 在本服务器不生效：发出的信不会自动出现在「已发送」。
+- `move` 后服务器不下发 Sync 变更事件，本地即时 relocate；其他客户端/全量同步前可能不一致。
+- 签名邮件 `smime.p7s`（detached）因 EAS `Body` 不是原始签名 MIME，验签可能返回
+  `verification_failed`（不会冒充 valid）。
+- macOS 未配置 pfx 时 `security cms` 走登录钥匙串可能弹授权框（锁屏/无人值守会等待）；Windows
+  未配置 pfx 时原生证书库可能触发智能卡/PIN 提示；Linux/其他非 Windows 非 macOS 无 macOS 登录钥匙串
+  或 Windows 证书库，需用 `EAS_PASSWORD` + 显式 `[smime] pfx_path` + OpenSSL，未配置 pfx 时不能解密/签名。
+  自动化建议 `[smime] pfx_path` + 预先在环境中设置密码（不要在命令行内联赋值）。Windows 原生解密/验签/签名
+  不依赖 openssl，但证书元数据解析（`certs`、加密收件人校验）仍需 `openssl x509`。
+- `certs` 全缓存命中仍需要配置/凭据与 Transport 构造（虽不发请求）。
+- `watch` 的 Ping HTTP 5xx 不重试直接失败；只有网络错误才退避重试；`Status=5` 的
+  `server suggests...` 可能缺省；`--once` 在 `synced == 0`（含 Status=2 仅未监听变化）时输出
+  `no_changes` 并退出 0。
+- HTML 转文本对纯图片/无文字 HTML 可能为空，用 `read --html` 看原始 HTML。
+- 数据库 schema v1→v2 自动迁移（新增 `body_html`/`html_state`，旧数据保留）；本地命令打开 DB 时
+  可能创建/迁移 schema。
+- **`--id` 与共享 DB**：同一数据目录所有账号共享 DB，`--config` 不隔离；`--id` 在当前账号范围解析
+  （忽略 `-f`，其他账号视为未找到）；先用当前账号 `list`/`search`/`show` 确认归属，不要拿来源
+  不明的缓存 id 直接变更/下载。
+- **Bcc 错误脱敏**：`send` 的证书查找/校验相关错误会隐藏 Bcc（`[redacted]`），但可见收件人地址/
+  原因仍可能显示；向用户汇报时按需最小化地址。
+- **`read` 的离线条件**：正文/HTML 阶段先执行且可能与 S/MIME 附件 Fetch 独立；正文为空但 HTML
+  已完整缓存可本地转换（不联网不取凭据）；缺本地可读 `smime.p7m`/`p7s` 时即使正文/HTML 已 `full`
+  仍可能解析凭据并 Fetch（仅正文阶段通过后才可能降级 `unverified`、退出 0；正文/HTML Fetch 失败
+  ——含 Fetch 期间 401/403——一律降级 warning + 退出 0，而凭据解析 Auth 失败且本地无可展示内容这类
+  正文阶段直接错误会退出 3、不进入附件降级）；严格离线用 `show`/`list`/`search`/`attachments`。
+- **默认收件箱不固定 server_id**：省略 `-f` 按 type=2 解析（`1` 只是常见示例）；不要硬编码
+  `-f 1`。
+- **跨平台路径/凭据**：官方完整支持 macOS / Windows；Linux 仅有限路径可用（`EAS_PASSWORD` +
+  显式 `[smime] pfx_path` + OpenSSL，无可用系统凭据库，未配置 pfx 不能用 macOS 登录钥匙串/`security cms`）。
+  配置 macOS/Linux `~/.config/eas-cli/config.toml`、Windows `%APPDATA%\eas-cli\config.toml`（兼容 legacy）；
+  数据 macOS `~/Library/Application Support/eas-cli`、Windows `%LOCALAPPDATA%\eas-cli`（其他 Unix 用
+  `dirs::data_dir()/eas-cli`，Linux 下取 `XDG_DATA_HOME` 或 `$HOME/.local/share`）；`--config` 只切配置不切 DB。
+- **状态变更不确定**：网络/超时/响应异常/响应校验失败不要凭本地 `list`/`show` 判断未执行或直接
+  重试；先 `sync` 相关文件夹，必要时用其他可信客户端核实。
+- 常见错误：未登录/配置缺失（退出 1，先 `login`）；认证失败（退出 3）；本地无缓存（先 `sync`）；
+  `mark`/`delete` 缺本地 SyncKey（先 `sync`）；seq 漂移（改用 `--id` 或重新 `list`/`show`）；
+  seq 越界是 `configuration error`（退出 1）；用法错误（退出 2，看 `--help`）。
