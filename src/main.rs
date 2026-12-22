@@ -1956,11 +1956,24 @@ fn fetch_for_read_mode(
             } else {
                 read_service::apply_html_fallback(store, message)?
             };
-            Ok(read_service::ReadFetchOutcome {
-                warning: Some(format!(
+            let warning = if html && !html_cached && !body_empty {
+                format!(
+                    "failed to resolve credentials for {}: {err}; no cached HTML, showing locally cached plain-text body",
+                    account.email
+                )
+            } else if html && html_cached {
+                format!(
+                    "failed to resolve credentials for {}: {err}; showing cached HTML",
+                    account.email
+                )
+            } else {
+                format!(
                     "failed to resolve credentials for {}: {err}; showing locally cached content",
                     account.email
-                )),
+                )
+            };
+            Ok(read_service::ReadFetchOutcome {
+                warning: Some(warning),
                 html_fallback_used,
                 ..read_service::ReadFetchOutcome::default()
             })
@@ -2003,6 +2016,9 @@ impl<'a> Serialize for ReadOutput<'a> {
                 map.serialize_entry(&key, &value)?;
             }
         }
+        // `StoredMessage` 通用序列化刻意跳过 `body_html`（避免 list/search JSON 膨胀）；
+        // `read` 输出显式包含该字段：无缓存时写 null，key 始终存在。
+        map.serialize_entry("body_html", &self.message.body_html)?;
         map.serialize_entry("fetched", &self.fetched)?;
         map.serialize_entry("truncated", &self.truncated)?;
         map.serialize_entry("fetch_warning", &self.fetch_warning)?;
@@ -2626,6 +2642,13 @@ fn format_html_message_detail(
             &mut out,
             result.body_text.as_deref().or(message.body_text.as_deref()),
         );
+    } else if let Some(text) = message
+        .body_text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        // 无 HTML 缓存但本地有纯文本时展示纯文本兜底（与降级警告语义一致）。
+        push_body_text(&mut out, Some(text));
     } else {
         out.push_str("(empty body)\n");
     }
@@ -4279,11 +4302,22 @@ mod tests {
         );
 
         // --html 且 HTML 仅 partial：需要联网；Auth 失败时若本地已有缓存则降级。
-        store
-            .update_message_html(message_id, "<p>partial</p>", "full")
+        let partial_id = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "1:partial-html".to_string(),
+                    body_text: Some("Plain fallback".to_string()),
+                    body_state: "full".to_string(),
+                    ..NewMessage::default()
+                },
+            )
             .unwrap();
-        let mut message = store.get_message(message_id).unwrap().unwrap();
-        message.html_state = "partial".to_string();
+        store
+            .update_message_html(partial_id, "<p>partial</p>", "partial")
+            .unwrap();
+        let mut message = store.get_message(partial_id).unwrap().unwrap();
+        assert_eq!(message.html_state, "partial");
         let calls = Cell::new(0);
         let outcome = fetch_for_read_mode(&store, &account, &mut message, false, true, &|_email| {
             calls.set(calls.get() + 1);
@@ -4293,8 +4327,41 @@ mod tests {
         assert_eq!(calls.get(), 1);
         let warning = outcome.html_warning.or(outcome.warning).expect("warning");
         assert!(warning.contains("credentials"), "warning={warning}");
-        assert!(warning.contains("cached"), "warning={warning}");
+        assert!(warning.contains("cached HTML"), "warning={warning}");
         assert_eq!(message.body_html.as_deref(), Some("<p>partial</p>"));
+        assert_eq!(message.html_state, "partial");
+        let stored = store.get_message(partial_id).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>partial</p>"));
+        assert_eq!(stored.html_state, "partial");
+
+        // --html 且只有纯文本缓存 + Auth 失败：警告明确说明无 HTML 缓存，human 输出展示纯文本兜底。
+        let plain_id = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "1:plain-only".to_string(),
+                    body_text: Some("Plain cached body".to_string()),
+                    body_state: "full".to_string(),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        let mut plain = store.get_message(plain_id).unwrap().unwrap();
+        let calls = Cell::new(0);
+        let outcome = fetch_for_read_mode(&store, &account, &mut plain, false, true, &|_email| {
+            calls.set(calls.get() + 1);
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect("auth failure should degrade to cached plain text");
+        assert_eq!(calls.get(), 1);
+        let warning = outcome.html_warning.or(outcome.warning).expect("warning");
+        assert!(warning.contains("credentials"), "warning={warning}");
+        assert!(warning.contains("no cached HTML"), "warning={warning}");
+        assert!(warning.contains("plain-text"), "warning={warning}");
+        assert!(plain.body_html.is_none());
+        let detail = format_html_message_detail(&plain, None, None);
+        assert!(detail.contains("Plain cached body"), "{detail}");
+        assert!(!detail.contains("(empty body)"), "{detail}");
 
         // 本地既无正文也无 HTML 缓存：Auth 错误照常返回。
         let empty_id = store
@@ -4476,8 +4543,9 @@ mod tests {
         assert_eq!(value["html_fetch_warning"], serde_json::Value::Null);
         assert_eq!(value["html_fallback_used"], false);
         assert_eq!(value["html_state"], "missing");
-        // 未缓存 HTML 时不输出 body_html 字段（避免 list/search JSON 膨胀）。
-        assert!(value.get("body_html").is_none());
+        // read 输出始终包含 body_html 字段：无缓存时为 null（key 不省略）。
+        assert!(value.get("body_html").is_some());
+        assert_eq!(value["body_html"], serde_json::Value::Null);
         // 无 S/MIME 时 smime 保持消息原值（null），旧 JSON 语义兼容。
         assert_eq!(value["smime"], serde_json::Value::Null);
     }

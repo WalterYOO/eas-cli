@@ -1080,7 +1080,8 @@ fn read_html_shows_raw_html_json_fields_and_default_html_fallback_offline() {
     let value = json_out(&out);
     assert_eq!(value["body_text"], "plain body");
     assert_eq!(value["html_state"], "missing");
-    assert!(value.get("body_html").is_none());
+    assert!(value.get("body_html").is_some());
+    assert_eq!(value["body_html"], serde_json::Value::Null);
 
     // 无本地数据/参数错误行为与默认 read 一致。
     let err = assert_fails_with(
@@ -1445,4 +1446,42 @@ fn attachments_and_mutating_commands_resolve_seq_and_id_offline() {
         ),
         "--id",
     );
+}
+
+#[test]
+fn list_and_search_json_omit_body_html_offline() {
+    let (tmp, config) = setup_html_mail_fixture("list-search-html");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+    let raw_html = "<html><body><p>Hello <b>HTML</b> &amp; more</p></body></html>";
+
+    // list --json：不输出 body_html（即使本地有缓存），也不泄漏原始 HTML；html_state 仍保留。
+    let out = run(&["--json", "--config", cfg, "list"], home, Stdio::null());
+    let raw = stdout(&out);
+    assert!(!raw.contains("body_html"), "stdout={raw}");
+    assert!(!raw.contains(raw_html), "stdout={raw}");
+    assert!(!raw.contains("<b>HTML</b>"), "stdout={raw}");
+    let rows = json_out(&out);
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let html_row = rows.iter().find(|row| row["id"] == 1).unwrap();
+    assert_eq!(html_row["html_state"], "full");
+    assert!(html_row.get("body_html").is_none());
+    assert!(rows.iter().all(|row| row.get("body_html").is_none()));
+
+    // search --json：同样不包含 body_html，仅保留 html_state。
+    let out = run(
+        &["--json", "--config", cfg, "search", "HTML"],
+        home,
+        Stdio::null(),
+    );
+    let raw = stdout(&out);
+    assert!(!raw.contains("body_html"), "stdout={raw}");
+    assert!(!raw.contains(raw_html), "stdout={raw}");
+    assert!(!raw.contains("<b>HTML</b>"), "stdout={raw}");
+    let rows = json_out(&out);
+    let rows = rows.as_array().unwrap();
+    assert!(!rows.is_empty(), "search should match HTML fixture: {raw}");
+    assert!(rows.iter().all(|row| row.get("body_html").is_none()));
+    assert!(rows.iter().all(|row| row.get("html_state").is_some()));
 }

@@ -14,6 +14,7 @@ pub fn html_to_text(html: &str) -> String {
     let chars: Vec<char> = html.chars().collect();
     let mut out = String::new();
     let mut anchors: Vec<(Option<String>, usize)> = Vec::new();
+    let mut table_cells: Vec<usize> = Vec::new();
     let mut i = 0;
     let len = chars.len();
 
@@ -44,10 +45,20 @@ pub fn html_to_text(html: &str) -> String {
             continue;
         }
 
-        let Some(tag) = parse_tag(&chars, i) else {
-            push_text(&mut out, "<");
-            i += 1;
-            continue;
+        let tag = match parse_tag(&chars, i) {
+            TagParse::Tag(tag) => tag,
+            TagParse::NoClosingGt => {
+                // 剩余部分不存在可作为标签结束的 `>`：整体按文本处理，避免重复扫描 O(n²)。
+                let raw: String = chars[i..].iter().collect();
+                let decoded = decode_entities(&raw);
+                push_text(&mut out, &decoded);
+                break;
+            }
+            TagParse::NotTag => {
+                push_text(&mut out, "<");
+                i += 1;
+                continue;
+            }
         };
         i = tag.end;
 
@@ -58,6 +69,17 @@ pub fn html_to_text(html: &str) -> String {
                         append_anchor_suffix(&mut out, mark, href.as_deref());
                     }
                 }
+                "tr" => {
+                    push_break(&mut out, 1);
+                    if let Some(cells) = table_cells.last_mut() {
+                        *cells = 0;
+                    }
+                }
+                "table" => {
+                    table_cells.pop();
+                    push_break(&mut out, 2);
+                }
+                "td" | "th" => {}
                 name => {
                     if let Some(newlines) = closing_block_newlines(name) {
                         push_break(&mut out, newlines);
@@ -86,6 +108,24 @@ pub fn html_to_text(html: &str) -> String {
                 out.push_str("- ");
             }
             "hr" => push_break(&mut out, 2),
+            "table" => {
+                push_break(&mut out, 2);
+                table_cells.push(0);
+            }
+            "tr" => {
+                if let Some(cells) = table_cells.last_mut() {
+                    *cells = 0;
+                }
+                push_break(&mut out, 1);
+            }
+            "td" | "th" => {
+                if let Some(cells) = table_cells.last_mut() {
+                    if *cells > 0 {
+                        push_cell_separator(&mut out);
+                    }
+                    *cells += 1;
+                }
+            }
             name => {
                 if let Some(newlines) = opening_block_newlines(name) {
                     push_break(&mut out, newlines);
@@ -102,6 +142,13 @@ pub fn html_to_text(html: &str) -> String {
     normalize_output(&out)
 }
 
+enum TagParse {
+    Tag(Tag),
+    NotTag,
+    /// 从当前 `<` 之后找不到任何可以作为标签结束的 `>`。
+    NoClosingGt,
+}
+
 struct Tag {
     closing: bool,
     name: String,
@@ -110,7 +157,7 @@ struct Tag {
     end: usize,
 }
 
-fn parse_tag(chars: &[char], start: usize) -> Option<Tag> {
+fn parse_tag(chars: &[char], start: usize) -> TagParse {
     let len = chars.len();
     let mut j = start + 1;
     let closing = j < len && chars[j] == '/';
@@ -118,7 +165,7 @@ fn parse_tag(chars: &[char], start: usize) -> Option<Tag> {
         j += 1;
     }
     if j >= len || !chars[j].is_ascii_alphabetic() {
-        return None;
+        return TagParse::NotTag;
     }
     let name_start = j;
     while j < len
@@ -134,7 +181,9 @@ fn parse_tag(chars: &[char], start: usize) -> Option<Tag> {
         .collect::<String>()
         .to_ascii_lowercase();
     let attrs_start = j;
-    let gt = find_tag_end(chars, j)?;
+    let Some(gt) = find_tag_end(chars, j) else {
+        return TagParse::NoClosingGt;
+    };
     let mut trimmed_end = gt;
     while trimmed_end > attrs_start && chars[trimmed_end - 1].is_whitespace() {
         trimmed_end -= 1;
@@ -146,7 +195,7 @@ fn parse_tag(chars: &[char], start: usize) -> Option<Tag> {
         trimmed_end
     };
     let attrs: String = chars[attrs_start..attrs_end].iter().collect();
-    Some(Tag {
+    TagParse::Tag(Tag {
         closing,
         name,
         attrs,
@@ -213,7 +262,7 @@ fn skip_raw_element(chars: &[char], start: usize, name: &str) -> usize {
         let matched = chars[j..j + needle.len()]
             .iter()
             .zip(needle.iter())
-            .all(|(a, b)| a.to_ascii_lowercase() == *b);
+            .all(|(a, b)| a.eq_ignore_ascii_case(b));
         if matched {
             let after = j + needle.len();
             if after >= len
@@ -299,11 +348,19 @@ fn append_anchor_suffix(out: &mut String, mark: usize, href: Option<&str>) {
         return;
     }
     // `mark` 由 `out.len()` 记录，始终位于 UTF-8 字符边界。
-    let text = out[mark..].trim().to_string();
-    if text.is_empty() {
+    let (is_empty, differs) = {
+        let text = out.get(mark..).unwrap_or("").trim();
+        (
+            text.is_empty(),
+            !text.is_empty() && !text.eq_ignore_ascii_case(url),
+        )
+    };
+    if is_empty {
         out.push_str(url);
-    } else if !text.eq_ignore_ascii_case(url) {
-        out.push_str(&format!(" ({url})"));
+    } else if differs {
+        out.push_str(" (");
+        out.push_str(url);
+        out.push(')');
     }
 }
 
@@ -341,6 +398,14 @@ fn closing_block_newlines(name: &str) -> Option<usize> {
 fn trim_trailing_spaces(out: &mut String) {
     while out.ends_with(' ') || out.ends_with('\t') {
         out.pop();
+    }
+}
+
+/// 表格单元格分隔：非行首时补一个空格（避免与已有空格/换行重复）。
+fn push_cell_separator(out: &mut String) {
+    trim_trailing_spaces(out);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push(' ');
     }
 }
 
@@ -407,26 +472,51 @@ fn normalize_output(raw: &str) -> String {
     result
 }
 
+/// 解码 HTML 实体。线性扫描：每个 `&` 只在最多 32 字节的窗口内查找 `;`，
+/// 超限或遇到非实体字符立即按普通文本处理，避免重复 `&` 导致 O(n²)。
 fn decode_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find('&') {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos..];
-        if let Some(semi) = after.find(';') {
-            if semi > 1 && semi <= 32 {
-                let entity = &after[1..semi];
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        if bytes[i] != b'&' {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != b'&' {
+                i += 1;
+            }
+            out.push_str(&input[start..i]);
+            continue;
+        }
+        // `&` 之后最多 32 字节的实体名/数字，再跟一个 `;`。
+        let limit = (i + 34).min(len);
+        let mut j = i + 1;
+        let mut semi = None;
+        while j < limit {
+            let byte = bytes[j];
+            if byte == b';' {
+                semi = Some(j);
+                break;
+            }
+            if !(byte.is_ascii_alphanumeric() || byte == b'#') {
+                break;
+            }
+            j += 1;
+        }
+        if let Some(end) = semi {
+            if end > i + 1 {
+                let entity = &input[i + 1..end];
                 if let Some(decoded) = decode_entity(entity) {
                     out.push_str(&decoded);
-                    rest = &after[semi + 1..];
+                    i = end + 1;
                     continue;
                 }
             }
         }
         out.push('&');
-        rest = &after[1..];
+        i += 1;
     }
-    out.push_str(rest);
     out
 }
 
@@ -601,5 +691,66 @@ mod tests {
         // 孤立 `<` 与不完整标签都安全。
         assert_eq!(html_to_text("1 < 2"), "1 < 2");
         assert_eq!(html_to_text("text <a"), "text <a");
+    }
+
+    #[test]
+    fn separates_table_cells_and_rows_including_nested_and_empty_cells() {
+        assert_eq!(
+            html_to_text("<table><tr><td>a</td><td>b</td></tr></table>"),
+            "a b"
+        );
+        assert_eq!(
+            html_to_text(
+                "<table><tr><th>Name</th><th>Value</th></tr>\
+                 <tr><td>alpha</td><td>1</td></tr><tr><td>beta</td><td>2</td></tr></table>"
+            ),
+            "Name Value\nalpha 1\nbeta 2"
+        );
+        // 空单元格不会把相邻内容粘连，也不产生多余空格。
+        let empty = html_to_text(
+            "<table><tr><td>a</td><td></td><td>c</td></tr><tr><td></td><td>d</td></tr></table>",
+        );
+        assert_eq!(empty, "a c\nd");
+        // 嵌套表格：内外层单元格都能分开，不 panic。
+        let nested = html_to_text(
+            "<table><tr><td>outer1<table><tr><td>in1</td><td>in2</td></tr></table></td>\
+             <td>outer2</td></tr></table>",
+        );
+        assert!(nested.contains("in1 in2"), "{nested}");
+        assert!(nested.contains("outer2"), "{nested}");
+        assert!(nested.contains("outer1"), "{nested}");
+        assert!(!nested.contains("outer1in1"), "{nested}");
+    }
+
+    #[test]
+    fn handles_large_pathological_inputs_linearly() {
+        // 重复 `&`（无分号）：实体窗口受限，不能 O(n²)。
+        let amps = "&".repeat(200_000);
+        let out = html_to_text(&amps);
+        assert_eq!(out.len(), amps.len());
+
+        // 重复未闭合标签 `<a`：没有 `>` 时整个剩余输入按文本处理。
+        let unclosed = "<a".repeat(100_000);
+        let out = html_to_text(&unclosed);
+        assert_eq!(out.len(), unclosed.len());
+        assert!(!out.contains("\n"));
+
+        // 重复孤立 `<`：逐个按文本处理。
+        let angles = "<".repeat(200_000);
+        let out = html_to_text(&angles);
+        assert_eq!(out.len(), angles.len());
+
+        // 重复 `&name`（无分号）。
+        let named = "&nbsp".repeat(30_000);
+        let out = html_to_text(&named);
+        assert_eq!(out.len(), named.len());
+
+        // 大量未闭合 script/style 不 panic，且内容不泄漏。
+        let scripts = "<script>x".repeat(20_000);
+        assert_eq!(html_to_text(&scripts), "");
+        let styles = "<style>y".repeat(20_000);
+        assert_eq!(html_to_text(&styles), "");
+        let head = "<head>z".repeat(20_000);
+        assert_eq!(html_to_text(&head), "");
     }
 }

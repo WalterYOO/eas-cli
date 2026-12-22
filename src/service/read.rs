@@ -360,7 +360,8 @@ pub fn ensure_full_body(
 /// - 成功非空且未截断 → `body_html` + `html_state='full'`；
 /// - `Truncated=1` → 仅保存 `partial`（不把已有 `full` 降级）；
 /// - 空/缺失 Data → 保留现状并返回 warning；
-/// - 服务器返回的 `Body/Type` 明确不是 2（例如仍为 1）→ 不写入 `body_html`，返回 warning；
+/// - 服务器返回的 `Body/Type` 明确不是 2（例如仍为 1）、或节点存在但无法解析（如 `300`）
+///   → 不写入 `body_html`，返回 warning；只有 `Type` 节点完全缺失才按未知容忍；
 /// - 已知 S/MIME 加密邮件的自动 Fetch 不请求服务器（保留 `smime_hint` 语义）；
 ///   `force_fetch` 时与其他 Fetch 一致会请求并在响应后提示加密、不缓存。
 pub fn ensure_html_body(
@@ -416,15 +417,25 @@ pub fn ensure_html_body(
                     )),
                 });
             }
-            if let Some(body_type) = fetched_body.body_type {
-                if body_type != item_ops::BODY_TYPE_HTML {
+            if fetched_body.body_type != Some(item_ops::BODY_TYPE_HTML) {
+                let type_warning = if let Some(body_type) = fetched_body.body_type {
+                    Some(format!(
+                        "server returned body type {} instead of HTML (2) for message {}; keeping existing HTML state",
+                        body_type, message.server_id
+                    ))
+                } else {
+                    fetched_body.body_type_raw.as_deref().map(|raw| {
+                        format!(
+                            "server returned invalid body type {:?} instead of HTML (2) for message {}; keeping existing HTML state",
+                            raw, message.server_id
+                        )
+                    })
+                };
+                if let Some(warning) = type_warning {
                     return Ok(FetchOutcome {
                         fetched: true,
                         truncated,
-                        warning: Some(format!(
-                            "server returned body type {} instead of HTML (2) for message {}; keeping existing HTML state",
-                            body_type, message.server_id
-                        )),
+                        warning: Some(warning),
                     });
                 }
             }
@@ -1658,6 +1669,52 @@ mod tests {
         let stored = store.get_message(wrong_id).unwrap().unwrap();
         assert_eq!(stored.body_html, None);
         assert_eq!(stored.html_state, BODY_STATE_MISSING);
+
+        // 服务器返回无法解析的 Type=300：明确拒绝，不能当作缺失 Type 接受缓存。
+        let invalid_id = insert_message(
+            &store,
+            folder_id,
+            "1:invalid-type",
+            BODY_STATE_MISSING,
+            None,
+        );
+        let invalid_type = body_with_type("300", Some("<p>should not cache</p>"), None, Some("20"));
+        let transport = MockTransport::new(vec![MockReply::Ok(fetch_response_body_node(
+            "1",
+            Some(invalid_type),
+        ))]);
+        let mut message = store.get_message(invalid_id).unwrap().unwrap();
+        let outcome = ensure_html_body(&store, &transport, &mut message, false).unwrap();
+        assert!(outcome.fetched);
+        let warning = outcome.warning.expect("invalid type warning");
+        assert!(warning.contains("invalid body type"), "warning={warning}");
+        assert!(warning.contains("300"), "warning={warning}");
+        assert_eq!(message.body_html, None);
+        assert_eq!(message.html_state, BODY_STATE_MISSING);
+        let stored = store.get_message(invalid_id).unwrap().unwrap();
+        assert_eq!(stored.body_html, None);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
+
+        // Type 节点完全缺失：允许容忍并缓存 HTML。
+        let no_type_id = insert_message(&store, folder_id, "1:no-type", BODY_STATE_MISSING, None);
+        let no_type = body_node(vec![WbxmlNode::text(
+            PAGE_ASB,
+            "Data",
+            "<p>no type html</p>",
+        )]);
+        let transport = MockTransport::new(vec![MockReply::Ok(fetch_response_body_node(
+            "1",
+            Some(no_type),
+        ))]);
+        let mut message = store.get_message(no_type_id).unwrap().unwrap();
+        let outcome = ensure_html_body(&store, &transport, &mut message, false).unwrap();
+        assert!(outcome.fetched);
+        assert!(outcome.warning.is_none(), "warning={:?}", outcome.warning);
+        assert_eq!(message.body_html.as_deref(), Some("<p>no type html</p>"));
+        assert_eq!(message.html_state, BODY_STATE_FULL);
+        let stored = store.get_message(no_type_id).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>no type html</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
 
         // 网络错误：保留已有纯文本与部分 HTML，返回 warning。
         let net_id = insert_message(

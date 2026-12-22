@@ -89,8 +89,9 @@ pub struct StoredMessage {
     pub message_class: Option<String>,
     pub body_text: Option<String>,
     pub body_state: String,
-    /// 缓存的原始 HTML 正文；未缓存时不序列化（避免 list/search JSON 膨胀）。
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// 缓存的原始 HTML 正文；不在 `StoredMessage` 通用 JSON 中序列化（避免
+    /// `list --json` / `search --json` 被大体积 HTML 膨胀），仅由 `read` 输出显式包含。
+    #[serde(skip_serializing)]
     pub body_html: Option<String>,
     /// HTML 正文状态：missing / partial / full（与 `body_state` 取值一致）。
     pub html_state: String,
@@ -1357,8 +1358,8 @@ fn normalize_received_at(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// 合并正文状态：已有 full 永不降级为 partial/missing；partial/missing 可升级为 full。
-/// 合并 HTML 状态：空 HTML 不覆盖；已有 full 永不降级。
+/// 合并 HTML 状态：与 [`merge_body`] 语义一致——空 HTML 不覆盖；已有 full 永不降级；
+/// `missing` 不覆盖已有 `partial`。
 fn merge_html(
     old_html: Option<&str>,
     old_state: &str,
@@ -1371,7 +1372,18 @@ fn merge_html(
     if old_state == BODY_STATE_FULL && new_state != BODY_STATE_FULL {
         return (old_html.map(str::to_string), BODY_STATE_FULL.to_string());
     }
-    (Some(new_html.to_string()), new_state.to_string())
+    match new_state {
+        BODY_STATE_FULL => (Some(new_html.to_string()), BODY_STATE_FULL.to_string()),
+        BODY_STATE_PARTIAL => (Some(new_html.to_string()), BODY_STATE_PARTIAL.to_string()),
+        BODY_STATE_MISSING => {
+            if old_state == BODY_STATE_PARTIAL {
+                (old_html.map(str::to_string), BODY_STATE_PARTIAL.to_string())
+            } else {
+                (None, BODY_STATE_MISSING.to_string())
+            }
+        }
+        other => (Some(new_html.to_string()), other.to_string()),
+    }
 }
 
 fn merge_body(
@@ -2882,9 +2894,12 @@ PRAGMA user_version = 1;
         let stored = store.get_message(id).unwrap().unwrap();
         assert_eq!(stored.body_html.as_deref(), Some("<p>full</p>"));
         assert_eq!(stored.html_state, BODY_STATE_FULL);
+        // body_html 不出现在 StoredMessage 通用 JSON 中（由 read 输出显式提供）。
         let value = serde_json::to_value(&stored).unwrap();
-        assert_eq!(value["body_html"], "<p>full</p>");
+        assert!(value.get("body_html").is_none(), "{value}");
         assert_eq!(value["html_state"], BODY_STATE_FULL);
+        let raw = serde_json::to_string(&stored).unwrap();
+        assert!(!raw.contains("<p>full</p>"), "{raw}");
 
         // full 不被 partial/missing/空 HTML 降级或覆盖。
         assert!(store
@@ -2968,6 +2983,46 @@ PRAGMA user_version = 1;
         assert!(!store
             .update_message_html_and_body(id2, "", BODY_STATE_FULL, "x", BODY_STATE_FULL)
             .unwrap());
+
+        // merge_html 与 merge_body 一致：missing 不覆盖已有 partial（非空 HTML 也不行）。
+        let id3 = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "html-3".to_string(),
+                    body_text: None,
+                    body_state: BODY_STATE_MISSING.to_string(),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        assert!(store
+            .update_message_html(id3, "<p>partial kept</p>", BODY_STATE_PARTIAL)
+            .unwrap());
+        assert!(store
+            .update_message_html(id3, "<p>missing must not replace</p>", BODY_STATE_MISSING)
+            .unwrap());
+        let stored = store.get_message(id3).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>partial kept</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_PARTIAL);
+        // 从 missing 写 missing 同样不保存非空 HTML（与 merge_body 一致）。
+        let id4 = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "html-4".to_string(),
+                    body_text: None,
+                    body_state: BODY_STATE_MISSING.to_string(),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        assert!(store
+            .update_message_html(id4, "<p>ghost</p>", BODY_STATE_MISSING)
+            .unwrap());
+        let stored = store.get_message(id4).unwrap().unwrap();
+        assert_eq!(stored.body_html, None);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
         drop(store);
         drop(db);
     }

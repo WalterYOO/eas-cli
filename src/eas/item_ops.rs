@@ -208,7 +208,10 @@ pub struct FetchBody {
     pub data: Option<String>,
     pub truncated: bool,
     pub estimated_data_size: u32,
-    /// `AirSyncBase:Body/Type`：缺失或非法时为 `None`。
+    /// `AirSyncBase:Body/Type` 原始文本：节点缺失为 `None`，节点存在但为空/非法时为
+    /// `Some(raw)`。用于区分「缺失 Type」与「存在但无法解析」。
+    pub body_type_raw: Option<String>,
+    /// `AirSyncBase:Body/Type` 解析后的数值：缺失或非法时为 `None`。
     pub body_type: Option<u8>,
 }
 
@@ -308,14 +311,17 @@ pub fn parse_fetch_body_response(bytes: &[u8]) -> Result<FetchBody> {
         .and_then(WbxmlNode::text_value)
         .and_then(|text| text.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    let body_type = body
+    let body_type_raw = body
         .child_named(PAGE_AIRSYNC_BASE, "Type")
-        .and_then(WbxmlNode::text_value)
-        .and_then(|text| text.trim().parse::<u8>().ok());
+        .map(|node| node.text_value().unwrap_or("").trim().to_string());
+    let body_type = body_type_raw
+        .as_deref()
+        .and_then(|text| text.parse::<u8>().ok());
     Ok(FetchBody {
         data,
         truncated,
         estimated_data_size,
+        body_type_raw,
         body_type,
     })
 }
@@ -469,11 +475,21 @@ mod tests {
 
         let parsed = with_type(Some("2"));
         assert_eq!(parsed.body_type, Some(2));
+        assert_eq!(parsed.body_type_raw.as_deref(), Some("2"));
         assert_eq!(parsed.data.as_deref(), Some("<p>hi</p>"));
-        assert_eq!(with_type(Some("1")).body_type, Some(1));
-        assert_eq!(with_type(None).body_type, None);
-        assert_eq!(with_type(Some("nope")).body_type, None);
-        assert_eq!(with_type(Some("")).body_type, None);
+        let plain = with_type(Some("1"));
+        assert_eq!(plain.body_type, Some(1));
+        assert_eq!(plain.body_type_raw.as_deref(), Some("1"));
+        // 节点缺失：raw/解析值都为 None（可容忍）。
+        let missing = with_type(None);
+        assert_eq!(missing.body_type, None);
+        assert_eq!(missing.body_type_raw, None);
+        // 节点存在但非法：raw 保留原文，解析值为 None（上层需拒绝而非当作缺失）。
+        for invalid in ["nope", "", "300"] {
+            let parsed = with_type(Some(invalid));
+            assert_eq!(parsed.body_type, None, "invalid={invalid:?}");
+            assert_eq!(parsed.body_type_raw.as_deref(), Some(invalid));
+        }
     }
 
     #[test]
