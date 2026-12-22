@@ -10,6 +10,7 @@
 ### 新增
 
 - `watch`：Ping 长轮询监听邮件文件夹，有变化时自动对变化文件夹执行增量 `sync`；支持 `-f`（可重复）、`--all`、`--heartbeat`（60..=8000 秒，默认 60）、`--once`、`--json`（NDJSON：`started` / `sync` / `no_changes`）。
+- HTML 读信：`read` 在纯文本缺失/为空时自动 Fetch HTML（`BodyPreference Type=2`）并转成可读文本缓存；`read --html` 查看原始 HTML；schema v1→v2 自动迁移新增 `body_html`/`html_state`；`read --json` 增加 HTML 相关字段（`list/search --json` 不输出 `body_html`）。
 
 ## [0.1.0] - 2026-12-22
 

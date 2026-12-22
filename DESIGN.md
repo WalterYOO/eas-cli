@@ -141,6 +141,7 @@ eas-cli/
     │   ├── send.rs           # 发信编排（含签名/加密）
     │   ├── watch.rs          # Ping 长轮询编排 + 变化文件夹增量 sync + 事件输出
     │   └── certs.rs          # （P8）收件人证书查找/校验/缓存
+    ├── html_text.rs          # 纯函数 HTML → 可读文本
     ├── mime.rs               # 用 mail-builder 构建 MIME
     └── smime.rs              # （P8）S/MIME 检测、解密/验签、签名、加密
 ```
@@ -412,8 +413,10 @@ sync(folder):
 - SyncKey 每次响应都会变；**先落库 key 再处理数据**（或同事务提交），避免中断后状态不一致
 - `MoreAvailable` 翻页循环要设上限（防死循环），默认最多 40 页
 - 新建文件夹不在本地 → 忽略或记警告（FolderSync 覆盖会补上）
-- 正文保存策略：只存纯文本（`body_text`）；HTML 版先不存（P9 可选做 HTML 渲染时再存 `body_html`）
-- `read` 命令发现 `body_state=partial`/`missing` → 现场 `ItemOperations Fetch` 更新并落库
+- 正文保存策略：Sync 仍只取纯文本（`Type=1`，存 `body_text`）；HTML 版按需惰性获取并存 `body_html`/`html_state`（`ItemOperations Fetch` 用 `BodyPreference Type=2`，默认 truncation 500000）
+- `read` 命令发现 `body_state=partial`/`missing` → 现场 `ItemOperations Fetch` 更新并落库；纯文本仍缺失/为空时回退 Fetch HTML，转成文本写回 `body_text` 并缓存 `body_html`
+- `read --html` 读取/展示原始 HTML（缓存优先，`html_state != full` 或 `--fetch` 时刷新；`--html --fetch` 同时刷新纯文本与 HTML）；服务器返回显式非 `Type=2` 的正文不写入 `body_html`
+- S/MIME 加密邮件沿用原策略：自动不 Fetch 正文/HTML，保留加密提示
 
 ---
 
@@ -422,6 +425,7 @@ sync(folder):
 ### 5.1 SQLite schema
 
 数据库：`~/Library/Application Support/eas-cli/eas.db`
+schema 版本记在 `PRAGMA user_version`（当前 v2；v1→v2 自动迁移新增 `body_html` / `html_state`，保留旧数据）。
 
 ```sql
 CREATE TABLE IF NOT EXISTS account (
@@ -464,6 +468,8 @@ CREATE TABLE IF NOT EXISTS message (
     message_class   TEXT,
     body_text       TEXT,
     body_state      TEXT NOT NULL DEFAULT 'missing',  -- missing | partial | full
+    body_html       TEXT,                              -- 按需 Fetch 的 HTML 正文（schema v2）
+    html_state      TEXT NOT NULL DEFAULT 'missing',   -- missing | partial | full（schema v2）
     has_attachments INTEGER NOT NULL DEFAULT 0,
     smime           TEXT,            -- NULL | 'encrypted' | 'signed'
     UNIQUE(folder_id, server_id)
@@ -555,9 +561,11 @@ eas-cli [--config PATH] [--json] <command> [args]
   list [-f inbox] [--unread] [-n 20] [--search TEXT] [--reverse] [--id] [--json]
                              列出本地缓存的邮件（默认按时间倒序；默认显示顺序序号 `#`，--id 额外显示本地 id，
                              --reverse 旧→新展示但不改序号；不联网）
-  read [TARGET] [-f FOLDER] [--id] [--latest [--reverse]] [--fetch] [--json]
+  read [TARGET] [-f FOLDER] [--id] [--latest [--reverse]] [--fetch] [--html] [--json]
                              读邮件正文；TARGET 默认文件夹内顺序序号（1=最新），--latest 取最新（配 --reverse 取最旧），
-                             --id 按本地 id / ServerId 唯一前缀；正文不全时自动 ItemOperations 取全文；S/MIME 自动尝试解密/验签
+                             --id 按本地 id / ServerId 唯一前缀；正文不全时自动 ItemOperations 取全文；
+                             纯文本缺失/为空时自动 Fetch HTML 并转成可读文本；--html 输出原始 HTML（--html --fetch 同时刷新两者）；
+                             S/MIME 自动尝试解密/验签
   show [TARGET] [-f FOLDER] [--id] [--latest [--reverse]] [--json]
                              查看邮件元信息（seq/id/server_id/文件夹/地址/主题/状态/附件元信息；不输出正文、不联网）
   search <query> [-f FOLDER] [--unread] [-n 20] [--json]
@@ -705,7 +713,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 
 | 风险/未知 | 影响 | 应对 |
 |---|---|---|
-| HTML-only 邮件：`BodyPreference Type=1` 可能返回空正文（实测有空正文的都是 S/MIME 加密的，但普通 HTML-only 尚未专门验证） | 读信显示空白 | 做一次专门测试；若无 text 则用 `Type=2`(HTML) 或 `MIMESupport=2/Type=4(MIME)`，再 HTML→text |
+| HTML-only 邮件：`BodyPreference Type=1` 可能返回空正文（实测已验证） | 读信显示空白 | **已解决（2026-12-22）**：`read` 默认在纯文本缺失/为空时 Fetch `BodyPreference Type=2`（HTML），缓存到 `body_html` 并用 `html_text::html_to_text` 转成可读文本写回 `body_text`；`read --html` 输出原始 HTML；真实服务器实测 Type=2 可用 |
 | `SaveInSentItems=1`（12.0 查询参数）是否真的把信存进已发送 | 已发件箱缺副本 | **已验证：2026-12-22 实测不生效**（query 参数在尾/首、值 `1`/`true` 均无效，`sync -f 已发送` 看不到发出的信）；发信仍带该参数以兼容其它服务器，文档注明本服务器上已发送副本缺失 |
 | Sync 状态机在中断/网络抖动下的幂等性 | 重复/丢信 | 先落库 key；按 ServerId upsert；重跑安全 |
 | Sync `Status` 错误码具体含义 | 错误提示不精确 | 对照 MS-ASCMD 文档整理映射表（`eas/status.rs`） |

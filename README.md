@@ -9,7 +9,7 @@
 ## 功能概览
 
 - 账号与凭据：`login` 验证凭据（FolderSync）并把密码存入 macOS Keychain（service `eas-cli`）；`whoami` 查看当前配置；`version` / `--version` 查看版本号（`version --json` 输出 `{"name","version"}`）。
-- 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`watch`（Ping 长轮询，有变化时自动对变化文件夹增量同步；`--heartbeat`、`--all`、`-f`、`--once`、`--json` NDJSON）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch）、`show`（按序号查看 id/server_id 等元信息，不输出正文、不联网）。`list`/`read` 及邮件命令默认按文件夹内由新到旧的动态**顺序序号**定位（1 = 最新）；`--id` 仍可按本地 message id / ServerId 前缀定位。
+- 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`watch`（Ping 长轮询，有变化时自动对变化文件夹增量同步；`--heartbeat`、`--all`、`-f`、`--once`、`--json` NDJSON）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch；纯文本缺失/为空时自动 Fetch HTML 并转成可读文本；`--html` 查看原始 HTML）、`show`（按序号查看 id/server_id 等元信息，不输出正文、不联网）。`list`/`read` 及邮件命令默认按文件夹内由新到旧的动态**顺序序号**定位（1 = 最新）；`--id` 仍可按本地 message id / ServerId 前缀定位。
 - 附件：`attachments`、`download`（安全文件名、重名去重、原子写入）。
 - 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`）。
 - 状态变更：`mark`（已读/未读）、`move`、`delete`（默认移入已删除，`--permanent` 永久删除）。
@@ -86,6 +86,8 @@ eas-cli list --reverse              # 旧→新展示，seq 列仍为原排名
 eas-cli list --id                   # 同时显示本地 message id 列
 eas-cli search "关键字" -f 收件箱 --unread -n 10 --json
 eas-cli read 1 --json               # 收件箱最新一封
+eas-cli read 1 --html               # 原始 HTML 正文（未缓存时 Fetch BodyPreference Type=2）
+eas-cli read 1 --html --json        # JSON 含 body_html / html_state / html_fetched 等字段
 eas-cli read --latest               # 同上；--latest --reverse 读最旧一封
 eas-cli read --id 1                 # 按本地 id（或 ServerId 前缀）读取
 eas-cli show 1                      # 查看最新一封的 id/server_id 等元信息（不输出正文）
@@ -188,7 +190,8 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - `cert_cache` 的 `certs` 命令当前仍需能解析凭据/构造 Transport（与其它联网命令一致）；全缓存命中时不会实际发请求。
 - `watch` 在 Ping 遇到 HTTP 5xx 时按非幂等请求失败退出（不会无限重试）；网络错误会指数退避重试（`--once` 不重试）。
 - `watch` 对每个变化的文件夹分别调用一次增量 `sync`（每个文件夹会先做一次 `FolderSync` 刷新文件夹表）。
-- 未实现：HTML 正文渲染（`read --html`）；`read` 只展示文本正文（HTML 邮件按文本/去标签内容展示）。
+- HTML 正文默认按简化 HTML→文本转换展示（去 script/style、实体解码、块级换行、表格分隔等）；纯图片/仅 `<img>` 且无文字的 HTML 转换结果可能为空，可用 `read --html` 查看原始 HTML。
+- 数据库 schema v1→v2 自动迁移（新增 `body_html` / `html_state` 列，旧数据保留）。
 
 ## 开发与测试
 
