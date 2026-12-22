@@ -1,9 +1,13 @@
 # S/MIME 参考（收信解密/验签、发信签名/加密、证书）
 
+> 平台支持：官方完整支持 macOS / Windows。Linux 仅有限路径可用：设置 `EAS_PASSWORD`，并显式配置
+> `[smime] pfx_path` 走 OpenSSL；Linux 没有可用的系统凭据库，未配置 pfx 时也不能使用 macOS 登录
+> 钥匙串 / `security cms`。
+
 ## 配置
 
 `config.toml` 可选 `[smime]` 段（整段缺失时用默认值；路径不展开 `~`）。默认配置路径：
-macOS/Linux `~/.config/eas-cli/config.toml`；Windows `%APPDATA%\eas-cli\config.toml`（兼容
+macOS/Linux（Linux 仅有限支持）`~/.config/eas-cli/config.toml`；Windows `%APPDATA%\eas-cli\config.toml`（兼容
 `%USERPROFILE%\.config\eas-cli\config.toml`）；`--config PATH` 始终优先。
 
 ```toml
@@ -20,8 +24,8 @@ cert_thumbprint = "AA:BB:CC:..."                # 可选；Windows 原生证书�
   pfx_password_env` 指定的变量）为值（会覆盖已有环境变量并写入 shell 历史）；预先在环境中设置
   或走 stdin。
 - `pfx_path` 已配置但对应环境变量未设置/为空时返回明确配置错误（**不静默回退系统证书库**）；
-  错误提示会提示可 unset `pfx_path`：macOS 为 `use the macOS keychain (security cms)`，Windows
-  为 `use the Windows certificate store`。
+  错误提示会提示可 unset `pfx_path`：非 Windows 为 `use the macOS keychain (security cms)`（实际仅
+  macOS 可用；Linux 仍需配置 pfx），Windows 为 `use the Windows certificate store`。
 - `cert_thumbprint` 仅用于 Windows 原生证书库 `CurrentUser\My` 身份消歧：接受大小写与冒号/空格/
   连字符分隔的 40 位十六进制 SHA-1 指纹；配置后只按该指纹定位，仍要求证书满足可用性条件。
 - 临时文件：Unix 临时目录权限 0700、文件 0600；Windows 没有 POSIX mode，依赖当前用户 ACL
@@ -58,8 +62,8 @@ ServerId 唯一前缀（忽略 `-f`，其他账号消息视为未找到）。`sm
 处理顺序：`read`/`smime show` 先按该命令模式执行正文/HTML 阶段（Fetch 条件见 `commands.md`
 的 `read` 章节；默认模式下纯文本为空但 HTML 已完整缓存时可本地转换，不联网、不取凭据）。**正文
 阶段返回错误时命令直接失败，不会进入 S/MIME 附件降级**（例如本地无内容且凭据失败可退出 3）。
-只有正文阶段通过后，S/MIME 附件的凭据解析失败或 Fetch 失败才降级为 `smime.status=unverified`
-并带 `smime.error`，命令仍退出 0。两步与正文 Fetch 相互独立：即使 `body_state=full` 且
+只有正文阶段通过后，S/MIME 附件的凭据解析失败、Fetch 失败或身份复查错误才降级为
+`smime.status=unverified` 并带 `smime.error`，命令仍退出 0。两步与正文 Fetch 相互独立：即使 `body_state=full` 且
 `html_state=full`，只要 S/MIME 附件没有可读的本地 `local_path`，仍可能解析凭据并尝试 Fetch 附件
 （需要联网）。严格离线请确认正文/HTML 与 S/MIME 附件的本地缓存都可用，或改用
 `show`/`list`/`search`/`attachments`。
@@ -67,21 +71,26 @@ ServerId 唯一前缀（忽略 `-f`，其他账号消息视为未找到）。`sm
 本地读取、Fetch 前后会按完整消息/附件身份复查；消息或附件被删除、替换或 id 被复用时，错误提示
 `message <id> no longer exists or has changed locally; run \`eas-cli sync\` and retry` 或
 `attachment <id> in message <mid> no longer exists or has changed locally; run \`eas-cli sync\` and retry`。
+`read`/`smime show` 在正文阶段通过后才进入 S/MIME 附件处理，此时这类身份复查错误会被捕获为
+`SmimeResult::error_result`：`smime.status=unverified`、`smime.error=configuration error: ...`，
+human 显示 `S/MIME error: configuration error: ...`，命令仍退出 0；目标解析/正文阶段的身份错误则是
+顶层 `configuration error`、退出 1。
 
 ### 加密邮件（`smime.p7m`）
 
-- 配置了 `pfx_path`（或 `send --pfx`）：跨平台优先用 `openssl pkcs12` 提取临时 key/cert（默认
+- 配置了 `[smime] pfx_path`：跨平台优先用 `openssl pkcs12` 提取临时 key/cert（默认
   失败自动回退 `-legacy`）+ `openssl cms -decrypt`。
 - 未配置 `pfx_path`：
-  - macOS：用 `security cms -D -i <file>`（登录钥匙串里的 S/MIME 身份）。**首次/钥匙串锁定时
-    可能弹授权框**，无人值守或锁屏会等待（超时 90s）。
+  - 非 Windows 走 `security cms -D -i <file>`：macOS 上使用登录钥匙串里的 S/MIME 身份，
+    **首次/钥匙串锁定时可能弹授权框**（无人值守或锁屏会等待，超时 90s）；Linux 没有该命令，
+    需显式配置 `pfx_path` + OpenSSL。
   - Windows：用原生证书库 `CurrentUser\My`（CryptoAPI，私钥不导出、不落临时文件；可能触发
     智能卡/PIN 系统提示）。身份要求有私钥、当前有效、EKU 含 `emailProtection`（或无 EKU）、
     证书邮箱与当前账号匹配；多张有效时取 `NotAfter` 最新，仍不唯一时用 `[smime]
     cert_thumbprint` 指定。
 - 解密出的内容若为内层 PKCS#7 signedData 或 `multipart/signed`，继续拆包验签：
-  - 配置了 `pfx_path`，或 Windows 未配置 `pfx_path` 时走原生证书库验签；
-  - macOS/Linux 未配置 `pfx_path` 时用 `openssl cms -verify`；
+  - Windows 未配置 `pfx_path` 时走原生证书库验签；
+  - 配置了 `pfx_path`，或非 Windows 环境（macOS/Linux）未配置 `pfx_path` 时用 `openssl cms -verify`；
   - 配置了 `ca_file`：校验证书链；
   - 未配置 `ca_file`：未校验证书链时给 warning
     `certificate chain was not verified (no [smime] ca_file configured)`；
@@ -133,8 +142,8 @@ ServerId 唯一前缀（忽略 `-f`，其他账号消息视为未找到）。`sm
 ### 模式
 
 - `--sign`：仅签名，外层 `application/pkcs7-mime; smime-type=signed-data`（文件名 `smime.p7s`），
-  opaque signedData；需要签名身份：macOS/Linux 需要 pfx，Windows 未配置 pfx 时可用
-  `CurrentUser\My` 原生证书库身份。
+  opaque signedData；需要签名身份：非 Windows（macOS/Linux，Linux 仅有限支持）需要 pfx，
+  Windows 未配置 pfx 时可用 `CurrentUser\My` 原生证书库身份。
 - `--encrypt`：仅加密，外层 `smime-type=enveloped-data`（文件名 `smime.p7m`），AES-128-CBC；
   不需要 pfx（自身证书可来自 GAL/缓存，或配置的 pfx signer cert 兜底；Windows 未配置 pfx 时
   也可取当前用户证书库身份兜底）。
@@ -145,9 +154,9 @@ ServerId 唯一前缀（忽略 `-f`，其他账号消息视为未找到）。`sm
 
 ### pfx 与密码
 
-- pfx 路径：`--pfx PATH` 覆盖 `[smime] pfx_path`。macOS/Linux 签名必须能定位 pfx；Windows
-  未配置 pfx 且未传 `--pfx` 时签名使用原生证书库身份（多张匹配可用 `[smime] cert_thumbprint`
-  指定）。
+- pfx 路径：`--pfx PATH`（仅属于 `send`）覆盖 `[smime] pfx_path`。非 Windows（macOS/Linux，
+  Linux 仅有限支持）签名必须能定位 pfx；Windows 未配置 pfx 且未传 `--pfx` 时签名使用原生证书库
+  身份（多张匹配可用 `[smime] cert_thumbprint` 指定）。
 - 密码来源：`--pfx-password-stdin`（从 stdin 读一行，不能为空；不能与 `--body-file -`
   同用）优先；否则读 `[smime] pfx_password_env` 指定的环境变量（默认
   `EAS_PFX_PASSWORD`）。环境变量未设置/为空时报配置错误（不静默回退系统证书库）。
@@ -172,7 +181,8 @@ ServerId 唯一前缀（忽略 `-f`，其他账号消息视为未找到）。`sm
   含 `Key Encipherment` / `Key Agreement` / `Data Encipherment` 之一；证书内 email（subject
   emailAddress 或 SAN rfc822Name）与地址大小写不敏感一致。多张有效证书取 `not_after` 最晚（并列
   取 `not_before` 较晚，再按 SHA-256 指纹字典序稳定选择）。
-- 证书元数据通过 `openssl x509` 子进程解析（DER 走 stdin，不落临时文件；Windows 也需要）。
+- 证书元数据通过 `openssl x509` 子进程解析（DER 先转 PEM，再以 `-inform PEM` 经 stdin 传入，不落
+  临时文件；Windows 也需要）。
 
 ### 常用命令
 
@@ -223,5 +233,6 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - 账号密码与 S/MIME 后端不要混淆：`login` 在 macOS 通过原生 Security framework 通用密码项
   （service `eas-cli`，account 邮箱）读写密码，不经过外部 `security` CLI 或命令行参数，支持长 UTF-8、
   换行与更新语义；Windows 使用 Credential Manager 通用凭据（TargetName `eas-cli:<email>`）。
-  macOS 未配置 pfx 时 `security cms` 只是 S/MIME 收信读取钥匙串身份的路径。`EAS_PASSWORD` 仍可
-  临时覆盖凭据库密码。不要自行在命令行拼接密码。
+  Linux/其他非 Windows 非 macOS 没有可用系统凭据库（读取固定失败、写入报仅 macOS 可用），需用
+  `EAS_PASSWORD`。macOS 未配置 pfx 时 `security cms` 只是 S/MIME 收信读取钥匙串身份的路径。
+  `EAS_PASSWORD` 仍可临时覆盖凭据库密码。不要自行在命令行拼接密码。

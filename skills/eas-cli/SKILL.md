@@ -16,6 +16,8 @@ description: >-
 # eas-cli
 
 `eas-cli` 是跨平台（macOS/Windows）命令行客户端，通过 EAS 12.0（Exchange ActiveSync）访问公司邮箱。
+**平台支持**：官方完整支持 macOS / Windows；Linux 仅有限路径可用（设置 `EAS_PASSWORD`，S/MIME 需显式
+`[smime] pfx_path` + OpenSSL；无可用系统凭据库，未配置 pfx 时不能使用 macOS 登录钥匙串/`security cms`）。
 邮件缓存在本地 SQLite：读/搜默认只访问本地数据（不发网络请求），同步、发信、状态变更联网；
 `read`/`smime show`/`watch`/`certs` 按需联网。不要凭想象拼参数，先看本文件与对应 reference。
 
@@ -32,13 +34,14 @@ description: >-
    `cargo build --release --offline --locked`）。用 `eas-cli --version` 或
    `eas-cli --json version`（输出 `{"name","version"}`）确认可用。
 2. 确认账号（离线）：`eas-cli whoami`（或 `--json`）。默认配置路径：
-   - macOS/Linux：`~/.config/eas-cli/config.toml`；
+   - macOS/Linux（Linux 仅有限支持）：`~/.config/eas-cli/config.toml`；
    - Windows：`%APPDATA%\eas-cli\config.toml`（canonical，兼容 `%USERPROFILE%\.config\eas-cli\config.toml`）；
    - `--config PATH` 始终优先；Windows 两处配置并存时用 canonical 并在 stderr 警告。Unix 权限 0600；
      Windows 依赖当前用户 profile ACL。
-3. 默认数据目录：macOS `~/Library/Application Support/eas-cli`；Windows `%LOCALAPPDATA%\eas-cli`。
-   `eas.db` 与 `attachments/` 均在其下（不是所有路径都只跟随 `HOME`；Windows 可能需要
-   `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`，非 Windows 配置依赖 `HOME`）。
+3. 默认数据目录：macOS `~/Library/Application Support/eas-cli`；Windows `%LOCALAPPDATA%\eas-cli`；
+   其他 Unix（Linux 等，仅有限支持）为 `dirs::data_dir()/eas-cli`。`eas.db` 与 `attachments/` 均在其下
+   （不是所有路径都只跟随 `HOME`；Windows 可能需要 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`，非 Windows
+   配置依赖 `HOME`）。
 4. 演练隔离：Unix 用 `HOME=/tmp/eas-cli-sandbox eas-cli --config /tmp/eas-cli-sandbox/config.toml ...`；
    Windows 同时把 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA` 指向临时目录。不要在隔离演练中访问真实
    Keychain / Windows Credential Manager 或真实邮箱。全局选项：`--config PATH`、`--json`、
@@ -75,7 +78,7 @@ description: >-
 | 类型 | 命令 | 说明 |
 | --- | --- | --- |
 | 仅本地（不发网络请求） | `whoami` `version` `list` `search` `show` `attachments` | `whoami`/`version` 不打开 DB；后四者需已 `sync`，打开/创建/迁移本地 DB |
-| 联网 | `login` `folders` `sync` `download` `send`（非 dry-run）`mark` `move` `delete` | 需配置账号 + 凭据（macOS Keychain / Windows Credential Manager 或 `EAS_PASSWORD`） |
+| 联网 | `login` `folders` `sync` `download` `send`（非 dry-run）`mark` `move` `delete` | 需配置账号 + 凭据（macOS Keychain / Windows Credential Manager 或 `EAS_PASSWORD`；Linux 无可用系统凭据库，需 `EAS_PASSWORD`） |
 | 混合 | `read` `smime show` `watch` `certs` | 见下 |
 
 - `read` 有两条**独立**的联网/凭据路径，且**正文阶段先执行**：
@@ -95,9 +98,9 @@ description: >-
        （如退出 3）。
   2. S/MIME 附件：**只有正文阶段通过后**才处理。检测到 `smime.p7m`/`smime.p7s` 后，若该附件本地
      `local_path` 可读则纯本地解密/验签，不取凭据、不联网；否则即使正文/HTML 已完整缓存，也会解析
-     凭据并尝试 ItemOperations Fetch 附件。此阶段凭据解析失败或 Fetch 失败才降级为
+     凭据并尝试 ItemOperations Fetch 附件。此阶段失败（凭据解析、Fetch 或身份复查错误）才降级为
      `smime.status=unverified` 并带 `smime.error`，退出 0；若正文阶段已直接返回错误（例如缺内容且
-     无凭据，退出 3），不会进入附件降级。
+     无凭据，退出 3；或目标解析/正文阶段身份复查失败，退出 1），不会进入附件降级。
   - 要严格离线/不取凭据：用 `show`/`list`/`search`/`attachments`；要用 `read` 纯本地，需确认
     正文/HTML 与 S/MIME 附件都已本地缓存（否则可能触发 Fetch 或因正文阶段错误失败）。
 - `smime show`：先解析消息并按读信逻辑执行正文阶段（需要时 Fetch；正文阶段错误直接失败，不进入
@@ -274,10 +277,10 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
   - human 模式 `sync` 的摘要与 `max_pages` 警告写 stdout（`--quiet` 会一并抑制；`--json` 看
     `hit_max_pages` 字段）。
 - 退出码：
-  - `0` 成功。
-  - `1` 一般/配置/输入/数据库错误（未登录、非法 target、缺本地数据、语义校验失败如 heartbeat 越界、无收件人）。
+  - `0` 成功（含部分降级：Fetch 失败但有本地内容、正文阶段通过后的 S/MIME 失败/身份复查错误返回 `unverified` + `error`、`--once` 无变化）。
+  - `1` 一般/配置/输入/数据库错误（未登录、非法 target、缺本地数据、语义校验失败如 heartbeat 越界、无收件人；目标解析/正文阶段及 `download` 的身份复查失败）。
   - `2` 用法错误（clap：未知子命令、缺必填参数、冲突参数如 `-f`+`--all`、空 search query）。
-  - `3` 认证失败（Keychain / Windows Credential Manager 无凭据或读取失败、HTTP 401/403）。
+  - `3` 认证失败（Keychain / Windows Credential Manager 无凭据或读取失败、HTTP 401/403；Linux/其他非 Windows 非 macOS 无可用系统凭据库，未设 `EAS_PASSWORD` 也归此类）。
   - `4` 网络错误（连接失败/超时耗尽）。
   - `5` 协议/服务器 Status/WBXML 错误（含 HTTP 5xx、3xx 重定向、Sync/ItemOperations Status 非成功）。
   - `130`/`143` 被 SIGINT/SIGTERM 中断（Unix）；Windows 为 Ctrl-C/Ctrl-Break 的 `130`（无 SIGTERM）。
@@ -293,7 +296,9 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
 
 - **凭据**：macOS 用原生 Security framework 通用密码项（service `eas-cli`，account 为邮箱），
   不经过外部 `security` CLI 或命令行参数，支持长 UTF-8/换行与更新语义；Windows 用 Credential Manager
-  通用凭据（TargetName `eas-cli:<email>`）。`EAS_PASSWORD` 非空时临时覆盖，供脚本/测试。非交互登录用
+  通用凭据（TargetName `eas-cli:<email>`）。Linux/其他非 Windows 非 macOS 无可用系统凭据库（占位后端
+  读取固定失败、写入报仅 macOS 可用），需设置 `EAS_PASSWORD`。`EAS_PASSWORD` 非空时临时覆盖，供脚本/测试。
+  非交互登录用
   `eas-cli login --email you@example.com --server mail.example.com --password-stdin`
   （密码只从 stdin 第一行读）。**不要由你**把密码写进命令行参数、日志、文件、提交或回复；不读取
   用户的密码库/密码笔记；不自行打开或导出 `.pfx`/`.p12`/私钥文件。pfx 密码只经
@@ -320,9 +325,10 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
 - 签名邮件 `smime.p7s`（detached）因 EAS `Body` 不是原始签名 MIME，验签可能返回
   `verification_failed`（不会冒充 valid）。
 - macOS 未配置 pfx 时 `security cms` 走登录钥匙串可能弹授权框（锁屏/无人值守会等待）；Windows
-  未配置 pfx 时原生证书库可能触发智能卡/PIN 提示。自动化建议 `[smime] pfx_path` + 预先在环境中
-  设置密码（不要在命令行内联赋值）。Windows 原生解密/验签/签名不依赖 openssl，但证书元数据解析
-  （`certs`、加密收件人校验）仍需 `openssl x509`。
+  未配置 pfx 时原生证书库可能触发智能卡/PIN 提示；Linux/其他非 Windows 非 macOS 无 macOS 登录钥匙串
+  或 Windows 证书库，需用 `EAS_PASSWORD` + 显式 `[smime] pfx_path` + OpenSSL，未配置 pfx 时不能解密/签名。
+  自动化建议 `[smime] pfx_path` + 预先在环境中设置密码（不要在命令行内联赋值）。Windows 原生解密/验签/签名
+  不依赖 openssl，但证书元数据解析（`certs`、加密收件人校验）仍需 `openssl x509`。
 - `certs` 全缓存命中仍需要配置/凭据与 Transport 构造（虽不发请求）。
 - `watch` 的 Ping HTTP 5xx 不重试直接失败；只有网络错误才退避重试；`Status=5` 的
   `server suggests...` 可能缺省；`--once` 在 `synced == 0`（含 Status=2 仅未监听变化）时输出
@@ -341,9 +347,11 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
   且无凭据会退出 3 而不降级）；严格离线用 `show`/`list`/`search`/`attachments`。
 - **默认收件箱不固定 server_id**：省略 `-f` 按 type=2 解析（`1` 只是常见示例）；不要硬编码
   `-f 1`。
-- **跨平台路径/凭据**：配置 macOS/Linux `~/.config/eas-cli/config.toml`、Windows
-  `%APPDATA%\eas-cli\config.toml`（兼容 legacy）；数据 macOS `~/Library/Application Support/eas-cli`、
-  Windows `%LOCALAPPDATA%\eas-cli`；`--config` 只切配置不切 DB。
+- **跨平台路径/凭据**：官方完整支持 macOS / Windows；Linux 仅有限路径可用（`EAS_PASSWORD` +
+  显式 `[smime] pfx_path` + OpenSSL，无可用系统凭据库，未配置 pfx 不能用 macOS 登录钥匙串/`security cms`）。
+  配置 macOS/Linux `~/.config/eas-cli/config.toml`、Windows `%APPDATA%\eas-cli\config.toml`（兼容 legacy）；
+  数据 macOS `~/Library/Application Support/eas-cli`、Windows `%LOCALAPPDATA%\eas-cli`（其他 Unix 用
+  `dirs::data_dir()/eas-cli`）；`--config` 只切配置不切 DB。
 - **状态变更不确定**：网络/超时/响应异常/响应校验失败不要凭本地 `list`/`show` 判断未执行或直接
   重试；先 `sync` 相关文件夹，必要时用其他可信客户端核实。
 - 常见错误：未登录/配置缺失（退出 1，先 `login`）；认证失败（退出 3）；本地无缓存（先 `sync`）；

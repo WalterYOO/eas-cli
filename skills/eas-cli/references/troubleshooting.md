@@ -24,10 +24,10 @@
 
 | 码 | 含义 | 常见原因 | agent 处理 |
 | --- | --- | --- | --- |
-| 0 | 成功 | 含部分降级（Fetch 失败但有本地内容；正文阶段通过后 S/MIME 附件失败返回 `unverified` + `error`；`--once` 无变化） | 继续；检查 JSON 中 warning/error/`smime` |
-| 1 | 一般/配置/输入/数据库/I/O 错误 | 未登录、配置缺失、非法 target、本地无数据、缺 SyncKey、身份复查失败、heartbeat 越界、无收件人、缺证书 | 修正输入/先 `login`/先 `sync`；不要盲目重试 |
+| 0 | 成功 | 含部分降级（Fetch 失败但有本地内容；正文阶段通过后 S/MIME 附件失败——含此阶段身份复查错误——返回 `unverified` + `error`；`--once` 无变化） | 继续；检查 JSON 中 warning/error/`smime` |
+| 1 | 一般/配置/输入/数据库/I/O 错误 | 未登录、配置缺失、非法 target、本地无数据、缺 SyncKey、身份复查失败（目标解析/正文阶段、`download`）、heartbeat 越界、无收件人、缺证书 | 修正输入/先 `login`/先 `sync`；不要盲目重试 |
 | 2 | 用法错误（clap） | 未知子命令、缺必填参数、冲突参数（`-f`+`--all`、`--body`+`--body-file`、`--pfx-password-stdin`+`--body-file -`）、空 search query | 读 stderr 与 `--help` 修正命令 |
-| 3 | 认证失败 | `EAS_PASSWORD` 未设且 Keychain（macOS）/Windows Credential Manager 无凭据或读取失败、HTTP 401/403 | 提示用户 `login` 或检查 `EAS_PASSWORD`；不要打印密码 |
+| 3 | 认证失败 | `EAS_PASSWORD` 未设且系统凭据库无凭据或读取失败（macOS Keychain / Windows Credential Manager；Linux/其他非 Windows 非 macOS 无可用系统凭据库，需 `EAS_PASSWORD`）、HTTP 401/403 | 提示用户 `login` 或检查 `EAS_PASSWORD`；不要打印密码 |
 | 4 | 网络错误 | 连接失败、超时重试耗尽（幂等命令最多 4 次尝试） | 检查网络后重试；`send`/状态变更非幂等不会自动重试；`watch` 循环对 Ping 网络错误会退避重试 |
 | 5 | 协议/服务器错误 | HTTP 4xx 非 401/403、5xx、3xx 重定向、WBXML/Status 错误、响应校验失败、Ping 5xx/非法心跳 | 读具体 Status；不要立即重试非幂等命令 |
 | 130/143 | 信号中断（Unix） | SIGINT（130）/SIGTERM（143）：`watch`、交互登录等 | 视为被用户中断 |
@@ -52,9 +52,10 @@
   - 非交互环境需通过 stdin 提供密码：`printf '%s\n' "$PW" | eas-cli login --email ... --server ... --password-stdin`
     （不要把密码直接写进命令行参数）。`login` 写系统凭据库：macOS Keychain 通用密码项
     （service `eas-cli`、account 邮箱，原生 Security framework），Windows Credential Manager 通用凭据
-    （TargetName `eas-cli:<email>`）；也可用 `EAS_PASSWORD` 临时覆盖（空串视为未设置）。
+    （TargetName `eas-cli:<email>`）；Linux/其他非 Windows 非 macOS 无可用系统凭据库，`login` 写入失败
+    （提示仅 macOS 可用）；也可用 `EAS_PASSWORD` 临时覆盖（空串视为未设置）。
 - 配置文件路径与优先级：
-  - macOS/Linux：`~/.config/eas-cli/config.toml`；Windows canonical：`%APPDATA%\eas-cli\config.toml`，
+  - macOS/Linux（Linux 仅有限支持）：`~/.config/eas-cli/config.toml`；Windows canonical：`%APPDATA%\eas-cli\config.toml`，
     并兼容 `%USERPROFILE%\.config\eas-cli\config.toml`；`--config PATH` 始终优先。
   - 两种 Windows 路径同时存在时用 canonical，并在 stderr 警告
     `eas-cli: warning: both <canonical> and <legacy> exist; using <canonical> (legacy config path ignored)`。
@@ -104,10 +105,16 @@
   - 只有精确匹配或前缀匹配不唯一时才列候选（最多 8 项，超过时追加 `, ...`）。纯数字引用先尝试
     本地 attachment id，再尝试精确/前缀 `file_reference`；用更长的 `file_reference` 前缀或本地 id。
 - 身份复查错误（`download`、`read`、`smime show` 在解析后、Fetch 前后、本地读取/写入前后做精确
-  消息/附件身份校验；若期间消息被删除、移动或 id 被复用会失败）：
-  - `configuration error: message <id> no longer exists or has changed locally; run \`eas-cli sync\` and retry`
-  - `configuration error: attachment <id> in message <mid> no longer exists or has changed locally; run \`eas-cli sync\` and retry`
-  - `configuration error: attachment <id> is no longer available in message <mid>; run \`eas-cli sync\` and retry`
+  消息/附件身份校验；若期间消息被删除、移动或 id 被复用会失败）——按阶段归类：
+  - 目标解析阶段、`read`/`smime show` 的正文/HTML 阶段，以及 `download` 的附件身份复查：顶层报错
+    `configuration error`，退出 1；
+  - `read`/`smime show` 的正文阶段通过后进入 S/MIME 附件处理时的身份复查错误：被捕获为
+    `SmimeResult::error_result`，JSON 为 `smime.status=unverified`、`smime.error=configuration error: ...`，
+    human 输出 `S/MIME error: configuration error: ...`，命令仍退出 0；
+  - 实际错误文本：
+    - `configuration error: message <id> no longer exists or has changed locally; run \`eas-cli sync\` and retry`
+    - `configuration error: attachment <id> in message <mid> no longer exists or has changed locally; run \`eas-cli sync\` and retry`（S/MIME 附件阶段，被捕获为 `smime.error`）
+    - `configuration error: attachment <id> is no longer available in message <mid>; run \`eas-cli sync\` and retry`（`download`）
   - 先 `sync` 再重试，不要绕过身份检查或拿旧 id 重复变更/下载。
 
 ### 下载
@@ -148,9 +155,9 @@
   PATH, or pass the pfx password via stdin`
 - `configuration error: [smime] pfx_path is configured but environment variable <VAR> is not set; ...`
   或 `... is empty; ...`
-  - 发信/加密路径提示 `export <VAR> or pass the pfx password via stdin`；解密路径还会提示
-    `or unset pfx_path to use the macOS keychain (security cms)`（Windows 为
-    `or unset pfx_path to use the Windows certificate store`）。
+  - 发信/加密路径提示 `export <VAR> or pass the pfx password via stdin`；非 Windows 解密路径还会提示
+    `or unset pfx_path to use the macOS keychain (security cms)`（仅 macOS 可用；Linux 仍需配置 pfx），
+    Windows 为 `or unset pfx_path to use the Windows certificate store`。
   - 不会静默回退系统证书库；设置环境变量或改用 `--pfx-password-stdin`（避免在命令行内联
     赋值/写入 shell 历史）。
 - 附件文件名必须为合法 UTF-8；地址/主题/附件名含控制字符会被拒绝（退出 1）。pfx 密码经 stdin
@@ -214,8 +221,9 @@
 - `schema` v1 旧库打开时自动迁移到 v2（新增 `body_html` / `html_state`），旧数据保留；空 `HOME`
   下打开本地命令会先创建/初始化 SQLite 后再因无账号数据失败（见上）。
 - 默认路径：配置见“配置与账号”；数据目录 macOS 为 `~/Library/Application Support/eas-cli`
-  （其他 Unix 为 `dirs::data_dir()/eas-cli`），Windows 为 `%LOCALAPPDATA%\eas-cli`（缺失时回退平台本地数据
-  目录）；`eas.db` 与 `attachments/` 位于其下。Windows 可能需要 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`。
+  （其他 Unix，含 Linux 等仅有限支持平台，为 `dirs::data_dir()/eas-cli`），Windows 为 `%LOCALAPPDATA%\eas-cli`
+  （缺失时回退平台本地数据目录）；`eas.db` 与 `attachments/` 位于其下。Windows 可能需要
+  `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`。
 - `configuration error: cannot determine data directory (HOME unset?)` /
   `cannot determine attachments directory (HOME unset?)`
   - 非 Windows 需设置 `HOME`（测试/演练用隔离 `HOME`）；Windows 检查 `LOCALAPPDATA`/用户目录环境变量。
@@ -232,8 +240,9 @@
   可能弹框并等待（锁屏/无人值守会卡住）；Windows 未配置 pfx 时原生证书库
   （`CurrentUser\My`，需有私钥、有效、EKU 为 emailProtection 或无 EKU、匹配邮箱；多张取 NotAfter
   最新，并列需 `[smime] cert_thumbprint`，接受大小写及冒号/空格/连字符分隔）可能触发智能卡/PIN
-  提示。自动化建议 `[smime] pfx_path` + 环境变量密码（跨平台优先）
-  或 `--pfx-password-stdin`。
+  提示。Linux/其他非 Windows 非 macOS 没有 macOS 登录钥匙串或 Windows 证书库，需用 `EAS_PASSWORD`
+  并显式配置 `[smime] pfx_path` + OpenSSL；未配置 pfx 时不能解密/签名。自动化建议 `[smime] pfx_path`
+  + 环境变量密码（跨平台优先）或 `--pfx-password-stdin`。
 - **`certs` 仍需凭据/Transport**：全缓存命中时不发 GAL 请求，但仍需解析账号密码并构造 Transport。
   `source` 缓存命中保留原 `cert_cache.source`（可能是 `manual`/`signed_mail` 等，不限于 `gal`/`pfx`），
   新查 GAL 写 `gal`，自身 pfx 兜底为 `pfx`（Windows 未配置 pfx 时可为 `windows_store`，不写缓存）。
@@ -273,8 +282,11 @@
 - **凭据与系统凭据库**：`EAS_PASSWORD` 非空时优先，否则 macOS 原生 Security framework 读 Keychain
   通用密码项（service `eas-cli`、account 邮箱，不经 `security` CLI 或命令行参数，支持长 UTF-8、换行与更新），
   Windows 读 Credential Manager 通用凭据（TargetName `eas-cli:<email>`，UTF-16LE blob）。
-  `EAS_PASSWORD` 为空串视为未设置；不要把它当长期存储。`security cms` 仅用于 macOS 未配置 pfx 时的
-  S/MIME 收信，与登录凭据路径无关。不要在命令行拼接密码或内联设置 pfx 密码环境变量。
+  Linux/其他非 Windows 非 macOS 无可用系统凭据库（占位后端读取固定失败、写入报仅 macOS 可用），必须用
+  `EAS_PASSWORD`；官方完整支持平台为 macOS/Windows，Linux 仅有限路径可用（`EAS_PASSWORD` + 显式
+  `[smime] pfx_path` + OpenSSL）。
+  `EAS_PASSWORD` 为空串视为未设置；不要把它当长期存储。`security cms` 仅用于非 Windows 未配置 pfx 时的
+  S/MIME 收信（实际仅 macOS 可用），与登录凭据路径无关。不要在命令行拼接密码或内联设置 pfx 密码环境变量。
 - **状态变更失败**：网络超时/响应校验失败等不确定情况不要盲目重试；服务器成功但本地更新失败时
   SyncKey/服务器状态可能已变，先 `sync`/核对（详见上文“状态变更失败与结果不确定”）。
 - **输出通道例外**：clap 退出 2 是 `error:` 格式（`Usage:` 可能缺省）；`watch --json` 可能先输出

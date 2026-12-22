@@ -1,12 +1,14 @@
 # eas-cli 命令与输出参考
 
 以源码（版本 0.1.1）为准。所有命令通用参数：`--config <PATH>`、`--json`、`-q/--quiet`。
+**平台支持**：官方完整支持 macOS / Windows；Linux 仅有限路径可用（设置 `EAS_PASSWORD`，S/MIME 需显式
+`[smime] pfx_path` + OpenSSL；无可用系统凭据库，未配置 pfx 时不能使用 macOS 登录钥匙串/`security cms`）。
 `--quiet` 目前只在 `sync` 与 `watch` 中生效（抑制 human 输出；`--json` 仍输出；stderr 的错误/警告
 仍输出，但 human `sync` 写在 stdout 的 `max_pages` 警告会被一并抑制）。
 
 ## 配置与本地数据
 
-- 配置文件默认：macOS/Linux `~/.config/eas-cli/config.toml`；Windows `%APPDATA%\eas-cli\config.toml`
+- 配置文件默认：macOS/Linux（Linux 仅有限支持）`~/.config/eas-cli/config.toml`；Windows `%APPDATA%\eas-cli\config.toml`
   （canonical，并兼容 `%USERPROFILE%\.config\eas-cli\config.toml`）。`--config PATH` 始终优先；
   Windows 两处配置同时存在时使用 canonical，并在 stderr 警告忽略 legacy。Unix 保存权限 0600；
   Windows 没有 POSIX mode，依赖当前用户 profile 的 ACL。结构：
@@ -29,9 +31,9 @@
   default_mode = "plain"            # plain | sign | encrypt | sign_encrypt
   cert_thumbprint = "AA:BB:CC:..."  # 可选；Windows 原生证书库身份消歧（SHA-1）
   ```
-- 数据目录：macOS `~/Library/Application Support/eas-cli`；Windows `%LOCALAPPDATA%\eas-cli`（其他 Unix
-  为 `dirs::data_dir()/eas-cli`）。`eas.db`（表：`account`、`folder`、`sync_state`、`message`、
-  `attachment`、`cert_cache`）与 `attachments` 均在该目录下。Windows 可能需要
+- 数据目录：macOS `~/Library/Application Support/eas-cli`；Windows `%LOCALAPPDATA%\eas-cli`（其他 Unix，
+  含 Linux 等仅有限支持平台，为 `dirs::data_dir()/eas-cli`）。`eas.db`（表：`account`、`folder`、
+  `sync_state`、`message`、`attachment`、`cert_cache`）与 `attachments` 均在该目录下。Windows 可能需要
   `LOCALAPPDATA`（数据目录）以及 `APPDATA`/`USERPROFILE`（配置路径）；非 Windows 配置目录依赖
   `HOME`（隔离演练用临时 `HOME`/`--config`）。本地命令打开 DB 时可能创建父目录/数据库并初始化
   或迁移 schema；schema v1→v2 自动迁移（新增 `body_html` / `html_state`，旧数据保留）。
@@ -40,8 +42,13 @@
     argv/外部 `security` CLI，支持长 UTF-8、换行与更新语义；
   - Windows：Credential Manager 通用凭据（TargetName `eas-cli:<email>`，用户名邮箱，按 UTF-16LE
     blob 保存）；
-  - 错误文案中的凭据库名称：macOS `Keychain`，Windows `Windows Credential Manager`。
-  `security cms` 只用于 macOS 未配置 pfx 时的 S/MIME 收信，不是登录凭据存储。
+  - Linux / 其他非 Windows 非 macOS：无可用系统凭据库（仅占位：读取固定失败、写入报
+    `Keychain backend is only available on macOS; set EAS_PASSWORD or use Windows Credential Manager`），
+    必须使用 `EAS_PASSWORD`；
+  - 错误文案中的凭据库名称：非 Windows 为 `Keychain`（含 Linux 占位后端），Windows 为
+    `Windows Credential Manager`。
+  `security cms` 只用于非 Windows 未配置 pfx 时的 S/MIME 收信（仅 macOS 可用；Linux 需配置
+  `[smime] pfx_path`），不是登录凭据存储。
 - **账号与 DB 共用**：同一数据目录下所有账号共用同一个 `eas.db`；`--config PATH` 只切换配置/账号，
   不隔离 DB。`--id`（本地数字 message id 优先，否则当前账号内 ServerId 唯一前缀）在**当前账号范围**
   解析且忽略 `-f`；其他账号的消息视为未找到。使用前用当前账号的 `list --json`/`search --json`/
@@ -56,8 +63,8 @@
 ### `login --email <EMAIL> --server <HOSTNAME> [--password-stdin]`
 
 - 联网：用 FolderSync 验证凭据；成功后把密码写入平台凭据库（macOS Keychain 通用密码项 /
-  Windows Credential Manager），再原子保存配置（Unix 0600；Windows 用户 ACL）。验证或凭据库写入
-  失败不修改配置。
+  Windows Credential Manager；Linux 无可用系统凭据库，写入失败并保持配置不变），再原子保存配置
+  （Unix 0600；Windows 用户 ACL）。验证或凭据库写入失败不修改配置。
 - 安全提示：macOS 使用原生 Security framework（不调用系统 `security`，密码不出现在命令行参数）；
   Windows 使用 Credential Manager API。用户输入仍应走 stdin/交互/凭据库，不要自行在命令行拼接密码。
 - 密码来源：`--password-stdin` 读 stdin 第一行；否则要求 TTY 交互输入（不回显；Unix
@@ -173,16 +180,21 @@
      无任何内容且取不到凭据等，正文阶段直接报错（例如退出 3），**不会进入 S/MIME 附件处理**。
   2. S/MIME 附件：只有正文阶段通过后才处理。检测到 `smime.p7m`/`smime.p7s`（或消息 `smime` 字段）
      时，若本地 `local_path` 可读则不解析凭据、不联网；否则即使正文与 HTML 都已 `full`，也会解析
-     凭据并尝试 ItemOperations Fetch 附件。此阶段凭据解析失败或 Fetch 失败降级为
+     凭据并尝试 ItemOperations Fetch 附件。此阶段失败（凭据解析、Fetch 或身份复查错误）降级为
      `smime.status=unverified` 并带 `smime.error`，退出 0。
   因此不能仅凭 `body_state=full`/`html_state=full` 断定 `read` 完全离线；严格离线用
   `show`/`list`/`search`/`attachments`，或用 `read` 前确认正文/HTML 与 S/MIME 附件都已本地缓存。
 - 身份复查：正文 Fetch 前后、S/MIME 附件本地读取/Fetch 前后会按完整消息/附件身份复查；消息删除、
-  替换或 id 被复用时在操作前报错（`message ... no longer exists or has changed locally; run
-  \`eas-cli sync\` and retry` 或 `attachment ... is no longer available ...; run \`eas-cli sync\`
-  and retry`）。
+  替换或 id 被复用时在操作前报错：
+  - 目标解析阶段、正文/HTML 阶段以及 `download` 的附件身份复查：顶层报
+    `configuration error: message ... no longer exists or has changed locally...`（或 `download` 的
+    `attachment ... is no longer available ...`），退出 1；
+  - 正文阶段通过后进入 S/MIME 附件处理时的身份复查错误：被捕获为 `smime.status=unverified`、
+    `smime.error=configuration error: ...`，human 显示 `S/MIME error: configuration error: ...`，
+    命令仍退出 0（S/MIME 附件错误文本为 `attachment ... in message ... no longer exists or has
+    changed locally...`）。
 - S/MIME：自动尝试解密/验签，结果放入 `smime` 字段并影响 human 输出；正文阶段通过后的 S/MIME
-  处理失败不使命令崩溃（详见 `smime.md`）。
+  处理失败（含身份复查错误）不使命令崩溃（详见 `smime.md`）。
 - human：头 `ID (ServerId)`、From、To、Cc、Subject、Date（本地 `%Y-%m-%d %H:%M:%S %:z`）、
   Attachments（数量+名称），S/MIME 状态行/警告/错误（如适用），空行后正文或 `(empty body)`；
   `--html` 时正文位置显示原始 HTML（无 HTML 时退回 S/MIME 正文或本地纯文本）。
@@ -423,5 +435,6 @@
   （如 `2026-12-22T08:00:00Z`）。`source`：缓存命中保留原 `cert_cache.source`（可能是 `manual`、
   `signed_mail` 等，不限于 `gal`/`pfx`；缺失时按 `gal`）；新查 GAL 为 `gal`；自身兜底为 `pfx` 或
   Windows 证书库的 `windows_store`。
-- 证书元数据解析依赖 `openssl x509`（DER 经 stdin，不落临时文件；Windows 同样需要）。
+- 证书元数据解析依赖 `openssl x509`（DER 先转 PEM，再以 `-inform PEM` 经 stdin 传入，不落临时文件；
+  Windows 同样需要）。
 - 详情见 `smime.md`。
