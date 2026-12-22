@@ -5,6 +5,12 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- `watch`：Ping 长轮询监听邮件文件夹，有变化时自动对变化文件夹执行增量 `sync`；支持 `-f`（可重复）、`--all`、`--heartbeat`（60..=8000 秒，默认 60）、`--once`、`--json`（NDJSON：`started` / `sync` / `no_changes`）。
+
 ## [0.1.0] - 2026-12-22
 
 首个版本：macOS 命令行邮件客户端，通过 EAS 12.0（Exchange ActiveSync）访问邮箱。

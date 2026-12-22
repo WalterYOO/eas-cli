@@ -289,7 +289,7 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 - [x] 退出码规范、错误信息友好化
 - [x] `cargo clippy`、`cargo fmt`、单元/集成测试清理
 - [x] 可选：release build（`cargo build --release --offline --locked` 通过；README 含安装说明，未制作 brew formula）
-- [ ] 可选：Ping 长轮询（`watch` 命令）——按计划跳过
+- [x] 可选：Ping 长轮询（`watch` 命令）——已实现（2026-12-22，见下方 watch 验收记录）
 - [ ] 可选：HTML 正文渲染（存 `body_html`，`read --html` 或转文本）——按计划跳过（`send --html` 仅控制发信内容类型）
 
 **验收**：新机器上照 README 三步能跑通 `login → folders → sync → list → read → send`。
@@ -299,6 +299,11 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 - 真实环境冒烟（P9 release 二进制）：`--version`/`--help`；error 路径 `login --email bad` / `--server https://x` exit 1、stdout 空、stderr 带明确提示；缺配置 exit 1 带 `run eas-cli login first`；正常 HOME Keychain 下 `whoami`、`folders` 正常；`list --json`、`read`（含签名邮件 S/MIME 状态行）正常；`send --dry-run` 正常；`sync` 在隔离 HOME 下因钥匙串路径问题按预期鉴权失败（真实 Keychain 可用）。
 - 独立审查一轮：可合入，无 blocker/should-fix；4 条 nit（DESIGN §6 旧 `read --html` 已随文档更新修正；测试断言笔误、login 写 Keychain/config 顺序、邮箱小写化残留旧 Keychain 条目为无害边缘）。
 - 真实公司 pfx 的 S/MIME 签名+加密联调已实测通过（2026-12-22，见 8b 验收记录）：自收自发 + 钥匙串解密保证 `decrypted_and_verified` + pfx 提取 CA 链验证通过，测试信已删除；真实 p7m 钥匙串解密见 8a 验收记录；Apple Mail GUI 实际打开未单独执行。
+- `watch`（Ping 长轮询）验收记录（2026-12-22，主控实测）：
+  - 协议探测（`~/scratch/2026-12-22-ping-spike/probe.py`）：`Status=1` 挂满 60.33s 无变化；`Status=2` 立即返回并列出变化 folder id（实测原始字节作夹具）；心跳合法范围 `60..=8000`（59/30/8001/10000 → Status=5 带 `HeartbeatInterval=8000`）；未知 folder 静默等到心跳返回 1；多 folder 监听正常。
+  - 离线五连：`cargo fmt --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（462 passed）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全通过。独立审查两轮：第一轮无 blocker、1 should-fix（Status=2 无已监听变化时空转忙循环）+ 2 nit + 测试缺口，修复 commit `291f9dd`；复审通过。
+  - 真实环境：`watch --once --json --heartbeat 60` 首次命中变化并增量同步（adds=1，SyncKey 248）；再次运行等待约 61s 输出 `no_changes`；长驻 `watch --heartbeat 60 --json` 运行中自发给本人发测试信，2s 内收到 `sync` 事件（adds=1，SyncKey 249）；测试信已永久删除（`delete --permanent` item_status=1，重新 `sync` 后收件箱无残留）。
+  - 已知非阻塞：Ping HTTP 5xx 按非幂等错误退出；每个变化文件夹各自触发一次 FolderSync。
 
 ---
 

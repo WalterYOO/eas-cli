@@ -128,6 +128,7 @@ eas-cli/
     │   ├── item_ops.rs
     │   ├── send.rs
     │   ├── resolve.rs        # （P8）ResolveRecipients：GAL 查收件人证书
+    │   ├── ping.rs           # Ping 长轮询请求编码/响应解析（watch）
     │   ├── status.rs         # EAS Status 码 → 可读错误
     │   └── models.rs         # Folder / MailHeader / Body / Attachment
     ├── store/
@@ -138,6 +139,7 @@ eas-cli/
     │   ├── sync.rs           # 同步编排（bootstrap / 翻页 / 去重 / 存库）
     │   ├── read.rs           # 读信（lazy fetch 全文）
     │   ├── send.rs           # 发信编排（含签名/加密）
+    │   ├── watch.rs          # Ping 长轮询编排 + 变化文件夹增量 sync + 事件输出
     │   └── certs.rs          # （P8）收件人证书查找/校验/缓存
     ├── mime.rs               # 用 mail-builder 构建 MIME
     └── smime.rs              # （P8）S/MIME 检测、解密/验签、签名、加密
@@ -249,7 +251,7 @@ struct WbxmlNode { page: u8, token: u8, name: Option<&'static str>, value: Wbxml
 | 20 | ItemOperations | Fetch 正文/附件 | ✅ |
 | 21 | ComposeMail | SendMail（14.0+ 才用 WBXML 包装；12.0 用 raw MIME，表可留作扩展） | 备用 |
 | 5 | Move | MoveItems（P6：移动邮件） | P6 |
-| 13 | Ping | 长连接（可选，P9） | P9 |
+| 13 | Ping | 长轮询新邮件（watch，P9 可选） | ✅（watch） |
 | 14 | Provision | 该服务器不需要；保留以减少换服务器时的改动 | 备用 |
 | 15 | Search | 服务器返回 Status=3，不用 | ❌ |
 
@@ -350,12 +352,39 @@ struct WbxmlNode { page: u8, token: u8, name: Option<&'static str>, value: Wbxml
 - 以 raw `message/rfc822` POST，查询串带 `SaveInSentItems=1`
 - 成功判据：HTTP 200（空 body）
 
+#### Ping（watch 长轮询，P9 可选，已实现）
+
+请求（WBXML page 13；`HeartbeatInterval` 合法范围实测 `60..=8000` 秒）：
+
+```xml
+<Ping>
+  <HeartbeatInterval>60</HeartbeatInterval>
+  <Folders>
+    <Folder><Id>1</Id><Class>Email</Class></Folder>
+  </Folders>
+</Ping>
+```
+
+响应 `Ping.Status`：
+- `1`：心跳内无变化（服务端挂满 HeartbeatInterval 才返回）；
+- `2`：有变化，`Ping.Folders/Folder` 的直接文本是变化 folder 的 server_id 列表；
+- `5`：心跳非法（可带 `Ping.HeartbeatInterval` 建议值）；
+- 未知 folder id 不报错，服务端挂满心跳返回 1。
+
+`watch` 行为：
+- 先解析 `-f`/`--all`/默认收件箱目标（本地 DB；顺序去重），再取 Keychain 凭据、发请求；
+- Ping 用独立 Transport，读超时 `heartbeat + 15s`；`idempotent=false` 不自动重试；
+- `Status=2` 只对同时在监听集合内的 folder 逐个调用增量 `sync`（复用 `sync_folders_with_progress`）；
+  无可同步 folder 时 `--once` 报 `no_changes`、循环模式 1s 短退避避免忙循环；
+- 循环模式只对 Ping 的 `Error::Network` 指数退避重试（2s→30s，成功重置），认证/协议/配置错误直接退出；
+- `--once` 跑一轮即退出；`--json` 输出 NDJSON（`started` / `sync` / `once` 无变化时的 `no_changes`），每行 flush；
+- 已知：Ping 的 HTTP 5xx 按非幂等请求失败退出；每个变化 folder 各自触发一次 `FolderSync` 刷新。
+
 #### 后续命令（P6 / P9；这里先记录格式）
 
 - **标记已读/未读（P6）**：`Sync` 里发 `Commands.Change{ ServerId, ApplicationData{ Email.Read=0/1 } }`
 - **删除（P6）**：`Sync` 里发 `Commands.Delete{ ServerId }`（配 `DeletesAsMoves=1` 进已删除，或 `0` 永久删）
 - **移动（P6）**：`MoveItems`（page 5）：`MoveItems.Move{ SrcMsgId, SrcFldId, DstFldId }`
-- **Ping（P9 可选）**：长轮询新邮件
 - **Draft**：向草稿箱（id=2）Sync Add（未排期，暂缓）
 
 ### 4.4 同步状态机
@@ -520,6 +549,9 @@ eas-cli [--config PATH] [--json] <command> [args]
   folders [--json]           列出文件夹（server_id / 名称 / 类型 / 本地总数与未读数）
   sync [-f|--folder NAME] [--all] [--json] [-q|--quiet]
                              同步指定文件夹（默认收件箱）；--all 同步全部邮件文件夹；增量
+  watch [-f|--folder NAME]... [--all] [--heartbeat 60] [--once] [--json] [-q|--quiet]
+                             Ping 长轮询监听（心跳 60..=8000s）；有变化时对变化文件夹增量 sync；
+                             --json 输出 NDJSON（started/sync/no_changes）；--once 跑一轮即退出
   list [-f inbox] [--unread] [-n 20] [--search TEXT] [--reverse] [--id] [--json]
                              列出本地缓存的邮件（默认按时间倒序；默认显示顺序序号 `#`，--id 额外显示本地 id，
                              --reverse 旧→新展示但不改序号；不联网）
@@ -558,7 +590,7 @@ S/MIME（P8）
 - **顺序序号（seq）是默认定位方式**：文件夹内按 `received_at DESC, id DESC` 的 1-based 排名（最新 = 1），随本地同步/状态变化动态重排；默认文件夹为收件箱。`list` 默认显示 `#` 列，`show` 可查 seq ↔ 本地 id 等元信息。`--id` 走原有解析：纯数字优先本地 `message.id`，否则 `ServerId` 唯一前缀（不唯一时报错并列出候选）；`search` 仍输出本地 id。
 - 默认 `human` 输出（对齐表格），`--json` 输出结构化字段
 - 退出码：0 成功；1 一般/配置/数据库/输入错误；2 用法错误（clap）；3 认证失败；4 网络错误；5 协议/WBXML/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断
-- 全局选项：`--config PATH`、`--json`（错误写 stderr，不污染 stdout）、`-q/--quiet`（当前作用于 `sync`）；`send --html` 表示正文按 text/html 发送（不是渲染选项）
+- 全局选项：`--config PATH`、`--json`（错误写 stderr，不污染 stdout）、`-q/--quiet`（作用于 `sync`/`watch`）；`send --html` 表示正文按 text/html 发送（不是渲染选项）
 - 不打印任何密码
 
 ---

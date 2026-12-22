@@ -1,6 +1,6 @@
 # eas-cli
 
-用 Rust 写的 macOS 命令行邮件客户端，通过 **EAS 12.0**（Exchange ActiveSync）访问邮箱：同步、本地查看/搜索、附件下载、发信、已读/移动/删除、S/MIME 收信解密/验签与发信签名/加密。
+用 Rust 写的 macOS 命令行邮件客户端，通过 **EAS 12.0**（Exchange ActiveSync）访问邮箱：同步、长轮询监听、本地查看/搜索、附件下载、发信、已读/移动/删除、S/MIME 收信解密/验签与发信签名/加密。
 
 - 设计文档：[DESIGN.md](DESIGN.md)
 - 开发计划与验收记录：[PLAN.md](PLAN.md)
@@ -9,7 +9,7 @@
 ## 功能概览
 
 - 账号与凭据：`login` 验证凭据（FolderSync）并把密码存入 macOS Keychain（service `eas-cli`）；`whoami` 查看当前配置；`version` / `--version` 查看版本号（`version --json` 输出 `{"name","version"}`）。
-- 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch）、`show`（按序号查看 id/server_id 等元信息，不输出正文、不联网）。`list`/`read` 及邮件命令默认按文件夹内由新到旧的动态**顺序序号**定位（1 = 最新）；`--id` 仍可按本地 message id / ServerId 前缀定位。
+- 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`watch`（Ping 长轮询，有变化时自动对变化文件夹增量同步；`--heartbeat`、`--all`、`-f`、`--once`、`--json` NDJSON）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch）、`show`（按序号查看 id/server_id 等元信息，不输出正文、不联网）。`list`/`read` 及邮件命令默认按文件夹内由新到旧的动态**顺序序号**定位（1 = 最新）；`--id` 仍可按本地 message id / ServerId 前缀定位。
 - 附件：`attachments`、`download`（安全文件名、重名去重、原子写入）。
 - 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`）。
 - 状态变更：`mark`（已读/未读）、`move`、`delete`（默认移入已删除，`--permanent` 永久删除）。
@@ -72,6 +72,12 @@ eas-cli sync --all                   # 所有邮件类型文件夹
 eas-cli sync --json                  # 结构化结果，含数值 elapsed_ms
 eas-cli sync --quiet                 # cron/脚本：抑制 stdout/stderr 正常输出（错误仍输出）
 eas-cli sync --quiet --json          # 静默 + JSON
+
+# 长轮询监听（Ping；有变化时只对变化文件夹执行增量 sync；Ctrl-C 结束）
+eas-cli watch                        # 监听收件箱，默认心跳 60s（合法范围 60..=8000）
+eas-cli watch -f 收件箱 -f 垃圾邮件  # 同时监听多个文件夹
+eas-cli watch --all --heartbeat 120  # 监听所有邮件类型文件夹，心跳 120s
+eas-cli watch --once --json          # 只跑一轮；NDJSON：started + sync / no_changes
 
 # 查看与搜索
 eas-cli folders --json
@@ -180,7 +186,9 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - EAS Body 对加密邮件为空、对签名邮件是提取后的文本，无法离线复现原始签名 MIME 实体，detached 验签可能为 `verification_failed`。
 - `security cms` 访问钥匙串身份可能弹授权框；自动化场景建议配置 `[smime] pfx_path` + 环境变量密码。
 - `cert_cache` 的 `certs` 命令当前仍需能解析凭据/构造 Transport（与其它联网命令一致）；全缓存命中时不会实际发请求。
-- 未实现：Ping 长轮询（`watch`）、HTML 正文渲染（`read --html`）；`read` 只展示文本正文（HTML 邮件按文本/去标签内容展示）。
+- `watch` 在 Ping 遇到 HTTP 5xx 时按非幂等请求失败退出（不会无限重试）；网络错误会指数退避重试（`--once` 不重试）。
+- `watch` 对每个变化的文件夹分别调用一次增量 `sync`（每个文件夹会先做一次 `FolderSync` 刷新文件夹表）。
+- 未实现：HTML 正文渲染（`read --html`）；`read` 只展示文本正文（HTML 邮件按文本/去标签内容展示）。
 
 ## 开发与测试
 
