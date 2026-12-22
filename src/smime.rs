@@ -146,6 +146,10 @@ pub struct SmimeResult {
     pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// opaque attached signedData 已内嵌并校验正文：此时 `body_text` 是唯一可信正文，
+    /// 展示层不得回退到消息缓存的外部正文/HTML（JSON 不输出该内部标记）。
+    #[serde(skip)]
+    pub body_authoritative: bool,
 }
 
 impl SmimeResult {
@@ -158,6 +162,7 @@ impl SmimeResult {
             body_text: None,
             warning: None,
             error: Some(message.into()),
+            body_authoritative: false,
         }
     }
 }
@@ -1145,50 +1150,86 @@ fn der_length(bytes: &[u8], offset: usize) -> Option<(usize, usize)> {
     Some((offset + 1 + count, len))
 }
 
-/// 判断解密后的字节是否是 DER 编码的 PKCS#7/CMS ContentInfo signedData。
+/// 解析一个 BER/DER TLV：定长部分沿用严格 DER 长度校验，另支持 BER 不定长
+/// （仅 constructed 标签，以 `00 00` EOC 结束，限制嵌套深度）。
+struct BerTlv<'a> {
+    tag: u8,
+    value: &'a [u8],
+    next: usize,
+}
+
+const MAX_BER_DEPTH: usize = 64;
+
+fn ber_tlv(bytes: &[u8], offset: usize, depth: usize) -> Option<BerTlv<'_>> {
+    if depth > MAX_BER_DEPTH {
+        return None;
+    }
+    let tag = *bytes.get(offset)?;
+    // 不支持高标签号形式（本项目需要的 CMS 结构均为单字节标签）。
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let length_first = *bytes.get(offset + 1)?;
+    if length_first == 0x80 {
+        if tag & 0x20 == 0 {
+            return None;
+        }
+        let value_start = offset + 2;
+        let mut pos = value_start;
+        loop {
+            if pos + 2 > bytes.len() {
+                return None;
+            }
+            if bytes[pos] == 0x00 && bytes[pos + 1] == 0x00 {
+                return Some(BerTlv {
+                    tag,
+                    value: &bytes[value_start..pos],
+                    next: pos + 2,
+                });
+            }
+            let child = ber_tlv(bytes, pos, depth + 1)?;
+            pos = child.next;
+        }
+    }
+    let (value_start, value_len) = der_length(bytes, offset + 1)?;
+    let value_end = value_start.checked_add(value_len)?;
+    if value_end > bytes.len() {
+        return None;
+    }
+    Some(BerTlv {
+        tag,
+        value: &bytes[value_start..value_end],
+        next: value_end,
+    })
+}
+
+/// 判断解密后的字节是否是 PKCS#7/CMS ContentInfo signedData（DER 或 BER 不定长）。
 ///
 /// 仅看首字节 `0x30` 会把以 ASCII `'0'` 开头的纯文本误判为 DER；
 /// 这里校验顶层 SEQUENCE 的长度、signedData OID 以及 `[0]` EXPLICIT 内容。
 fn is_der_signed_data(bytes: &[u8]) -> bool {
-    if bytes.first() != Some(&0x30) {
+    let Some(top) = ber_tlv(bytes, 0, 0) else {
+        return false;
+    };
+    if top.tag != 0x30 || top.next != bytes.len() {
         return false;
     }
-    let Some((content_start, content_len)) = der_length(bytes, 1) else {
+    let Some(children) = der_child_tlvs(top.value, 0) else {
         return false;
     };
-    let Some(content_end) = content_start.checked_add(content_len) else {
-        return false;
-    };
-    if content_end != bytes.len() {
-        return false;
-    }
-    let content = &bytes[content_start..content_end];
-    let Some(rest) = content.strip_prefix(&DER_SIGNED_DATA_OID) else {
-        return false;
-    };
-    if rest.first() != Some(&0xa0) {
-        return false;
-    }
-    let Some((value_start, value_len)) = der_length(rest, 1) else {
-        return false;
-    };
-    let Some(value_end) = value_start.checked_add(value_len) else {
-        return false;
-    };
-    value_end == rest.len() && value_len > 0
+    children.len() == 2
+        && children[0].0 == 0x06
+        && children[0].1 == &DER_SIGNED_DATA_OID[2..]
+        && children[1].0 == 0xa0
+        && !children[1].1.is_empty()
 }
 
 fn der_child_tlvs(bytes: &[u8], mut offset: usize) -> Option<Vec<(u8, &[u8])>> {
     let mut children = Vec::new();
     while offset < bytes.len() {
-        let tag = *bytes.get(offset)?;
-        let (value_start, value_len) = der_length(bytes, offset + 1)?;
-        let value_end = value_start.checked_add(value_len)?;
-        if value_end > bytes.len() {
-            return None;
-        }
-        children.push((tag, &bytes[value_start..value_end]));
-        offset = value_end;
+        let tlv = ber_tlv(bytes, offset, 0)?;
+        children.push((tlv.tag, tlv.value));
+        offset = tlv.next;
     }
     Some(children)
 }
@@ -1198,15 +1239,11 @@ fn der_child_tlvs(bytes: &[u8], mut offset: usize) -> Option<Vec<(u8, &[u8])>> {
 /// `EncapsulatedContentInfo ::= SEQUENCE { eContentType OID, eContent [0] EXPLICIT OCTET STRING OPTIONAL }`。
 /// detached 签名（如 multipart/signed 的 `smime.p7s`）没有 eContent，需要外部原文。
 fn der_sequence_children(bytes: &[u8]) -> Option<Vec<(u8, &[u8])>> {
-    if bytes.first() != Some(&0x30) {
+    let top = ber_tlv(bytes, 0, 0)?;
+    if top.tag != 0x30 || top.next != bytes.len() {
         return None;
     }
-    let (start, len) = der_length(bytes, 1)?;
-    let end = start.checked_add(len)?;
-    if end != bytes.len() {
-        return None;
-    }
-    der_child_tlvs(&bytes[start..end], 0)
+    der_child_tlvs(top.value, 0)
 }
 
 fn signed_data_has_embedded_content(der: &[u8]) -> bool {
@@ -2909,6 +2946,7 @@ mod tests {
             body_text: Some("decrypted body".to_string()),
             warning: Some("certificate chain was not verified".to_string()),
             error: None,
+            body_authoritative: false,
         }
     }
 
@@ -3230,6 +3268,40 @@ Content-Transfer-Encoding: base64\r\n\
         });
         let inspected = inspect_decrypted_payload(&der, &SmimeConfig::default(), &runner);
         assert!(inspected.verify.is_some());
+    }
+
+    #[test]
+    fn signed_data_sniffing_accepts_valid_ber_indefinite_length() {
+        let mut minimal = vec![0x30, 0x80];
+        minimal.extend_from_slice(&DER_SIGNED_DATA_OID);
+        minimal.extend_from_slice(&[0xa0, 0x80, 0x30, 0x80, 0x02, 0x01, 0x00, 0x00, 0x00]);
+        minimal.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        assert!(is_der_signed_data(&minimal));
+        assert!(!is_der_signed_data(&minimal[..minimal.len() - 1]));
+
+        // 完整 opaque signedData：嵌套 SEQUENCE 与 [0] eContent 均为 BER 不定长。
+        let mut econtent = vec![0xa0, 0x80, 0x04, 0x03, b'a', b'b', b'c'];
+        econtent.extend_from_slice(&[0x00, 0x00]);
+        let mut encap = vec![0x30, 0x80];
+        encap.extend_from_slice(&[
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ]);
+        encap.extend_from_slice(&econtent);
+        encap.extend_from_slice(&[0x00, 0x00]);
+        let mut signed_data = vec![0x30, 0x80, 0x02, 0x01, 0x01, 0x31, 0x00];
+        signed_data.extend_from_slice(&encap);
+        signed_data.extend_from_slice(&[0x31, 0x00, 0x00, 0x00]);
+        let mut content_info = vec![0x30, 0x80];
+        content_info.extend_from_slice(&DER_SIGNED_DATA_OID);
+        content_info.extend_from_slice(&[0xa0, 0x80]);
+        content_info.extend_from_slice(&signed_data);
+        content_info.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        assert!(is_der_signed_data(&content_info));
+        assert_eq!(
+            opaque_signed_data_der(&content_info),
+            Some(content_info.clone())
+        );
+        assert_eq!(opaque_signed_data_der(&minimal), None);
     }
 
     #[test]

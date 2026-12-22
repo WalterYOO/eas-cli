@@ -726,9 +726,9 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 - **收信**：
   - 解密：`CryptDecryptMessage`（`CRYPT_DECRYPT_MESSAGE_PARA` 引用系统证书库）
   - 验签：opaque `CryptVerifyMessageSignature`、detached `CryptVerifyDetachedMessageSignature`；要求 CMS 中恰好 1 个签名者（多签名者报错）；签名者 Subject/Issuer 从 `CMSG_SIGNER_INFO_PARAM` + 证书查询取得，不依赖 openssl
-  - 证书链：配置 `ca_file` 时校验链，要求 leaf 具备 `emailProtection` EKU（`RequestedUsage` + 显式检查），禁用 AIA/在线证书获取（`CERT_CHAIN_DISABLE_AIA` + `CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL`）；`ca_file` 中自签证书作为排他根，非自签证书与 CMS 内嵌的非自签中间证书放入附加 store（内嵌证书不能成为信任根）；未配置 `ca_file` 时沿用「仅验签名 + 标注未校验证书链」语义
+  - 证书链：配置 `ca_file` 时校验链，要求 leaf 不带 EKU 或 EKU 含 `emailProtection`（RFC 5280 语义；`RequestedUsage` + 显式检查，带其他 EKU 而无 `emailProtection` 拒绝），禁用 AIA/在线证书获取（`CERT_CHAIN_DISABLE_AIA` + `CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL` + `CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE`）；`ca_file` 中必须至少有一张「自签签名有效且 BasicConstraints CA:TRUE」的证书，这些证书作为排他根，非自签/非 CA 证书与 CMS 内嵌的证书放入附加 store（内嵌证书与非根证书不能成为信任根）；未配置 `ca_file` 时沿用「仅验签名 + 标注未校验证书链」语义
 - **发信**：
-  - 签名：`CryptSignMessage`（SHA-256，opaque attached，与现有格式一致），并将系统链中的非根中间证书嵌入 CMS
+  - 签名：`CryptSignMessage`（SHA-256，opaque attached，与现有格式一致），并将系统链中的非根中间证书嵌入 CMS；签名链构建失败或链状态异常（如缺中间证书/不可信根）时报错，不降级产出缺链 CMS，且禁止自动更新根证书
   - 加密：`CryptEncryptMessage`（AES-128-CBC `szOID_NIST_AES128_CBC`，收件人证书沿用 `cert_cache`/GAL）
   - 私钥只通过系统 store/CNG 使用，不导出、不落临时文件；可能触发智能卡/PIN 系统弹窗，需在文档说明
 - **分平台抽象**：证书选择、错误映射、pipeline 衔接通过 trait 封装以便离线 mock 单测；CryptoAPI 调用保持薄封装；不提交任何测试证书/私钥（Windows CI 运行时生成临时证书并清理）。
@@ -739,7 +739,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 ## 9. 安全与运维
 
 - 日志：默认只写 stderr；`RUST_LOG=debug` 可开调试，但**所有请求头（Authorization）与密码字段脱敏**
-- 本地 DB 与附件目录权限：Unix 0600/0700；Windows 临时私密文件/目录显式设置受保护 DACL（当前用户、SYSTEM、Administrators），附件目录逐级检查祖先目录拒绝 junction/reparse point；不加密（用户目录内）
+- 本地 DB 与附件目录权限：Unix 0600/0700；Windows 临时私密文件/目录在创建时通过 `SECURITY_ATTRIBUTES` 直接应用受保护 DACL（当前用户、SYSTEM、Administrators；目录 ACE 带 OI/CI 继承）并以句柄级 `SetSecurityInfo` 再次收紧，避免先创建后按路径收紧的 TOCTOU；附件目录（含显式 `-o` 父目录）逐级检查祖先与目标目录拒绝 junction/reparse point；不加密（用户目录内）
 - 网络：只访问配置的 server；不验证 SSL 跳过（`--insecure` 不提供）
 - 频率：同步串行请求，服务器响应 ~0.2s；翻页时 每页之间无额外 sleep（必要时 50–100ms）
 - 凭据：见 §5.3

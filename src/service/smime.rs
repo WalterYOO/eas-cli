@@ -173,6 +173,7 @@ fn missing_attachment_outcome(
                 "message {} ({}) has no {name} attachment",
                 message.id, message.server_id
             )),
+            body_authoritative: false,
         },
         fetched,
     }
@@ -259,6 +260,7 @@ fn handle_encrypted(
             body_text: inspected.body_text,
             warning,
             error,
+            body_authoritative: false,
         },
         fetched,
     }
@@ -287,6 +289,7 @@ fn handle_signed(
                     body_text: message.body_text.clone(),
                     warning: None,
                     error: Some(err.to_string()),
+                    body_authoritative: false,
                 },
                 fetched,
             }
@@ -294,9 +297,14 @@ fn handle_signed(
     };
     let candidates = body_candidates(message.body_text.as_deref());
     let mut body_text = message.body_text.clone();
+    let mut body_authoritative = false;
     let mut parse_warning: Option<String> = None;
     let verify = match smime::opaque_signed_data_der(&bytes) {
         Some(der) => {
+            // opaque signedData 一旦识别成功，正文只来自 eContent；即使内容为空/仅附件，
+            // 也不能回退到缓存的外部正文或 HTML。
+            body_authoritative = true;
+            body_text = None;
             let opaque = smime::verify_opaque_signed_data(&der, config, runner);
             if let Some(content) = &opaque.content {
                 match smime::body_text_from_content(content) {
@@ -330,6 +338,7 @@ fn handle_signed(
             body_text,
             warning,
             error: verify.error,
+            body_authoritative,
         },
         fetched,
     }
@@ -568,8 +577,20 @@ mod tests {
     fn opaque_signed_p7s(opaque_content: &[u8]) -> Vec<u8> {
         fn der_node(tag: u8, value: &[u8]) -> Vec<u8> {
             let mut out = vec![tag];
-            assert!(value.len() < 0x80);
-            out.push(value.len() as u8);
+            let len = value.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else {
+                let bytes = len.to_be_bytes();
+                let first = bytes
+                    .iter()
+                    .position(|byte| *byte != 0)
+                    .unwrap_or(bytes.len() - 1);
+                let significant = &bytes[first..];
+                assert!(significant.len() < 0x80);
+                out.push(0x80 | significant.len() as u8);
+                out.extend_from_slice(significant);
+            }
             out.extend_from_slice(value);
             out
         }
@@ -1042,6 +1063,7 @@ mod tests {
         assert!(!outcome.fetched);
         assert_eq!(outcome.result.kind, SmimeKind::Signed);
         assert_eq!(outcome.result.status, SmimeStatus::Verified);
+        assert!(outcome.result.body_authoritative);
         assert_eq!(
             outcome.result.body_text.as_deref(),
             Some("Opaque signed body\r\n")
@@ -1096,10 +1118,67 @@ mod tests {
         )
         .expect("verify opaque signed with external body");
         assert_eq!(outcome.result.status, SmimeStatus::Verified);
+        assert!(outcome.result.body_authoritative);
         assert_eq!(
             outcome.result.body_text.as_deref(),
             Some("Embedded authoritative body\r\n")
         );
+    }
+
+    #[test]
+    fn opaque_signed_empty_or_attachment_only_content_is_authoritative_without_body() {
+        let multipart_attachment_only = b"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"a.bin\"\r\n\r\nYWJj\r\n--b--\r\n";
+        let cases: [(&str, &str, &[u8]); 2] = [
+            ("signed_opaque_empty", "1:signed-opaque-empty", b""),
+            (
+                "signed_opaque_attachment_only",
+                "1:signed-opaque-att",
+                multipart_attachment_only,
+            ),
+        ];
+        for (name, server_id, opaque_content) in cases {
+            let p7s = opaque_signed_p7s(opaque_content);
+            let (db, store, folder_id) = setup(name);
+            let p7s_path = db.dir.join("smime.p7s");
+            fs::write(&p7s_path, &p7s).unwrap();
+            let id = insert_message(
+                &store,
+                folder_id,
+                server_id,
+                Some("stale external body"),
+                Some("signed"),
+                vec![attachment("smime.p7s", "ref-p7s", Some(p7s.len() as u32))],
+            );
+            store
+                .update_attachment_local_path(
+                    store.get_message(id).unwrap().unwrap().attachments[0].id,
+                    &p7s_path.to_string_lossy(),
+                )
+                .unwrap();
+            let message = store.get_message(id).unwrap().unwrap();
+            let runner = MockRunner::new(move |_program, args| {
+                if args.first().map(String::as_str) == Some("pkcs7") {
+                    return Ok(CommandOutput::success(
+                        b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=CA\n"
+                            .to_vec(),
+                    ));
+                }
+                fs::write(arg_value(args, "-out").unwrap(), opaque_content).unwrap();
+                Ok(CommandOutput::success(Vec::new()))
+            });
+            let transport = MockTransport::new(vec![]);
+            let outcome = decrypt_message(
+                &store,
+                &transport,
+                &message,
+                &openssl_verify_config(),
+                &runner,
+            )
+            .expect("verify opaque signed");
+            assert_eq!(outcome.result.status, SmimeStatus::Verified, "case={name}");
+            assert!(outcome.result.body_authoritative, "case={name}");
+            assert_eq!(outcome.result.body_text, None, "case={name}");
+        }
     }
 
     #[test]
@@ -1147,6 +1226,7 @@ mod tests {
             .contains("not available"));
         assert!(outcome.result.signer.is_some());
         assert_eq!(outcome.result.body_text, None);
+        assert!(!outcome.result.body_authoritative);
     }
 
     #[test]

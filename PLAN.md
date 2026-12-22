@@ -313,7 +313,7 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 
 ---
 
-## P10 · Windows 兼容（已完成）
+## P10 · Windows 兼容（本地验收通过；远端 CI 待首次 push 验证）
 
 **已确认决策**（2026-12-22）：
 - Windows 支持原生证书库 S/MIME（不是只靠 pfx + openssl）。
@@ -367,10 +367,10 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 **验收**：4090-1win 上导入测试/真实 S/MIME 证书到 `CurrentUser\My` 后：真实加密邮件 `read --json` 解密并验签（`decrypted_and_verified`），`send --sign` / `--encrypt` / `--sign --encrypt` 发给本人后回取并验证；多证书用 `cert_thumbprint` 选中正确身份；无身份/证书过期/签名被篡改时报错与状态正确；macOS `security cms` 与 pfx 路径回归通过。
 
 **验收记录（2026-12-22）**：
-- macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 491 + CLI 11 = 502）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；macOS `security cms` 与 pfx 路径既有测试全部通过。
-- 4090-1win：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 498 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿。
-- Windows 真机运行时验证（`smime_windows::tests::windows_runtime_tests`，测试时由 openssl 生成合成证书/密钥并在临时目录清理）：原生 `CryptEncryptMessage`（AES-128-CBC）输出可被 openssl `cms -decrypt` 还原；`CryptVerifyMessageSignature` / `CryptVerifyDetachedMessageSignature` 验证 attached/detached 签名（Subject/Issuer/email 提取正确、篡改判 `invalid`、无 `ca_file` 标注未校验证书链）；`ca_file` 链校验通过、错误 CA 判 `invalid` 且保留正文与 warning；新增三级链测试验证仅凭 `ca_file` 根 + CMS 内嵌中间证书验签通过、缺少 `emailProtection` EKU 的 leaf 被拒；`CurrentUser\My` 只读打开与无身份/无效指纹/不存在指纹错误映射；畸形 p7m 解密错误与无身份签名配置错误路径。
-- 交互式桌面会话（session 2，PowerShell 由桌面启动）：`windows_credential_manager_roundtrip_when_enabled` 通过；`interactive_store_identity_sign_decrypt_roundtrip_when_enabled` 通过（同邮箱两张合成证书，默认选 NotAfter 最新、`cert_thumbprint` 选另一张；原生签名可被 openssl 验签、openssl 加密可被原生解密、原生加密/解密往返、`ca_file` 链校验、`backend = windows_store`）；`interactive_sign_embeds_intermediate_certificate_when_enabled` 通过（三级链私钥导入后原生签名嵌入中间证书，openssl 仅用根 CA 验签通过）。
+- macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 495 + CLI 11 = 506）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；macOS `security cms` 与 pfx 路径既有测试全部通过。
+- 4090-1win：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 506 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿。
+- Windows 真机运行时验证（`smime_windows::tests::windows_runtime_tests`，测试时由 openssl 生成合成证书/密钥并在临时目录清理）：原生 `CryptEncryptMessage`（AES-128-CBC）输出可被 openssl `cms -decrypt` 还原；`CryptVerifyMessageSignature` / `CryptVerifyDetachedMessageSignature` 验证 attached/detached 签名（Subject/Issuer/email 提取正确、篡改判 `invalid`、无 `ca_file` 标注未校验证书链）；`ca_file` 链校验通过、错误 CA 判 `invalid` 且保留正文与 warning；三级链测试验证仅凭 `ca_file` 根 + CMS 内嵌中间证书验签通过；错误 EKU（serverAuth）被拒、无 EKU 叶证书按 RFC 5280 通过；`ca_file` 仅含中间 CA、自签但非 CA、Subject=Issuer 但非自签（交叉签名）均报「需自签根 CA」；畸形 CMS 解码失败 fail-closed；`CurrentUser\My` 只读打开与无身份/无效指纹/不存在指纹错误映射；畸形 p7m 解密错误与无身份签名配置错误路径；Windows 受保护 DACL/目录 OI/CI 继承与子文件继承经 PowerShell `Get-Acl` 断言。
+- 交互式桌面会话（session 2，PowerShell 由桌面启动）：`windows_credential_manager_roundtrip_when_enabled` 通过；`interactive_store_identity_sign_decrypt_roundtrip_when_enabled` 通过（同邮箱两张合成证书，默认选 NotAfter 最新、`cert_thumbprint` 选另一张；原生签名可被 openssl 验签、openssl 加密可被原生解密、原生加密/解密往返、`ca_file` 链校验、`backend = windows_store`）；`interactive_sign_embeds_intermediate_certificate_when_enabled` 通过（三级链私钥导入后原生签名嵌入中间证书，openssl 仅用根 CA 验签通过）；`interactive_sign_fails_closed_when_intermediate_is_missing` 通过（只导入叶证书时签名报链不完整错误）。测试结束后清理守卫验证 My/CA/Root 中临时证书均不存在、无残留临时目录。
 - 真实联网端到端（同账号本人邮箱自发自收，临时合成证书导入 `CurrentUser\My`，临时 `ca_file` + `cert_thumbprint`，测试后永久删除测试信、恢复 `cert_cache`、删除合成证书并确认 `CERT_AFTER=0`）：`folders`（7 个文件夹）、`sync`、`list` 正常；明文带附件 `send` 回取后 subject/body、附件列表、下载内容一致；`send --sign` 回取 `status=verified`、`backend=windows_store`、签名者邮箱正确、正文/主题一致、无 warning；`send --encrypt` 回取 `status=decrypted`、`backend=windows_store`、正文/主题一致、无 warning；`send --sign --encrypt` 回取 `status=decrypted_and_verified`、`backend=windows_store`、签名者邮箱正确、正文/主题一致、无 warning。
 - 真实联调发现并修复：仅签名发出的 opaque attached `smime.p7s` 在 EAS 不保存 `body_text` 时，收信路径原先只按 detached 验签而得到 `unverified`；现检测 signedData 内嵌 eContent，改用 opaque 验签并提取内嵌正文，新增离线单测 `signed_message_with_opaque_p7s_verifies_and_extracts_body`。
 
@@ -382,15 +382,15 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 - [x] CI 增加 `windows-latest`（fmt/clippy/test/build），macOS 保持不变（如暂无 CI 则补最小 workflow）。
 - [x] 4090-1win 真机验收记录写入 PLAN/CHANGELOG；文档更新 README（平台说明、Windows 安装/证书导入/配置路径）、DESIGN、AGENTS 项目描述。
 
-**验收**：Windows CI 全绿；4090-1win 上完整验收命令与结果记录；macOS 既有测试全绿；无凭据/证书/私钥进入仓库。
+**验收**：Windows CI workflow 已配置（远端待首次 push 后确认全绿）；4090-1win 上本地等价命令与完整验收结果已记录；macOS 既有测试全绿；无凭据/证书/私钥进入仓库。
 
 **验收记录（2026-12-22）**：
 - CI：新增 `.github/workflows/ci.yml`，矩阵 `macos-latest` + `windows-latest`，步骤为 `cargo fmt --all -- --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`、`cargo build --locked --release`；Windows 设置 `OPENSSL_CONF=NUL` 与 `EAS_TEST_WINDOWS_CERT_STORE=1`。交互式桌面测试（`EAS_TEST_WINDOWS_CREDENTIALS=1` / `EAS_TEST_WINDOWS_INTERACTIVE=1`）不在 CI 启用，按人工验收执行。仓库按约定不执行 `git push`，workflow 尚未在 GitHub 远端实际运行（远端 CI 结果待首次 push 后确认）；上述等价命令已在本机 macOS 与 4090-1win 本地全绿。
 - 4090-1win（Windows 11 Pro，SSH 直连）：Rust 1.98.1 `x86_64-pc-windows-msvc`（rustfmt/clippy 齐备）+ VS 2022 Build Tools + Strawberry OpenSSL 3.6.1；用户级 `.cargo/config.toml` 指向项目旁本地离线 vendor 目录（不入库）。
-- 4090-1win 命令与实际结果：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked` → 单元 498 passed + CLI 集成 12 passed；`cargo clippy --offline --locked --all-targets -- -D warnings` → 0 警告；`cargo build --offline --locked --release` → 成功；`target\release\eas-cli.exe --version` → `eas-cli 0.1.1`，`version --json` 正常，`send --help` 输出 Windows 证书库与 `cert_thumbprint` 说明。
-- macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 491 + CLI 11 = 502）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
-- 交互式桌面会话复验（2026-12-22）：Credential Manager 往返测试、原生证书库签名/解密运行时测试、签名嵌入中间证书测试、交互 `login`、真实联网 `folders`/`sync`/`list`/明文带附件 `send`→回取/下载/删除，以及 `sign`/`encrypt`/`signencrypt` 三种 S/MIME 自发自收全链路全部通过（明细见 10b/10c 验收记录）；临时合成证书/测试信已清理。
-- Codex 代码审查及整改（2026-12-22）：修复 opaque signedData 被外部 body 跳过、Windows 链校验缺 emailProtection/内嵌中间证书/AIA 联网、签名未嵌入中间证书、多签名者未拒绝、错误码混淆、Windows 临时文件显式受保护 DACL、附件祖先 junction 检查、`--pfx-pass-stdin` 被忽略、终端关闭事件退出码等问题；新增对应离线单测与 Windows 运行时/交互测试，修复后 macOS 与 4090-1win 全部检查通过。
+- 4090-1win 命令与实际结果：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（交互式桌面会话以 `EAS_TEST_WINDOWS_INTERACTIVE=1 EAS_TEST_WINDOWS_CREDENTIALS=1 --test-threads=1` 运行）→ 单元 506 passed + CLI 集成 12 passed；`cargo clippy --offline --locked --all-targets -- -D warnings` → 0 警告；`cargo build --offline --locked --release` → 成功；`target\release\eas-cli.exe --version` → `eas-cli 0.1.1`，`version --json` 正常，`send --help` 输出 Windows 证书库与 `cert_thumbprint` 说明。
+- macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 495 + CLI 11 = 506）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
+- 交互式桌面会话复验（2026-12-22）：Credential Manager 往返测试、原生证书库签名/解密运行时测试、签名嵌入中间证书测试、缺中间证书 fail-closed 测试、交互 `login`、真实联网 `folders`/`sync`/`list`/明文带附件 `send`→回取/下载/删除，以及 `sign`/`encrypt`/`signencrypt` 三种 S/MIME 自发自收全链路全部通过（明细见 10b/10c 验收记录）；临时合成证书/测试信已清理，清理守卫验证 My/CA/Root 无残留测试证书。
+- Codex 代码审查及整改（2026-12-22，两轮）：第一轮修复 opaque signedData 被外部 body 跳过、Windows 链校验缺 emailProtection/内嵌中间证书/AIA 联网、签名未嵌入中间证书、多签名者未拒绝、错误码混淆等问题；第二轮进一步修复创建时原子应用受保护 DACL 与目录继承、签名链失败/链状态检查 fail-closed、ca_file 自签根 CA 判定、无 EKU 边界与文档一致、CMS 解码失败 fail-closed、opaque 空/仅附件正文不回退缓存正文/HTML、BER 不定长 opaque 识别、错误码补充、测试 RAII 清理/清理校验、显式 `-o` 祖先 junction 检查、`--pfx-pass-stdin` 全模式校验与 Ctrl handler 顺序。新增对应离线单测与 Windows 运行时/交互测试，修复后 macOS 与 4090-1win 全部检查通过；Codex 复审待本轮提交后执行。
 - 仓库卫生：无凭据、证书、私钥、真实邮件内容或本机个人路径入库；Windows 真机运行时测试的合成临时证书在测试中生成并清理（不提交）。
 - 未完成项：Windows CI 首次远端运行需在有远端权限时触发（本仓库按约定不执行 `git push`）。
 

@@ -1,9 +1,10 @@
 //! 私密临时文件/目录权限（UNIX 0700/0600；Windows 当前用户受保护 DACL）。
 //!
-//! Windows 没有 POSIX mode；本模块创建目录/文件后显式设置受保护 DACL，
-//! 仅允许当前用户、SYSTEM 与 Administrators 访问，避免继承宽松的共享父目录权限。
+//! Windows 没有 POSIX mode；本模块在创建目录/文件时通过 `SECURITY_ATTRIBUTES`
+//! 直接应用仅当前用户、SYSTEM 与 Administrators 的受保护 DACL，并在句柄上再次
+//! 收紧，避免继承宽松的共享父目录权限或在创建后按路径修改产生 TOCTOU。
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -18,48 +19,54 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        fs::DirBuilder::new().create(dir)?;
-        if let Err(err) = apply_private_acl(dir) {
-            let _ = fs::remove_dir(dir);
-            return Err(err);
-        }
-        Ok(())
+        create_private_dir_windows(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::DirBuilder::new().create(dir)
     }
 }
 
 /// 新建私密文件并写入全部内容（`create_new`，不覆盖已有文件）。
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        write_private_file_windows(path, bytes)
     }
-    let mut file = options.open(path).map_err(|err| {
-        Error::Io(std::io::Error::new(
-            err.kind(),
-            format!("failed to create temp file {}: {err}", path.display()),
-        ))
-    })?;
-    if let Err(err) = tighten_file_permissions(path) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(err);
+    #[cfg(not(windows))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path).map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to create temp file {}: {err}", path.display()),
+            ))
+        })?;
+        if let Err(err) = tighten_file_permissions(path) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+        file.write_all(bytes).map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to write temp file {}: {err}", path.display()),
+            ))
+        })?;
+        file.flush()?;
+        Ok(())
     }
-    file.write_all(bytes).map_err(|err| {
-        Error::Io(std::io::Error::new(
-            err.kind(),
-            format!("failed to write temp file {}: {err}", path.display()),
-        ))
-    })?;
-    file.flush()?;
-    Ok(())
 }
 
-/// 收紧已存在文件权限：Unix 设为 0600；Windows 设置当前用户受保护 DACL。
+/// 收紧已存在文件权限：Unix 设为 0600；Windows 通过句柄设置当前用户受保护 DACL。
 pub fn tighten_file_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -71,7 +78,7 @@ pub fn tighten_file_permissions(path: &Path) -> Result<()> {
             ))
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         apply_private_acl(path).map_err(|err| {
             Error::Io(std::io::Error::new(
@@ -80,22 +87,29 @@ pub fn tighten_file_permissions(path: &Path) -> Result<()> {
             ))
         })
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
-fn apply_private_acl(path: &Path) -> std::io::Result<()> {
+fn wide_null(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> std::io::Result<String> {
     use std::ptr;
     use std::slice;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
-    };
-    use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
-    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     struct TokenHandle(HANDLE);
@@ -104,17 +118,6 @@ fn apply_private_acl(path: &Path) -> std::io::Result<()> {
             if self.0 != 0 {
                 unsafe {
                     let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    struct SecurityDescriptor(*mut core::ffi::c_void);
-    impl Drop for SecurityDescriptor {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = LocalFree(self.0 as _);
                 }
             }
         }
@@ -153,49 +156,294 @@ fn apply_private_acl(path: &Path) -> std::io::Result<()> {
         let sid_len = (0..).find(|index| *sid_text.add(*index) == 0).unwrap_or(0);
         let sid = String::from_utf16_lossy(slice::from_raw_parts(sid_text, sid_len));
         let _ = LocalFree(sid_text as _);
+        Ok(sid)
+    }
+}
 
-        let sddl = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)");
-        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+#[cfg(windows)]
+struct PrivateSecurityDescriptor(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for PrivateSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::LocalFree(self.0 as _);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn private_security_descriptor(is_dir: bool) -> std::io::Result<PrivateSecurityDescriptor> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
+
+    let sid = current_user_sid_string()?;
+    // 目录 ACE 必须带 (OI)(CI)，让子进程（如 OpenSSL）在目录内新建的文件继承私有权限。
+    let flags = if is_dir { "OICI" } else { "" };
+    let sddl = format!("D:P(A;{flags};FA;;;{sid})(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)");
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl_wide.as_ptr(),
             SDDL_REVISION_1,
             &mut descriptor,
             ptr::null_mut(),
-        ) == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        let descriptor = SecurityDescriptor(descriptor);
-        let mut present = 0;
-        let mut dacl: *mut ACL = ptr::null_mut();
-        let mut defaulted = 0;
-        if GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) == 0
-            || present == 0
-            || dacl.is_null()
-        {
-            return Err(std::io::Error::last_os_error());
-        }
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(PrivateSecurityDescriptor(descriptor))
+}
 
-        let path_wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let err = SetNamedSecurityInfoW(
-            path_wide.as_ptr(),
+#[cfg(windows)]
+fn descriptor_dacl(
+    descriptor: &PrivateSecurityDescriptor,
+) -> std::io::Result<*const windows_sys::Win32::Security::ACL> {
+    use std::ptr;
+    use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, ACL};
+
+    let mut present = 0;
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut defaulted = 0;
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if present == 0 || dacl.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "private security descriptor has no DACL",
+        ));
+    }
+    Ok(dacl)
+}
+
+#[cfg(windows)]
+fn apply_private_acl_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    dacl: *const windows_sys::Win32::Security::ACL,
+) -> std::io::Result<()> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let err = unsafe {
+        SetSecurityInfo(
+            handle,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
             dacl,
-            ptr::null_mut(),
-        );
-        if err != 0 {
-            return Err(std::io::Error::from_raw_os_error(err as i32));
-        }
+            ptr::null(),
+        )
+    };
+    if err != 0 {
+        return Err(std::io::Error::from_raw_os_error(err as i32));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn create_private_dir_windows(dir: &Path) -> std::io::Result<()> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+        WRITE_DAC,
+    };
+
+    let descriptor = private_security_descriptor(true)?;
+    let dacl = descriptor_dacl(&descriptor)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    let wide = wide_null(dir);
+    if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(code)
+                if code == ERROR_ALREADY_EXISTS as i32 || code == ERROR_FILE_EXISTS as i32
+        ) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, err));
+        }
+        return Err(err);
+    }
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_dir(dir);
+        return Err(err);
+    }
+    let result = apply_private_acl_handle(handle, dacl);
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if let Err(err) = result {
+        let _ = fs::remove_dir(dir);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_private_file_windows(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, READ_CONTROL, WRITE_DAC,
+    };
+
+    let descriptor = private_security_descriptor(false).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to create temp file {}: {err}", path.display()),
+        ))
+    })?;
+    let dacl = descriptor_dacl(&descriptor).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to create temp file {}: {err}", path.display()),
+        ))
+    })?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    let wide = wide_null(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        let err = match err.raw_os_error() {
+            Some(code)
+                if code == ERROR_FILE_EXISTS as i32 || code == ERROR_ALREADY_EXISTS as i32 =>
+            {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, err)
+            }
+            _ => err,
+        };
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to create temp file {}: {err}", path.display()),
+        )));
+    }
+    if let Err(err) = apply_private_acl_handle(handle, dacl) {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        let _ = fs::remove_file(path);
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to set private ACL on {}: {err}", path.display()),
+        )));
+    }
+    let mut file = unsafe { fs::File::from_raw_handle(handle as *mut core::ffi::c_void) };
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to write temp file {}: {err}", path.display()),
+        )));
+    }
+    if let Err(err) = file.flush() {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_private_acl(path: &Path) -> std::io::Result<()> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
+
+    let is_dir = fs::symlink_metadata(path)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false);
+    let descriptor = private_security_descriptor(is_dir)?;
+    let dacl = descriptor_dacl(&descriptor)?;
+    let wide = wide_null(path);
+    let desired_access = READ_CONTROL | WRITE_DAC;
+    let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let mut handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            share_mode,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                share_mode,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+        };
+    }
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = apply_private_acl_handle(handle, dacl);
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
 }
 
 /// 在系统临时目录下创建唯一私有临时目录（自动寻找未占用名字）。
@@ -266,5 +514,88 @@ pub fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
         fs::rename(source, destination)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn ps_quote(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "''"))
+    }
+
+    #[test]
+    fn private_dir_and_file_have_protected_dacl_and_inheritable_dir_ace() {
+        let dir = create_private_temp_dir("acl").expect("create private temp dir");
+        let private_file = dir.join("private.txt");
+        write_private_file(&private_file, b"secret").expect("write private file");
+        let child_file = dir.join("child.txt");
+        fs::write(&child_file, b"child").expect("write child file");
+
+        let script = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+function Show-Acl($label, $path) {{
+  $acl = Get-Acl -LiteralPath $path
+  Write-Output ("$label|protected=" + $acl.AreAccessRulesProtected)
+  foreach ($rule in $acl.Access) {{
+    $sid = try {{ $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }} catch {{ $rule.IdentityReference.Value }}
+    Write-Output ("$label|ace=" + $sid + "|" + $rule.FileSystemRights + "|" + $rule.InheritanceFlags + "|" + $rule.AccessControlType)
+  }}
+}}
+Show-Acl 'dir' {dir}
+Show-Acl 'child' {child}
+Show-Acl 'private' {private}
+"#,
+            dir = ps_quote(&dir),
+            child = ps_quote(&child_file),
+            private = ps_quote(&private_file),
+        );
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .output()
+            .expect("run powershell");
+        assert!(
+            output.status.success(),
+            "powershell failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        let sid = current_user_sid_string().expect("current user sid");
+        assert!(text.contains("dir|protected=True"), "{text}");
+        assert!(text.contains("private|protected=True"), "{text}");
+        assert!(
+            !text.contains("S-1-1-0"),
+            "Everyone must not have access: {text}"
+        );
+
+        let dir_user = text
+            .lines()
+            .find(|line| line.starts_with(&format!("dir|ace={sid}|")))
+            .unwrap_or_else(|| panic!("missing current user ACE on dir: {text}"));
+        assert!(dir_user.contains("FullControl"), "{dir_user}");
+        assert!(dir_user.contains("ContainerInherit"), "{dir_user}");
+        assert!(dir_user.contains("ObjectInherit"), "{dir_user}");
+        let child_user = text
+            .lines()
+            .find(|line| line.starts_with(&format!("child|ace={sid}|")))
+            .unwrap_or_else(|| panic!("child did not inherit current user ACE: {text}"));
+        assert!(child_user.contains("FullControl"), "{child_user}");
+        let private_user = text
+            .lines()
+            .find(|line| line.starts_with(&format!("private|ace={sid}|")))
+            .unwrap_or_else(|| panic!("missing current user ACE on private file: {text}"));
+        assert!(private_user.contains("FullControl"), "{private_user}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

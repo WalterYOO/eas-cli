@@ -294,6 +294,13 @@ pub fn download_attachment(
         ))
     })?;
 
+    if out_path.is_some() {
+        // 显式 `-o` 路径的父目录（含祖先 junction/reparse point）在联网前校验。
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            validate_existing_real_directory(parent)?;
+        }
+    }
+
     let request = item_ops::build_fetch_attachment_request(&attachment.file_reference)?;
     let response = transport.post("ItemOperations", &request, true)?;
     let bytes = item_ops::parse_fetch_attachment_response(&response)?;
@@ -466,12 +473,7 @@ fn prepare_target_parent(
 ) -> Result<()> {
     if explicit_output {
         if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|err| {
-                io_with_context(
-                    format!("failed to create directory {}", parent.display()),
-                    err,
-                )
-            })?;
+            ensure_real_directory(parent)?;
         }
         return Ok(());
     }
@@ -1721,6 +1723,42 @@ mod tests {
         );
         assert!(transport.requests().is_empty());
         assert!(!outside.join("attachments").exists());
+        assert!(stored_attachment(&store, message_id, 1)
+            .local_path
+            .is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn download_explicit_output_rejects_ancestor_junction() {
+        let (root, store, _folder_id, message_id) = setup_with_message(
+            "explicit-output-junction",
+            vec![new_attachment(Some("a.txt"), "1:msg1:1", Some(3))],
+            "1:msg1",
+        );
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let linked = root.path().join("linked");
+        create_dir_link(&linked, &outside);
+        let out_path = linked.join("nested").join("out.bin");
+        let transport = MockTransport::new(vec![]);
+
+        let err = download_attachment(
+            &transport,
+            &store,
+            "1:msg1",
+            "1:msg1:1",
+            Some(&out_path),
+            &root.attachments_dir(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "err={err}");
+        assert!(
+            err.to_string().contains("not a real directory"),
+            "err={err}"
+        );
+        assert!(transport.requests().is_empty());
+        assert!(!outside.join("nested").exists());
         assert!(stored_attachment(&store, message_id, 1)
             .local_path
             .is_none());

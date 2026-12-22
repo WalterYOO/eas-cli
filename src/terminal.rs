@@ -263,21 +263,23 @@ mod imp {
             )));
         }
         ORIGINAL_MODE.store(original_mode, Ordering::SeqCst);
-        if unsafe { SetConsoleMode(handle, original_mode & !ENABLE_ECHO_INPUT) } == 0 {
-            ORIGINAL_MODE.store(NO_MODE, Ordering::SeqCst);
-            return Err(Error::Config(format!(
-                "failed to disable terminal echo: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        // 先安装 Ctrl handler 再关闭回显，避免刚关回显即被中断而无法恢复。
         if unsafe { SetConsoleCtrlHandler(Some(handle_ctrl_event), 1) } == 0 {
             let err = std::io::Error::last_os_error();
+            ORIGINAL_MODE.store(NO_MODE, Ordering::SeqCst);
+            return Err(Error::Config(format!(
+                "failed to install console control handler: {err}"
+            )));
+        }
+        if unsafe { SetConsoleMode(handle, original_mode & !ENABLE_ECHO_INPUT) } == 0 {
+            let err = std::io::Error::last_os_error();
             unsafe {
+                SetConsoleCtrlHandler(Some(handle_ctrl_event), 0);
                 SetConsoleMode(handle, original_mode);
             }
             ORIGINAL_MODE.store(NO_MODE, Ordering::SeqCst);
             return Err(Error::Config(format!(
-                "failed to install console control handler: {err}"
+                "failed to disable terminal echo: {err}"
             )));
         }
         let mut echo_guard = DropGuard::new(move || {

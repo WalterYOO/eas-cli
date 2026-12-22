@@ -231,6 +231,13 @@ pub(crate) fn windows_error_hint(code: u32) -> Option<&'static str> {
         0x8009_2002 => Some("the S/MIME message could not be decoded (ASN.1/CMS encoding error)"),
         // CRYPT_E_FILE_ERROR
         0x8009_2003 => Some("a certificate or message file could not be read"),
+        // CRYPT_E_NO_DECRYPT_CERT
+        0x8009_200C => Some(
+            "no certificate with a matching private key is available to decrypt the message in the Windows certificate store; \
+             import your S/MIME certificate with its private key or configure [smime] pfx_path",
+        ),
+        // CRYPT_E_NO_SIGNER
+        0x8009_200E => Some("the S/MIME message has no signer information"),
         // CRYPT_E_NOT_FOUND
         0x8009_2004 => Some(
             "the requested certificate or private key was not found in the Windows certificate store; \
@@ -277,7 +284,7 @@ pub(crate) fn describe_chain_error(code: u32) -> String {
     if let Some(message) = known {
         return format!("{message} (0x{code:08X})");
     }
-    if code & 0xFFFF_0000 != 0 {
+    if code & 0x8000_0000 != 0 {
         return format!("certificate chain verification failed (0x{code:08X})");
     }
     let mut parts: Vec<&str> = Vec::new();
@@ -608,26 +615,32 @@ mod windows_impl {
         GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, FILETIME,
     };
     use windows_sys::Win32::Security::Cryptography::{
-        szOID_NIST_AES128_CBC, szOID_NIST_sha256, szOID_PKIX_KP_EMAIL_PROTECTION,
-        CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateChainEngine,
-        CertCreateCertificateContext, CertDuplicateCertificateContext, CertEnumCertificatesInStore,
-        CertFreeCertificateChain, CertFreeCertificateChainEngine, CertFreeCertificateContext,
-        CertGetCertificateChain, CertGetCertificateContextProperty, CertGetEnhancedKeyUsage,
-        CertGetNameStringW, CertNameToStrW, CertOpenStore, CertVerifyCertificateChainPolicy,
+        szOID_BASIC_CONSTRAINTS2, szOID_NIST_AES128_CBC, szOID_NIST_sha256,
+        szOID_PKIX_KP_EMAIL_PROTECTION, CertAddEncodedCertificateToStore, CertCloseStore,
+        CertCreateCertificateChainEngine, CertCreateCertificateContext,
+        CertDuplicateCertificateContext, CertEnumCertificatesInStore, CertFreeCertificateChain,
+        CertFreeCertificateChainEngine, CertFreeCertificateContext, CertGetCertificateChain,
+        CertGetCertificateContextProperty, CertGetEnhancedKeyUsage, CertGetNameStringW,
+        CertNameToStrW, CertOpenStore, CertVerifyCertificateChainPolicy, CryptDecodeObjectEx,
         CryptDecryptMessage, CryptEncryptMessage, CryptMsgClose, CryptMsgGetParam,
-        CryptMsgOpenToDecode, CryptMsgUpdate, CryptSignMessage,
+        CryptMsgOpenToDecode, CryptMsgUpdate, CryptSignMessage, CryptVerifyCertificateSignatureEx,
         CryptVerifyDetachedMessageSignature, CryptVerifyMessageSignature,
-        CERT_CHAIN_CACHE_END_CERT, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_CONTEXT,
-        CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, CERT_CHAIN_ENGINE_CONFIG,
-        CERT_CHAIN_PARA, CERT_CHAIN_POLICY_BASE, CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_STATUS,
-        CERT_CONTEXT, CERT_HASH_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_EMAIL_TYPE,
-        CERT_SIMPLE_NAME_STR, CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY,
-        CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_CURRENT_USER_ID,
+        CERT_BASIC_CONSTRAINTS2_INFO, CERT_CHAIN_CACHE_END_CERT,
+        CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_CONTEXT, CERT_CHAIN_DISABLE_AIA,
+        CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE, CERT_CHAIN_ENGINE_CONFIG, CERT_CHAIN_PARA,
+        CERT_CHAIN_POLICY_BASE, CERT_CHAIN_POLICY_PARA, CERT_CHAIN_POLICY_STATUS, CERT_CONTEXT,
+        CERT_HASH_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_EMAIL_TYPE, CERT_SIMPLE_NAME_STR,
+        CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_W,
+        CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_CURRENT_USER_ID,
         CERT_SYSTEM_STORE_LOCATION_SHIFT, CMSG_CERT_COUNT_PARAM, CMSG_CERT_PARAM,
         CMSG_DETACHED_FLAG, CMSG_SIGNER_COUNT_PARAM, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM,
         CRYPT_ALGORITHM_IDENTIFIER, CRYPT_DECRYPT_MESSAGE_PARA, CRYPT_ENCRYPT_MESSAGE_PARA,
-        CRYPT_INTEGER_BLOB, CRYPT_SIGN_MESSAGE_PARA, CRYPT_VERIFY_MESSAGE_PARA, CTL_USAGE,
+        CRYPT_INTEGER_BLOB, CRYPT_SIGN_MESSAGE_PARA, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT,
+        CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, CRYPT_VERIFY_MESSAGE_PARA, CTL_USAGE,
         HCERTCHAINENGINE, HCERTSTORE, PKCS_7_ASN_ENCODING, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING,
+    };
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
     };
 
     const MY_STORE_W: [u16; 3] = [b'M' as u16, b'y' as u16, 0];
@@ -806,7 +819,7 @@ mod windows_impl {
             }
         }
         if size == 0 {
-            // 没有 EKU 扩展视为无限制。
+            // 无 EKU 扩展按 RFC 5280 视为不限用途（与 OpenSSL 的验证语义一致）。
             return true;
         }
         let words = (size as usize).div_ceil(size_of::<u64>());
@@ -819,6 +832,7 @@ mod windows_impl {
         }
         let usage = &*(buffer.as_ptr() as *const CTL_USAGE);
         if usage.cUsageIdentifier == 0 {
+            // 证书存在但不含任何 EKU OID：按 RFC 5280 视为不限用途。
             return true;
         }
         if usage.rgpszUsageIdentifier.is_null() {
@@ -1289,7 +1303,60 @@ mod windows_impl {
         !info.is_null() && blobs_equal(&(*info).Subject, &(*info).Issuer)
     }
 
-    unsafe fn der_is_self_issued(der: &[u8]) -> bool {
+    unsafe fn cert_context_is_self_signed(cert: *const CERT_CONTEXT) -> bool {
+        if !cert_context_is_self_issued(cert) {
+            return false;
+        }
+        CryptVerifyCertificateSignatureEx(
+            0,
+            X509_ASN_ENCODING,
+            CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT,
+            cert.cast(),
+            CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT,
+            cert.cast(),
+            0,
+            ptr::null_mut(),
+        ) != 0
+    }
+
+    unsafe fn cert_context_has_ca_basic_constraints(cert: *const CERT_CONTEXT) -> bool {
+        let info = (*cert).pCertInfo;
+        if info.is_null() || (*info).cExtension == 0 || (*info).rgExtension.is_null() {
+            return false;
+        }
+        let extensions = slice::from_raw_parts((*info).rgExtension, (*info).cExtension as usize);
+        for extension in extensions {
+            if extension.pszObjId.is_null() {
+                continue;
+            }
+            if CStr::from_ptr(extension.pszObjId as *const i8).to_bytes() != b"2.5.29.19" {
+                continue;
+            }
+            if extension.Value.pbData.is_null() || extension.Value.cbData == 0 {
+                return false;
+            }
+            let mut decoded: CERT_BASIC_CONSTRAINTS2_INFO = std::mem::zeroed();
+            let mut decoded_size = size_of::<CERT_BASIC_CONSTRAINTS2_INFO>() as u32;
+            let ok = CryptDecodeObjectEx(
+                X509_ASN_ENCODING,
+                szOID_BASIC_CONSTRAINTS2,
+                extension.Value.pbData,
+                extension.Value.cbData,
+                0,
+                ptr::null(),
+                (&mut decoded as *mut CERT_BASIC_CONSTRAINTS2_INFO).cast(),
+                &mut decoded_size,
+            );
+            return ok != 0 && decoded.fCA != 0;
+        }
+        false
+    }
+
+    unsafe fn cert_context_is_trusted_root_ca(cert: *const CERT_CONTEXT) -> bool {
+        cert_context_is_self_signed(cert) && cert_context_has_ca_basic_constraints(cert)
+    }
+
+    unsafe fn der_is_trusted_root_ca(der: &[u8]) -> bool {
         let Ok(len) = u32::try_from(der.len()) else {
             return false;
         };
@@ -1298,17 +1365,20 @@ mod windows_impl {
             return false;
         }
         let cert = CertContext(cert);
-        cert_context_is_self_issued(cert.0)
+        cert_context_is_trusted_root_ca(cert.0)
     }
 
     /// 用系统链引擎为待签名证书构建链，返回需要嵌入 CMS 的非根中间证书（不含自签根）。
-    unsafe fn signer_chain_intermediates(signer: *const CERT_CONTEXT) -> Vec<CertContext> {
+    unsafe fn signer_chain_intermediates(
+        signer: *const CERT_CONTEXT,
+    ) -> std::result::Result<Vec<CertContext>, String> {
         let mut chain_para: CERT_CHAIN_PARA = std::mem::zeroed();
         chain_para.cbSize = size_of::<CERT_CHAIN_PARA>() as u32;
         let mut chain: *mut CERT_CHAIN_CONTEXT = ptr::null_mut();
         let flags = CERT_CHAIN_CACHE_END_CERT
             | CERT_CHAIN_DISABLE_AIA
-            | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL;
+            | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
+            | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE;
         if CertGetCertificateChain(
             0,
             signer,
@@ -1319,39 +1389,62 @@ mod windows_impl {
             ptr::null(),
             &mut chain,
         ) == 0
-            || chain.is_null()
         {
-            return Vec::new();
+            return Err(format_windows_error(
+                "failed to build signer certificate chain",
+                last_error(),
+            ));
+        }
+        if chain.is_null() {
+            return Err("certificate chain builder returned no chain".to_string());
         }
         let chain = ChainContext(chain);
         let context = &*chain.0;
+        let error_status = context.TrustStatus.dwErrorStatus;
+        let ignored_status =
+            CERT_TRUST_IS_OFFLINE_REVOCATION | CERT_TRUST_REVOCATION_STATUS_UNKNOWN;
+        let fatal_status = error_status & !ignored_status;
+        if fatal_status != 0 {
+            return Err(format!(
+                "signer certificate chain is not valid: {}",
+                describe_chain_error(fatal_status)
+            ));
+        }
         if context.cChain == 0 || context.rgpChain.is_null() {
-            return Vec::new();
+            return Err("certificate chain has no simple chain".to_string());
         }
         let simple = *context.rgpChain;
         if simple.is_null() {
-            return Vec::new();
+            return Err("certificate chain contains a null simple chain".to_string());
         }
         let simple = &*simple;
-        if simple.cElement <= 1 || simple.rgpElement.is_null() {
-            return Vec::new();
+        if simple.cElement == 0 || simple.rgpElement.is_null() {
+            return Err("certificate chain contains no certificate elements".to_string());
         }
         let elements = slice::from_raw_parts(simple.rgpElement, simple.cElement as usize);
+        let leaf = elements[0];
+        if leaf.is_null() || (*leaf).pCertContext.is_null() {
+            return Err("certificate chain leaf element is missing".to_string());
+        }
         let mut intermediates = Vec::new();
         for element in elements.iter().skip(1) {
             if element.is_null() || (**element).pCertContext.is_null() {
-                continue;
+                return Err("certificate chain contains an unsupported element".to_string());
             }
             let cert = (**element).pCertContext;
-            if cert_context_is_self_issued(cert) {
+            if cert_context_is_trusted_root_ca(cert) {
                 continue;
             }
             let duplicated = CertDuplicateCertificateContext(cert);
-            if !duplicated.is_null() {
-                intermediates.push(CertContext(duplicated));
+            if duplicated.is_null() {
+                return Err(format_windows_error(
+                    "failed to duplicate intermediate certificate context",
+                    last_error(),
+                ));
             }
+            intermediates.push(CertContext(duplicated));
         }
-        intermediates
+        Ok(intermediates)
     }
 
     unsafe fn windows_decrypt(p7m_der: &[u8]) -> Result<Vec<u8>> {
@@ -1424,7 +1517,9 @@ mod windows_impl {
                 pbData: ptr::null_mut(),
             },
         };
-        let intermediates = signer_chain_intermediates(signer.0);
+        let intermediates = signer_chain_intermediates(signer.0).map_err(|message| {
+            Error::Protocol(format!("Windows S/MIME signing failed: {message}"))
+        })?;
         let mut msg_certs: Vec<*mut CERT_CONTEXT> = Vec::with_capacity(1 + intermediates.len());
         msg_certs.push(signer.0);
         for cert in &intermediates {
@@ -1592,7 +1687,12 @@ mod windows_impl {
                     "Windows detached signature verification failed: expected exactly one signer, found {count}"
                 ))
             }
-            None => Vec::new(),
+            None => {
+                return Err(
+                    "Windows detached signature verification failed: could not decode CMS message"
+                        .to_string(),
+                )
+            }
         };
         let para = CRYPT_VERIFY_MESSAGE_PARA {
             cbSize: size_of::<CRYPT_VERIFY_MESSAGE_PARA>() as u32,
@@ -1651,7 +1751,12 @@ mod windows_impl {
                 "Windows signature verification failed: expected exactly one signer, found {count}"
             ))
             }
-            None => Vec::new(),
+            None => {
+                return Err(
+                    "Windows signature verification failed: could not decode CMS message"
+                        .to_string(),
+                )
+            }
         };
         let para = CRYPT_VERIFY_MESSAGE_PARA {
             cbSize: size_of::<CRYPT_VERIFY_MESSAGE_PARA>() as u32,
@@ -1741,16 +1846,20 @@ mod windows_impl {
                 ca_file.display()
             ));
         }
-        let has_root = certificates.iter().any(|der| der_is_self_issued(der));
+        let root_flags: Vec<bool> = certificates
+            .iter()
+            .map(|der| der_is_trusted_root_ca(der))
+            .collect();
+        if !root_flags.iter().any(|is_root| *is_root) {
+            return Err(format!(
+                "[smime] ca_file {} must contain at least one self-signed root CA certificate (CA:TRUE)",
+                ca_file.display()
+            ));
+        }
         let root_store = open_memory_store().map_err(|err| err.to_string())?;
         let additional_store = open_memory_store().map_err(|err| err.to_string())?;
-        for (index, der) in certificates.iter().enumerate() {
-            let is_root = if has_root {
-                der_is_self_issued(der)
-            } else {
-                true
-            };
-            let target = if is_root {
+        for (index, (der, is_root)) in certificates.iter().zip(root_flags.iter()).enumerate() {
+            let target = if *is_root {
                 root_store.0
             } else {
                 additional_store.0
@@ -1775,7 +1884,7 @@ mod windows_impl {
             }
         }
         for der in embedded_certs_der {
-            if der.as_slice() == signer_cert_der || der_is_self_issued(der) {
+            if der.as_slice() == signer_cert_der || der_is_trusted_root_ca(der) {
                 continue;
             }
             let Ok(len) = u32::try_from(der.len()) else {
@@ -2003,19 +2112,58 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::fs;
-    use std::path::PathBuf;
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_dir(prefix: &str) -> PathBuf {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "eas-cli-smime-win-{prefix}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+    /// 失败/panic 安全的一次性临时目录清理。
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "eas-cli-smime-win-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            match fs::remove_dir_all(&self.path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    if std::thread::panicking() {
+                        eprintln!(
+                            "warning: failed to remove temp dir {}: {err}",
+                            self.path.display()
+                        );
+                    } else {
+                        panic!("failed to remove temp dir {}: {err}", self.path.display());
+                    }
+                }
+            }
+        }
+    }
+
+    fn temp_dir(prefix: &str) -> TempDir {
+        TempDir::new(prefix)
     }
 
     fn signer(email: &str) -> SignerInfo {
@@ -2153,7 +2301,7 @@ mod tests {
         }
     }
 
-    fn ca_config() -> (SmimeConfig, PathBuf) {
+    fn ca_config() -> (SmimeConfig, TempDir) {
         let dir = temp_dir("ca");
         let ca_file = dir.join("ca.pem");
         fs::write(
@@ -2327,6 +2475,19 @@ mod tests {
         assert!(not_found.contains("not found"), "{not_found}");
         assert!(not_found.contains("pfx_path"), "{not_found}");
         assert!(not_found.contains("0x80092004"), "{not_found}");
+
+        let no_decrypt_cert = format_windows_error("decrypt failed", 0x8009_200C);
+        assert!(
+            no_decrypt_cert.contains("no certificate with a matching private key"),
+            "{no_decrypt_cert}"
+        );
+        assert!(no_decrypt_cert.contains("pfx_path"), "{no_decrypt_cert}");
+        assert!(no_decrypt_cert.contains("0x8009200C"), "{no_decrypt_cert}");
+
+        let no_signer = format_windows_error("verify failed", 0x8009_200E);
+        assert!(no_signer.contains("no signer information"), "{no_signer}");
+        assert!(!no_signer.contains("pfx_path"), "{no_signer}");
+        assert!(no_signer.contains("0x8009200E"), "{no_signer}");
 
         let no_key = format_windows_error("sign failed", 0x8009_000D);
         assert!(no_key.contains("no private key"), "{no_key}");
@@ -2506,7 +2667,6 @@ mod tests {
         let valid = verify_detached_with_backend(&backend, b"sig", &[b"good".to_vec()], &config);
         assert_eq!(valid.status, SmimeVerifyStatus::Valid);
         assert!(valid.warning.is_none());
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2564,7 +2724,6 @@ mod tests {
         );
         assert_eq!(missing_ca.outcome.status, SmimeVerifyStatus::Unverified);
         assert!(missing_ca.content.is_none());
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(all(test, windows))]
@@ -2572,19 +2731,6 @@ mod tests {
         use super::*;
         use std::path::{Path, PathBuf};
         use std::process::Command;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static RUNTIME_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        fn temp_dir(prefix: &str) -> PathBuf {
-            let id = RUNTIME_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let dir = std::env::temp_dir().join(format!(
-                "eas-cli-smime-winrt-{prefix}-{}-{id}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).expect("create temp dir");
-            dir
-        }
 
         fn openssl_available() -> bool {
             Command::new("openssl")
@@ -2615,7 +2761,7 @@ mod tests {
         }
 
         struct TestPki {
-            dir: PathBuf,
+            dir: TempDir,
             ca_cert: PathBuf,
             leaf_cert: PathBuf,
             leaf_key: PathBuf,
@@ -2678,12 +2824,17 @@ mod tests {
                 "-subj".into(),
                 format!("/CN=EAS Runtime S/MIME/emailAddress={email}"),
             ]);
+            let eku_line = if eku.is_empty() {
+                String::new()
+            } else {
+                format!("extendedKeyUsage={eku}\n")
+            };
             fs::write(
                 &ext,
                 format!(
                     "basicConstraints=critical,CA:FALSE\n\
                  keyUsage=critical,digitalSignature,keyEncipherment\n\
-                 extendedKeyUsage={eku}\n\
+                 {eku_line}\
                  subjectAltName=email:{email}\n\
                  subjectKeyIdentifier=hash\n\
                  authorityKeyIdentifier=keyid,issuer\n"
@@ -2724,7 +2875,7 @@ mod tests {
         }
 
         struct ThreeLevelPki {
-            dir: PathBuf,
+            dir: TempDir,
             root_cert: PathBuf,
             inter_cert: PathBuf,
             leaf_cert: PathBuf,
@@ -2816,12 +2967,17 @@ mod tests {
                 "-subj".into(),
                 format!("/CN=EAS Runtime S/MIME/emailAddress={email}"),
             ]);
+            let eku_line = if eku.is_empty() {
+                String::new()
+            } else {
+                format!("extendedKeyUsage={eku}\n")
+            };
             fs::write(
                 &leaf_ext,
                 format!(
                     "basicConstraints=critical,CA:FALSE\n\
                  keyUsage=critical,digitalSignature,keyEncipherment\n\
-                 extendedKeyUsage={eku}\n\
+                 {eku_line}\
                  subjectAltName=email:{email}\n\
                  subjectKeyIdentifier=hash\n\
                  authorityKeyIdentifier=keyid,issuer\n"
@@ -2854,7 +3010,7 @@ mod tests {
             }
         }
 
-        fn run_powershell(script: &str) -> bool {
+        fn run_powershell_script(script: &str) -> std::io::Result<std::process::Output> {
             Command::new("powershell")
                 .args([
                     "-NoLogo",
@@ -2865,9 +3021,7 @@ mod tests {
                     "-Command",
                     script,
                 ])
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false)
+                .output()
         }
 
         fn export_test_pfx(pki: &TestPki) -> PathBuf {
@@ -2915,6 +3069,29 @@ mod tests {
             cert_thumbprint_for(&pki.leaf_cert)
         }
 
+        fn export_leaf_only_pfx(pki: &ThreeLevelPki) -> PathBuf {
+            let pfx = pki.dir.join("leaf-only.p12");
+            run_openssl(&[
+                "pkcs12".into(),
+                "-export".into(),
+                "-out".into(),
+                path_str(&pfx),
+                "-inkey".into(),
+                path_str(&pki.leaf_key),
+                "-in".into(),
+                path_str(&pki.leaf_cert),
+                "-passout".into(),
+                "pass:test".into(),
+                "-keypbe".into(),
+                "PBE-SHA1-3DES".into(),
+                "-certpbe".into(),
+                "PBE-SHA1-3DES".into(),
+                "-macalg".into(),
+                "sha1".into(),
+            ]);
+            pfx
+        }
+
         fn export_pfx_with_chain(pki: &ThreeLevelPki) -> PathBuf {
             let pfx = pki.dir.join("leaf.p12");
             run_openssl(&[
@@ -2960,30 +3137,125 @@ mod tests {
             );
         }
 
-        struct StoreIdentityGuard {
-            thumbprint: String,
-            extra_thumbprints: Vec<String>,
-            dir: PathBuf,
+        fn add_cert_to_root_store(cert_path: &Path) {
+            let output = Command::new("certutil")
+                .args([
+                    "-user",
+                    "-addstore",
+                    "-f",
+                    "Root",
+                    path_str(cert_path).as_str(),
+                ])
+                .output()
+                .expect("spawn certutil");
+            assert!(
+                output.status.success(),
+                "certutil addstore Root failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
 
-        impl Drop for StoreIdentityGuard {
-            fn drop(&mut self) {
-                let script = format!(
-                    "Remove-Item -Path 'Cert:\\CurrentUser\\My\\{}' -DeleteKey -Force -ErrorAction SilentlyContinue",
-                    self.thumbprint
-                );
-                let _ = run_powershell(&script);
-                let _ = Command::new("certutil")
-                    .args(["-user", "-delstore", "My", self.thumbprint.as_str()])
-                    .status();
-                for thumbprint in &self.extra_thumbprints {
+        /// 导入证书库前创建；Drop 时清理证书/私钥并验证测试指纹在 My/CA/Root 中均已消失。
+        struct StoreIdentityGuard {
+            my_thumbprints: Vec<String>,
+            other_thumbprints: Vec<String>,
+        }
+
+        impl StoreIdentityGuard {
+            fn new(my_thumbprints: Vec<String>, other_thumbprints: Vec<String>) -> Self {
+                Self {
+                    my_thumbprints,
+                    other_thumbprints,
+                }
+            }
+
+            fn cleanup_script(&self) -> String {
+                let mut commands: Vec<String> = Vec::new();
+                for thumbprint in &self.my_thumbprints {
+                    commands.push(format!(
+                        "$p='Cert:\\CurrentUser\\My\\{thumbprint}'; if (Test-Path -LiteralPath $p) {{ Remove-Item -LiteralPath $p -DeleteKey -Force }}"
+                    ));
+                }
+                for thumbprint in &self.other_thumbprints {
+                    for store in ["CA", "Root"] {
+                        commands.push(format!(
+                            "$p='Cert:\\CurrentUser\\{store}\\{thumbprint}'; if (Test-Path -LiteralPath $p) {{ Remove-Item -LiteralPath $p -Force }}"
+                        ));
+                    }
+                }
+                for thumbprint in &self.my_thumbprints {
+                    commands.push(format!(
+                        "if (Test-Path -LiteralPath 'Cert:\\CurrentUser\\My\\{thumbprint}') {{ exit 21 }}"
+                    ));
+                }
+                for thumbprint in &self.other_thumbprints {
+                    for store in ["CA", "Root"] {
+                        commands.push(format!(
+                            "if (Test-Path -LiteralPath 'Cert:\\CurrentUser\\{store}\\{thumbprint}') {{ exit 22 }}"
+                        ));
+                    }
+                }
+                commands.push("exit 0".to_string());
+                commands.join("; ")
+            }
+
+            fn certutil_fallback_cleanup(&self) {
+                for thumbprint in &self.my_thumbprints {
+                    let _ = Command::new("certutil")
+                        .args(["-user", "-delstore", "My", thumbprint.as_str()])
+                        .status();
+                }
+                for thumbprint in &self.other_thumbprints {
                     for store in ["CA", "Root"] {
                         let _ = Command::new("certutil")
                             .args(["-user", "-delstore", store, thumbprint.as_str()])
                             .status();
                     }
                 }
-                let _ = fs::remove_dir_all(&self.dir);
+            }
+
+            fn cleanup(&self) -> std::result::Result<(), String> {
+                let script = self.cleanup_script();
+                match run_powershell_script(&script) {
+                    Ok(output) if output.status.success() => return Ok(()),
+                    Ok(output) => {
+                        eprintln!(
+                            "warning: PowerShell store cleanup exited {:?}: stdout={} stderr={}",
+                            output.status.code(),
+                            String::from_utf8_lossy(&output.stdout),
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("warning: failed to run PowerShell store cleanup: {err}");
+                    }
+                }
+                self.certutil_fallback_cleanup();
+                match run_powershell_script(&script) {
+                    Ok(output) if output.status.success() => Ok(()),
+                    Ok(output) => Err(format!(
+                        "certificate store cleanup verification failed (status={:?}, stdout={}, stderr={})",
+                        output.status.code(),
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    )),
+                    Err(err) => Err(format!(
+                        "failed to run certificate store cleanup verification: {err}"
+                    )),
+                }
+            }
+        }
+
+        impl Drop for StoreIdentityGuard {
+            fn drop(&mut self) {
+                if let Err(message) = self.cleanup() {
+                    if std::thread::panicking() {
+                        eprintln!("warning: {message}");
+                    } else {
+                        panic!("{message}");
+                    }
+                }
             }
         }
 
@@ -3031,8 +3303,6 @@ mod tests {
                 .expect_err("invalid recipient DER must fail");
             assert!(matches!(err, Error::InvalidInput(_)), "err={err:?}");
             assert!(err.to_string().contains("not a valid DER X.509"));
-
-            let _ = fs::remove_dir_all(&pki.dir);
         }
 
         #[test]
@@ -3098,6 +3368,26 @@ mod tests {
             );
             assert_eq!(tampered.status, SmimeVerifyStatus::Invalid);
             assert!(tampered.error.is_some());
+
+            let malformed_detached = verify_detached_native(
+                b"not-a-cms-signed-data",
+                &candidates,
+                &config_with_ca(None),
+            );
+            assert_eq!(malformed_detached.status, SmimeVerifyStatus::Invalid);
+            let malformed_error = malformed_detached.error.as_deref().unwrap_or("");
+            assert!(
+                malformed_error.contains("could not decode CMS message"),
+                "error={malformed_error}"
+            );
+            let malformed_opaque =
+                verify_opaque_native(b"not-a-cms-signed-data", &config_with_ca(None));
+            assert_eq!(malformed_opaque.outcome.status, SmimeVerifyStatus::Invalid);
+            let malformed_error = malformed_opaque.outcome.error.as_deref().unwrap_or("");
+            assert!(
+                malformed_error.contains("could not decode CMS message"),
+                "error={malformed_error}"
+            );
 
             let opaque_path = pki.dir.join("opaque.der");
             run_openssl(&[
@@ -3181,9 +3471,6 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("certificate chain verification failed"));
-
-            let _ = fs::remove_dir_all(&other_dir);
-            let _ = fs::remove_dir_all(&pki.dir);
         }
 
         #[test]
@@ -3306,8 +3593,178 @@ mod tests {
                 "error={error}"
             );
 
-            let _ = fs::remove_dir_all(&wrong_eku.dir);
-            let _ = fs::remove_dir_all(&pki.dir);
+            // 无 EKU 的叶证书按 RFC 5280 视为不限用途，应通过 emailProtection 校验。
+            let no_eku =
+                make_test_pki_days_with_eku("noeku", "eas-runtime-noeku@example.com", "2", "");
+            let no_eku_path = no_eku.dir.join("opaque.der");
+            run_openssl(&[
+                "cms".into(),
+                "-sign".into(),
+                "-binary".into(),
+                "-nodetach".into(),
+                "-md".into(),
+                "sha256".into(),
+                "-in".into(),
+                path_str(&content_path),
+                "-signer".into(),
+                path_str(&no_eku.leaf_cert),
+                "-inkey".into(),
+                path_str(&no_eku.leaf_key),
+                "-outform".into(),
+                "DER".into(),
+                "-out".into(),
+                path_str(&no_eku_path),
+            ]);
+            let no_eku_bytes = fs::read(&no_eku_path).expect("read no-eku signature");
+            let accepted =
+                verify_opaque_native(&no_eku_bytes, &config_with_ca(Some(no_eku.ca_cert.clone())));
+            assert_eq!(
+                accepted.outcome.status,
+                SmimeVerifyStatus::Valid,
+                "error={:?}",
+                accepted.outcome.error
+            );
+            assert_eq!(accepted.content.as_deref(), Some(&content[..]));
+        }
+
+        #[test]
+        fn native_verify_ca_file_requires_valid_self_signed_root_ca() {
+            if !openssl_available() {
+                eprintln!("skipping: openssl is unavailable");
+                return;
+            }
+            let pki = make_three_level_pki(
+                "rootcheck",
+                "eas-runtime-rootcheck@example.com",
+                "emailProtection",
+            );
+            let content =
+                b"Content-Type: text/plain; charset=utf-8\r\n\r\nRoot classification body\r\n";
+            let content_path = pki.dir.join("content.bin");
+            fs::write(&content_path, content).expect("write content");
+            let opaque_path = pki.dir.join("opaque.der");
+            run_openssl(&[
+                "cms".into(),
+                "-sign".into(),
+                "-binary".into(),
+                "-nodetach".into(),
+                "-md".into(),
+                "sha256".into(),
+                "-in".into(),
+                path_str(&content_path),
+                "-signer".into(),
+                path_str(&pki.leaf_cert),
+                "-inkey".into(),
+                path_str(&pki.leaf_key),
+                "-certfile".into(),
+                path_str(&pki.inter_cert),
+                "-outform".into(),
+                "DER".into(),
+                "-out".into(),
+                path_str(&opaque_path),
+            ]);
+            let opaque = fs::read(&opaque_path).expect("read opaque");
+
+            // 只配置中间 CA：不得把中间 CA 提升为排他信任根。
+            let inter_only =
+                verify_opaque_native(&opaque, &config_with_ca(Some(pki.inter_cert.clone())));
+            assert_eq!(inter_only.outcome.status, SmimeVerifyStatus::Invalid);
+            let error = inter_only.outcome.error.as_deref().unwrap_or("");
+            assert!(error.contains("self-signed root CA"), "error={error}");
+
+            let extra_dir = temp_dir("rootcheck-extra");
+            // Subject == Issuer 但由另一把密钥签发（交叉签名/非自签）。
+            let signer_key = extra_dir.join("cross-signer.key");
+            let signer_cert = extra_dir.join("cross-signer.pem");
+            run_openssl(&[
+                "req".into(),
+                "-x509".into(),
+                "-newkey".into(),
+                "rsa:2048".into(),
+                "-nodes".into(),
+                "-keyout".into(),
+                path_str(&signer_key),
+                "-out".into(),
+                path_str(&signer_cert),
+                "-days".into(),
+                "2".into(),
+                "-subj".into(),
+                "/CN=EAS Runtime Cross Root".into(),
+                "-addext".into(),
+                "basicConstraints=critical,CA:TRUE".into(),
+                "-addext".into(),
+                "keyUsage=critical,keyCertSign,cRLSign".into(),
+            ]);
+            let subject_key = extra_dir.join("cross-subject.key");
+            let subject_csr = extra_dir.join("cross-subject.csr");
+            run_openssl(&[
+                "req".into(),
+                "-new".into(),
+                "-newkey".into(),
+                "rsa:2048".into(),
+                "-nodes".into(),
+                "-keyout".into(),
+                path_str(&subject_key),
+                "-out".into(),
+                path_str(&subject_csr),
+                "-subj".into(),
+                "/CN=EAS Runtime Cross Root".into(),
+            ]);
+            let cross_ext = extra_dir.join("cross.ext");
+            fs::write(
+                &cross_ext,
+                "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+            )
+            .expect("write cross ext");
+            let cross_cert = extra_dir.join("cross-subject.pem");
+            run_openssl(&[
+                "x509".into(),
+                "-req".into(),
+                "-in".into(),
+                path_str(&subject_csr),
+                "-CA".into(),
+                path_str(&signer_cert),
+                "-CAkey".into(),
+                path_str(&signer_key),
+                "-CAcreateserial".into(),
+                "-out".into(),
+                path_str(&cross_cert),
+                "-days".into(),
+                "2".into(),
+                "-extfile".into(),
+                path_str(&cross_ext),
+            ]);
+            let cross = verify_opaque_native(&opaque, &config_with_ca(Some(cross_cert)));
+            assert_eq!(cross.outcome.status, SmimeVerifyStatus::Invalid);
+            let error = cross.outcome.error.as_deref().unwrap_or("");
+            assert!(error.contains("self-signed root CA"), "error={error}");
+
+            // 有效自签但 CA:FALSE 的证书同样不能作为信任根。
+            let self_leaf_key = extra_dir.join("self-leaf.key");
+            let self_leaf_cert = extra_dir.join("self-leaf.pem");
+            run_openssl(&[
+                "req".into(),
+                "-x509".into(),
+                "-newkey".into(),
+                "rsa:2048".into(),
+                "-nodes".into(),
+                "-keyout".into(),
+                path_str(&self_leaf_key),
+                "-out".into(),
+                path_str(&self_leaf_cert),
+                "-days".into(),
+                "2".into(),
+                "-subj".into(),
+                "/CN=EAS Runtime Self Leaf".into(),
+                "-addext".into(),
+                "basicConstraints=critical,CA:FALSE".into(),
+                "-addext".into(),
+                "keyUsage=critical,digitalSignature".into(),
+            ]);
+            let non_ca = verify_opaque_native(&opaque, &config_with_ca(Some(self_leaf_cert)));
+            assert_eq!(non_ca.outcome.status, SmimeVerifyStatus::Invalid);
+            let error = non_ca.outcome.error.as_deref().unwrap_or("");
+            assert!(error.contains("self-signed root CA"), "error={error}");
         }
 
         #[test]
@@ -3393,18 +3850,14 @@ mod tests {
             let pki_new = make_test_pki_days("interactive-b", &email, "2");
             let thumb_old = test_cert_thumbprint(&pki_old);
             let thumb_new = test_cert_thumbprint(&pki_new);
+            let root_thumb_old = cert_thumbprint_for(&pki_old.ca_cert);
+            let root_thumb_new = cert_thumbprint_for(&pki_new.ca_cert);
+            let _guard_old = StoreIdentityGuard::new(vec![thumb_old.clone()], vec![root_thumb_old]);
             import_pfx_into_store(&export_test_pfx(&pki_old));
-            let _guard_old = StoreIdentityGuard {
-                thumbprint: thumb_old.clone(),
-                extra_thumbprints: Vec::new(),
-                dir: pki_old.dir.clone(),
-            };
+            add_cert_to_root_store(&pki_old.ca_cert);
+            let _guard_new = StoreIdentityGuard::new(vec![thumb_new.clone()], vec![root_thumb_new]);
             import_pfx_into_store(&export_test_pfx(&pki_new));
-            let _guard_new = StoreIdentityGuard {
-                thumbprint: thumb_new.clone(),
-                extra_thumbprints: Vec::new(),
-                dir: pki_new.dir.clone(),
-            };
+            add_cert_to_root_store(&pki_new.ca_cert);
 
             let default_cfg = SmimeConfig::default();
             let picked = identity_cert_der_native(&email, &default_cfg)
@@ -3517,12 +3970,11 @@ mod tests {
             let pki = make_three_level_pki("interactive-chain", &email, "emailProtection");
             let leaf_thumb = cert_thumbprint_for(&pki.leaf_cert);
             let inter_thumb = cert_thumbprint_for(&pki.inter_cert);
+            let root_thumb = cert_thumbprint_for(&pki.root_cert);
+            let _guard =
+                StoreIdentityGuard::new(vec![leaf_thumb.clone()], vec![inter_thumb, root_thumb]);
             import_pfx_into_store(&export_pfx_with_chain(&pki));
-            let _guard = StoreIdentityGuard {
-                thumbprint: leaf_thumb.clone(),
-                extra_thumbprints: vec![inter_thumb],
-                dir: pki.dir.clone(),
-            };
+            add_cert_to_root_store(&pki.root_cert);
             let config = SmimeConfig {
                 cert_thumbprint: Some(leaf_thumb),
                 ..SmimeConfig::default()
@@ -3552,6 +4004,38 @@ mod tests {
                 fs::read(&verified_path).expect("read openssl verified content"),
                 content
             );
+        }
+
+        #[test]
+        fn interactive_sign_fails_closed_when_intermediate_is_missing() {
+            if std::env::var_os("EAS_TEST_WINDOWS_INTERACTIVE").is_none() {
+                eprintln!(
+                    "skipping: set EAS_TEST_WINDOWS_INTERACTIVE=1 in an interactive desktop session"
+                );
+                return;
+            }
+            if !openssl_available() {
+                eprintln!("skipping: openssl is unavailable");
+                return;
+            }
+            let email = format!("eas-win-missing-chain-{}@example.com", std::process::id());
+            let pki = make_three_level_pki("interactive-missing-chain", &email, "emailProtection");
+            let leaf_thumb = cert_thumbprint_for(&pki.leaf_cert);
+            let _guard = StoreIdentityGuard::new(vec![leaf_thumb.clone()], Vec::new());
+            import_pfx_into_store(&export_leaf_only_pfx(&pki));
+            let config = SmimeConfig {
+                cert_thumbprint: Some(leaf_thumb),
+                ..SmimeConfig::default()
+            };
+            let err = sign_native(b"body", &email, &config)
+                .expect_err("signing with an incomplete chain must fail");
+            assert!(matches!(err, Error::Protocol(_)), "err={err:?}");
+            let message = err.to_string();
+            assert!(
+                message.contains("Windows S/MIME signing failed"),
+                "err={message}"
+            );
+            assert!(message.contains("chain"), "err={message}");
         }
     }
 }

@@ -1070,6 +1070,7 @@ fn process_smime_for_message(
                     "cannot fetch S/MIME attachment for {}: failed to resolve credentials: {err}",
                     account.email
                 )),
+                body_authoritative: false,
             },
             fetched: false,
         }),
@@ -1542,6 +1543,24 @@ fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<Str
         attachments: input.attach.clone(),
     };
     let mode = send_service::resolve_send_mode(input.sign, input.encrypt, &config.smime);
+    let mut smime_config = config.smime.clone();
+    if let Some(pfx) = &input.pfx {
+        smime_config.pfx_path = Some(pfx.clone());
+    }
+    let uses_pfx_identity =
+        (mode.needs_sign() || mode.needs_encrypt()) && smime_config.pfx_path.is_some();
+    if input.pfx_password_stdin {
+        if input.dry_run {
+            return Err(Error::Config(
+                "--pfx-pass-stdin cannot be used with --dry-run (dry-run does not read PKCS#12 passwords)".to_string(),
+            ));
+        }
+        if !uses_pfx_identity {
+            return Err(Error::Config(
+                "--pfx-pass-stdin requires S/MIME signing or encryption with a PKCS#12 identity (--pfx or [smime] pfx_path)".to_string(),
+            ));
+        }
+    }
 
     let output = if input.dry_run {
         let prepared = if mode == SignMode::Plain {
@@ -1556,17 +1575,6 @@ fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<Str
         let prepared = send_service::send_message(&transport, &params, !input.no_save_sent)?;
         send_output_from_prepared(&prepared, true, false, mode)
     } else {
-        let mut smime_config = config.smime.clone();
-        if let Some(pfx) = &input.pfx {
-            smime_config.pfx_path = Some(pfx.clone());
-        }
-        let uses_pfx_identity =
-            (mode.needs_sign() || mode.needs_encrypt()) && smime_config.pfx_path.is_some();
-        if input.pfx_password_stdin && !uses_pfx_identity {
-            return Err(Error::Config(
-                "--pfx-pass-stdin requires S/MIME signing or encryption with a PKCS#12 identity (--pfx or [smime] pfx_path)".to_string(),
-            ));
-        }
         let pfx_password = if input.pfx_password_stdin {
             Some(read_pfx_password_stdin()?)
         } else {
@@ -2623,7 +2631,11 @@ fn format_message_detail_with_smime(
         }
     }
     out.push('\n');
-    let body = result.body_text.as_deref().or(message.body_text.as_deref());
+    let body = if result.body_authoritative {
+        result.body_text.as_deref()
+    } else {
+        result.body_text.as_deref().or(message.body_text.as_deref())
+    };
     push_body_text(&mut out, body);
     out
 }
@@ -2659,6 +2671,11 @@ fn format_html_message_detail(
         out.push_str(&format!("Note: {}\n", sanitize_cell(hint)));
     }
     out.push('\n');
+    if let Some(result) = smime.filter(|result| result.body_authoritative) {
+        // opaque signedData 的已验证正文是唯一可信来源，忽略缓存的外部 HTML/正文。
+        push_body_text(&mut out, result.body_text.as_deref());
+        return out;
+    }
     let html = message.body_html.as_deref().filter(|html| !html.is_empty());
     if html.is_some() {
         push_body_text(&mut out, html);
@@ -3679,6 +3696,7 @@ mod tests {
             body_text: Some("Decrypted body line".to_string()),
             warning: Some("certificate chain was not verified".to_string()),
             error: None,
+            body_authoritative: false,
         };
         let detail = format_message_detail_with_smime(&message, hint, Some(&result));
         assert!(detail.contains("ID: 8 (ServerId: 1:msg8)"));
@@ -3701,6 +3719,7 @@ mod tests {
             body_text: None,
             warning: None,
             error: Some("failed to decrypt: keychain locked".to_string()),
+            body_authoritative: false,
         };
         let detail = format_message_detail_with_smime(&message, hint, Some(&failed));
         assert!(detail.contains("S/MIME: encrypted; unverified"));
@@ -3712,6 +3731,61 @@ mod tests {
         assert_eq!(
             format_message_detail_with_smime(&message, hint, None),
             format_message_detail(&message, hint)
+        );
+    }
+
+    #[test]
+    fn opaque_authoritative_empty_body_suppresses_cached_body_and_html() {
+        let mut message = sample_stored_message(9);
+        message.body_text = Some("stale external body".to_string());
+        message.body_html = Some("<p>stale external html</p>".to_string());
+        message.html_state = "full".to_string();
+        let hint = read_service::smime_hint(&message);
+        let authoritative = SmimeResult {
+            kind: SmimeKind::Signed,
+            status: SmimeStatus::Verified,
+            backend: Some(crate::smime::SmimeBackend::Openssl),
+            signer: None,
+            body_text: None,
+            warning: None,
+            error: None,
+            body_authoritative: true,
+        };
+        let detail = format_message_detail_with_smime(&message, hint, Some(&authoritative));
+        assert!(
+            detail.contains("S/MIME: signed; signature valid"),
+            "{detail}"
+        );
+        assert!(detail.contains("(empty body)"), "{detail}");
+        assert!(!detail.contains("stale external body"), "{detail}");
+
+        let html_detail = format_html_message_detail(&message, hint, Some(&authoritative));
+        assert!(html_detail.contains("(empty body)"), "{html_detail}");
+        assert!(
+            !html_detail.contains("stale external html"),
+            "{html_detail}"
+        );
+        assert!(
+            !html_detail.contains("stale external body"),
+            "{html_detail}"
+        );
+
+        let authoritative_body = SmimeResult {
+            body_text: Some("Verified embedded body".to_string()),
+            ..authoritative
+        };
+        let html_detail = format_html_message_detail(&message, hint, Some(&authoritative_body));
+        assert!(
+            html_detail.contains("Verified embedded body"),
+            "{html_detail}"
+        );
+        assert!(
+            !html_detail.contains("stale external html"),
+            "{html_detail}"
+        );
+        assert!(
+            !html_detail.contains("stale external body"),
+            "{html_detail}"
         );
     }
 
@@ -3729,6 +3803,7 @@ mod tests {
             body_text: None,
             warning: None,
             error: None,
+            body_authoritative: false,
         };
         assert_eq!(
             format_smime_status_line(&base),
@@ -4439,6 +4514,7 @@ mod tests {
             body_text: Some("Decrypted body".to_string()),
             warning: None,
             error: None,
+            body_authoritative: false,
         };
         let detail =
             format_html_message_detail(&message, Some("S/MIME encrypted message"), Some(&smime));
@@ -4457,6 +4533,7 @@ mod tests {
             body_text: Some("Decrypted body".to_string()),
             warning: Some("certificate chain was not verified".to_string()),
             error: None,
+            body_authoritative: false,
         };
         let output = ReadOutput {
             message: &message,
@@ -4896,6 +4973,27 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("--pfx-password-stdin"), "{message}");
         assert!(message.contains("--body-file -"), "{message}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_pfx_stdin_is_rejected_in_plain_and_dry_run_modes() {
+        let path = write_send_test_config("send_pfx_stdin_unused");
+        let dir = path.parent().unwrap().to_path_buf();
+        for (dry_run, sign) in [(true, false), (false, false), (true, true)] {
+            let input = SendInput {
+                to: vec!["bob@example.com".to_string()],
+                subject: "s".to_string(),
+                body: Some("hello".to_string()),
+                dry_run,
+                sign,
+                pfx_password_stdin: true,
+                ..SendInput::default()
+            };
+            let err = execute_send(&path, &input, false).expect_err("unused pfx stdin");
+            assert!(matches!(err, Error::Config(_)), "got {err:?}");
+            assert!(err.to_string().contains("--pfx-pass-stdin"), "err={err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

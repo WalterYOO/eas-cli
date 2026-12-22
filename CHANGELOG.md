@@ -9,24 +9,24 @@
 
 ### 新增
 
-- Windows 平台支持（P10）：
-  - `terminal` / `secure_fs` 分平台实现，Windows 支持控制台隐藏输入、Ctrl-C 退出码 130、临时文件/目录显式受保护 DACL（当前用户/SYSTEM/Administrators）与重命名替换；附件文件名统一应用 Windows 非法字符、保留设备名、结尾点/空格与大小写不敏感冲突规则，并拒绝目标目录及祖先目录中的 reparse point/junction。
+- Windows 平台支持（P10，本地验证通过；GitHub Actions 远端待首次 push 后确认）：
+  - `terminal` / `secure_fs` 分平台实现，Windows 支持控制台隐藏输入、Ctrl-C 退出码 130、临时文件/目录在创建时直接应用受保护 DACL（当前用户/SYSTEM/Administrators，目录 ACE 带 OI/CI 继承并以句柄级收紧）与重命名替换；附件文件名统一应用 Windows 非法字符、保留设备名、结尾点/空格与大小写不敏感冲突规则，并拒绝目标目录（含显式 `-o` 父目录）及祖先目录中的 reparse point/junction。
   - 配置路径双支持：`%APPDATA%\eas-cli\config.toml`（canonical）与 `%USERPROFILE%\.config\eas-cli\config.toml`（兼容），`--config` 始终优先；两者并存时选 APPDATA 并向 stderr 提示一次。Windows 数据目录改为 `%LOCALAPPDATA%\eas-cli`。
   - 凭据库支持 Windows Credential Manager（`CredWriteW`/`CredReadW`，通用凭据 `TargetName = eas-cli:<email>`，UTF-16 LE blob）；`EAS_PASSWORD` 覆盖逻辑不变。
-  - Windows 原生证书库 S/MIME（`src/smime_windows.rs`）：未配置 `pfx_path`/`--pfx` 时走 `CurrentUser\My` 只读身份选择（私钥、有效期、EKU、邮箱匹配，多张取最新 `NotAfter`），支持 `[smime] cert_thumbprint` 消歧；`CryptDecryptMessage` 解密、`CryptVerifyMessageSignature`/`CryptVerifyDetachedMessageSignature` 验签（要求单签名者，证书链要求 emailProtection EKU、禁用 AIA 联网、`ca_file` 根 + CMS 内嵌中间证书）、`CryptSignMessage`（SHA-256 opaque，嵌入系统链非根中间证书）签名、`CryptEncryptMessage`（AES-128-CBC）加密；私钥不导出、不落临时文件。配置 `pfx_path` 时仍走 openssl。
+  - Windows 原生证书库 S/MIME（`src/smime_windows.rs`）：未配置 `pfx_path`/`--pfx` 时走 `CurrentUser\My` 只读身份选择（私钥、有效期、EKU 含 emailProtection 或无 EKU、邮箱匹配，多张取最新 `NotAfter`），支持 `[smime] cert_thumbprint` 消歧；`CryptDecryptMessage` 解密、`CryptVerifyMessageSignature`/`CryptVerifyDetachedMessageSignature` 验签（要求单签名者与 CMS 解码成功，证书链要求 emailProtection EKU 或无 EKU、禁用 AIA 联网与自动根更新、`ca_file` 需含有效自签 CA 根并配合 CMS 内嵌中间证书）、`CryptSignMessage`（SHA-256 opaque，嵌入系统链非根中间证书；链不完整/异常 fail-closed）、`CryptEncryptMessage`（AES-128-CBC）加密；私钥不导出、不落临时文件。配置 `pfx_path` 时仍走 openssl。
   - S/MIME JSON 结果新增可选 `backend` 字段（`openssl_pfx` / `openssl` / `security_cms` / `windows_store`）；Windows 错误/帮助文案平台化。
   - `.github/workflows/ci.yml` 增加 `macos-latest` / `windows-latest` 矩阵（fmt、clippy、test、release build）。
 
 ### 修复
 
-- S/MIME 收信：opaque attached `smime.p7s`（`signed-data` 内嵌 eContent）始终以内嵌内容验签并提取正文，不再因服务器提供外部 `body_text` 而跳过 opaque 验签。
-- Windows 代码审查修复：补齐证书链 emailProtection、内嵌中间证书与 `ca_file` 根/中间区分、签名嵌入中间证书、多签名者拒绝、错误码细分、临时文件受保护 DACL、附件祖先 junction 检查、显式输出路径结尾分隔符、Windows `--pfx-pass-stdin` 仅在使用 PKCS#12 身份时读取、终端 Ctrl 关闭事件退出码。
+- S/MIME 收信：opaque attached `smime.p7s`（`signed-data` 内嵌 eContent，含 BER 不定长编码）始终以内嵌内容验签并提取正文，不再因服务器提供外部 `body_text` 而跳过 opaque 验签；内嵌正文为空/仅附件时也不再回退展示缓存的外部正文或 `read --html` 的缓存 HTML。
+- Windows 代码审查修复（两轮）：补齐证书链 emailProtection/无 EKU 语义、自签根 CA 分类、内嵌中间证书、签名失败/链状态校验与自动根更新禁用、CMS 解码失败 fail-closed、多签名者拒绝、错误码细分（含 `CRYPT_E_NO_DECRYPT_CERT`/`CRYPT_E_NO_SIGNER`）、创建时受保护 DACL 与目录继承、附件祖先 junction 检查（含显式 `-o`）、显式输出路径结尾分隔符、Windows `--pfx-pass-stdin` 所有模式一致校验、终端 Ctrl handler 顺序与关闭事件退出码、运行时测试 RAII 清理与清理校验。
 
 ### 验证
 
-- 2026-12-22 macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 491 + CLI 11）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
-- 2026-12-22 4090-1win（Windows 11 Pro，Rust 1.98.1 MSVC）：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 498 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿；运行时验证原生 AES-CBC 加密、attached/detached 验签、`ca_file` 链校验（含三级链与 emailProtection 要求）、`CurrentUser\My` 只读查找错误路径（测试临时合成证书，无证书/私钥入库）。
-- 2026-12-22 4090-1win 交互式桌面会话：Credential Manager 往返测试、原生证书库签名/解密往返测试及签名嵌入中间证书验证通过；真实联网 `login`/`folders`/`sync`/`list`、明文带附件 `send`→回取/下载/删除，以及 `sign`（`verified`）、`encrypt`（`decrypted`）、`sign --encrypt`（`decrypted_and_verified`）自发自收全部通过，`backend = windows_store`，测试信与临时合成证书已清理（`CERT_AFTER=0`）。
+- 2026-12-22 macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 495 + CLI 11 = 506）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
+- 2026-12-22 4090-1win（Windows 11 Pro，Rust 1.98.1 MSVC）：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 506 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿；运行时验证原生 AES-CBC 加密、attached/detached 验签、`ca_file` 链校验（含三级链、错误/无 EKU、自签根 CA 判定、错 CA）、CMS 解码失败 fail-closed、`CurrentUser\My` 只读查找错误路径、受保护 DACL 与目录继承（测试临时合成证书，无证书/私钥入库）。
+- 2026-12-22 4090-1win 交互式桌面会话：Credential Manager 往返测试、原生证书库签名/解密往返测试、签名嵌入中间证书及缺中间证书 fail-closed 验证通过；真实联网 `login`/`folders`/`sync`/`list`、明文带附件 `send`→回取/下载/删除，以及 `sign`（`verified`）、`encrypt`（`decrypted`）、`sign --encrypt`（`decrypted_and_verified`）自发自收全部通过，`backend = windows_store`，测试信与临时合成证书已清理（My/CA/Root 无残留测试证书）。
 - Windows CI workflow 已添加，按约定未 push，尚未在远端实际运行。
 
 ## [0.1.1] - 2026-12-22

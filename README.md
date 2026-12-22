@@ -160,9 +160,9 @@ eas-cli smime show 1 --json  # 同样按 seq，--id 可改用本地 id / ServerI
 
 - 加密邮件（`smime.p7m`）：配置了 `pfx_path` 时用 `openssl pkcs12` + `openssl cms -decrypt`；未配置时 macOS 用 `security cms -D`（登录钥匙串身份，首次可能弹授权框，锁屏/无人值守会等待），Windows 用原生证书库 `CurrentUser\My`（CryptoAPI，私钥不导出、不落临时文件；可能触发智能卡/PIN 系统提示）。
 - 解密出的 signedData / MIME 会继续拆包：内层签名在 macOS/Linux 用 `openssl cms -verify`（未配置 `ca_file` 时 `-noverify`），在 Windows 未配置 `pfx_path` 时用原生 CryptoAPI 验签；MIME 正文（text/plain 优先，其次 text/html）解 base64/quoted-printable/charset 后展示。配置 `ca_file` 时在 Windows 上原生校验证书链，失败保留正文并给出 warning/error。
-- Windows 身份选择：`CurrentUser\My` 中有私钥、当前有效、EKU 含 `emailProtection`（或无 EKU）、邮箱匹配的证书；多张取 `NotAfter` 最新，仍不唯一时用 `[smime] cert_thumbprint` 指定。
+- Windows 身份选择：`CurrentUser\My` 中有私钥、当前有效、EKU 含 `emailProtection`（或无 EKU，按 RFC 5280 视为不限用途；带其他 EKU 而无 `emailProtection` 会被拒绝）、邮箱匹配的证书；多张取 `NotAfter` 最新，仍不唯一时用 `[smime] cert_thumbprint` 指定。
 - 签名邮件：opaque `signed-data`（`smime.p7s` 内嵌 eContent）直接验签并提取内嵌正文；detached `multipart/signed` 若服务器不提供原始签名 MIME 实体则验签可能返回 `verification_failed`，不会冒充 valid。
-- 解密/验签过程中产生的临时文件：macOS/Linux 位于 0700 临时目录、文件 0600；Windows 设置仅当前用户/SYSTEM/Administrators 的受保护 DACL，结束后自动清理；解密明文不写入 `message.body_text`。
+- 解密/验签过程中产生的临时文件：macOS/Linux 位于 0700 临时目录、文件 0600；Windows 在创建时即应用仅当前用户/SYSTEM/Administrators 的受保护 DACL（目录带继承标志），结束后自动清理；解密明文不写入 `message.body_text`。
 - 失败时 `read` 不崩溃：human 输出显示 S/MIME 状态与脱敏错误信息，JSON 的 `smime` 字段包含 `kind`/`status`/`backend`（`openssl_pfx`/`openssl`/`security_cms`/`windows_store`）/`signer`/`body_text`/`warning`/`error`。
 
 ### 发信（签名 / 加密）
