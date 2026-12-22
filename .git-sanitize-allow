@@ -1,0 +1,10 @@
+# pre-commit 脱敏检查的例外清单：每行一个 ERE，匹配 "路径:行号:内容"。
+# 仅放行 eas-cli 测试夹具里的合成样本；不要在此加入真实数据。
+
+# CLI 参数解析测试用的合成邮箱
+^src/cli\.rs:[0-9]+:.*"a@b\.com"
+
+# 测试模块里的假凭据字面量（只匹配这些变量赋值行）
+^src/service/certs\.rs:[0-9]+:.*let (secret|real_password|wrong_password) = "
+^src/service/send\.rs:[0-9]+:.*let secret = "
+^src/smime\.rs:[0-9]+:.*let (secret|pfx_secret) = "

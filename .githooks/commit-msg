@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# 提交前脱敏检查（pre-commit / commit-msg 通用模板）
+#
+# 安装（每个仓库一次，在 git init 之后立刻做）：
+#   mkdir -p .githooks
+#   cp ~/.claude/reference/git-pre-commit-sanitize.sh .githooks/pre-commit
+#   cp ~/.claude/reference/git-pre-commit-sanitize.sh .githooks/commit-msg
+#   chmod +x .githooks/pre-commit .githooks/commit-msg
+#   git config core.hooksPath .githooks
+#   git add .githooks && git commit
+#
+# 行为：
+#   - 无参数运行（pre-commit）：检查暂存文件名、暂存内容、.ipynb 输出
+#   - 带提交信息文件参数运行（commit-msg）：检查提交信息；author 邮箱（当前仓库
+#     user.email）属于提交元数据，不脱敏、不拦截
+#   - 发现疑似敏感内容时退出码 1，阻止提交
+#
+# 例外（合成样本、测试标记等）：
+#   在仓库根目录建 .git-sanitize-allow，每行一个 ERE；匹配到的候选行会跳过。
+#   例：
+#     # 测试用的假邮箱
+#     ^tests/.*@(test|example)\.
+#
+# 绕过（不推荐；先确认内容确实脱敏）：
+#   git commit --no-verify
+set -u
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$root" || exit 0
+
+allow_file="$root/.git-sanitize-allow"
+author_email=$(git config user.email 2>/dev/null || true)
+
+# 合成/示例邮箱与常见公开占位地址不算泄露
+is_benign() {
+  printf '%s\n' "$1" | grep -Eqi \
+    '@(([A-Za-z0-9-]+\.)*example\.(com|org|net)|users\.noreply\.github\.com)|noreply@anthropic\.com'
+}
+
+# 提交信息中的 author 邮箱（当前仓库 user.email）不脱敏；
+# 同一行若还含其它非合成邮箱，仍算违规。
+has_non_author_email() {
+  local line="$1" found emails e
+  found=$(printf '%s\n' "$line" | grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' || true)
+  [[ -n "$found" ]] || return 1
+  while IFS= read -r e; do
+    [[ -z "$e" ]] && continue
+    printf '%s\n' "$e" | grep -Eqi \
+      '@(([A-Za-z0-9-]+\.)*example\.(com|org|net)|users\.noreply\.github\.com)|noreply@anthropic\.com' && continue
+    if [[ -n "$author_email" ]] && printf '%s\n' "$e" | grep -Fqi -- "$author_email"; then
+      continue
+    fi
+    return 0
+  done <<< "$found"
+  return 1
+}
+
+is_allowed() {
+  local line="$1" pat
+  [[ -f "$allow_file" ]] || return 1
+  while IFS= read -r pat || [[ -n "$pat" ]]; do
+    [[ -z "$pat" || "$pat" == \#* ]] && continue
+    if printf '%s\n' "$line" | grep -Eq -- "$pat" 2>/dev/null; then
+      return 0
+    fi
+  done < "$allow_file"
+  return 1
+}
+
+labels=()
+icases=()
+regexes=()
+add_rule() {
+  labels+=("$1")
+  icases+=("$2")
+  regexes+=("$3")
+}
+
+add_rule "私钥" 0 \
+  '^[[:space:]]*-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+add_rule "AWS Access Key" 0 \
+  'AKIA[0-9A-Z]{16}'
+add_rule "GitHub token" 0 \
+  '(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})'
+add_rule "Slack token" 0 \
+  'xox[baprs]-[A-Za-z0-9-]{10,}'
+add_rule "Authorization 凭据" 1 \
+  'authorization[[:space:]]*:[[:space:]]*(basic|bearer)[[:space:]]+[A-Za-z0-9._~+/=-]{8,}'
+add_rule "个人绝对路径" 0 \
+  '/(Users|home)/[A-Za-z0-9._-]+'
+add_rule "内网 IP" 0 \
+  '(^|[^0-9])(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3})([^0-9]|$)'
+add_rule "邮箱" 0 \
+  '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+add_rule "内网主机名" 1 \
+  '[A-Za-z0-9-]+\.(internal|corp|intra|intranet|lan|local)([^A-Za-z0-9_.-]|$)'
+add_rule "硬编码凭据" 1 \
+  '(password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|token)[[:space:]]*[:=][[:space:]]*["'\''][^"'\'']{8,}["'\'']'
+add_rule "连接串" 1 \
+  '(postgres|postgresql|mysql|mongodb|redis|amqp)://[^[:space:]"'\'']+'
+
+violations=()
+add_violation() {
+  violations+=("$1")
+}
+
+scan_staged() {
+  local files=()
+  local f
+  while IFS= read -r -d '' f; do
+    case "$f" in
+      .githooks/pre-commit|.githooks/commit-msg|.git-sanitize-allow) ;; # 模板/例外清单本身不扫
+      *) files+=("$f") ;;
+    esac
+  done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+  [[ ${#files[@]} -eq 0 ]] && return 0
+
+  # 1. 文件名检查
+  local base
+  for f in "${files[@]}"; do
+    base=${f##*/}
+    case "$base" in
+      .env|.env.*)
+        case "$base" in
+          .env.example|.env.sample|.env.template) ;;
+          *)
+            is_allowed "$f" || add_violation "[禁止入库的文件] $f"
+            ;;
+        esac
+        ;;
+      credentials.*|settings.local.json|id_rsa*|id_dsa*|id_ecdsa*|id_ed25519*|*.pem|*.key|*.p12|*.pfx|*.der|*.p7m|*.p7s|*.jks|*.keystore|*.ppk|*.db|*.sqlite|*.sqlite3|*.log)
+        is_allowed "$f" || add_violation "[禁止入库的文件] $f"
+        ;;
+    esac
+  done
+
+  # 2. .ipynb cell 输出
+  for f in "${files[@]}"; do
+    case "$f" in
+      *.ipynb)
+        if git show ":$f" 2>/dev/null | grep -Eq '"output_type"[[:space:]]*:'; then
+          is_allowed "$f:notebook-output" || add_violation "[notebook 输出] $f 含 cell outputs，先清空再提交"
+        fi
+        ;;
+    esac
+  done
+
+  # 3. 暂存内容扫描（git grep --cached 读取 index，二进制自动跳过）
+  local i out line
+  for ((i = 0; i < ${#labels[@]}; i++)); do
+    if [[ "${icases[$i]}" == "1" ]]; then
+      out=$(git grep --cached -I -n -i -E -e "${regexes[$i]}" -- "${files[@]}" 2>/dev/null) || true
+    else
+      out=$(git grep --cached -I -n -E -e "${regexes[$i]}" -- "${files[@]}" 2>/dev/null) || true
+    fi
+    [[ -z "$out" ]] && continue
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      is_benign "$line" && continue
+      is_allowed "$line" && continue
+      add_violation "[${labels[$i]}] $line"
+    done <<< "$out"
+  done
+}
+
+scan_commit_msg() {
+  local msg_file="$1"
+  [[ -f "$msg_file" ]] || return 0
+  local lineno=0 line i entry
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    lineno=$((lineno + 1))
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    entry="<commit-msg>:$lineno:$line"
+    for ((i = 0; i < ${#labels[@]}; i++)); do
+      if [[ "${icases[$i]}" == "1" ]]; then
+        printf '%s\n' "$line" | grep -qiE -e "${regexes[$i]}" || continue
+      else
+        printf '%s\n' "$line" | grep -qE -e "${regexes[$i]}" || continue
+      fi
+      is_benign "$entry" && continue
+      is_allowed "$entry" && continue
+      if [[ "${labels[$i]}" == "邮箱" ]] && ! has_non_author_email "$line"; then
+        continue
+      fi
+      add_violation "[${labels[$i]}] 提交信息第 $lineno 行: $line"
+      break
+    done
+  done < "$msg_file"
+}
+
+if [[ $# -ge 1 && -f "$1" ]]; then
+  scan_commit_msg "$1"
+else
+  scan_staged
+fi
+
+if [[ ${#violations[@]} -gt 0 ]]; then
+  printf '提交前脱敏检查未通过：发现 %d 处疑似敏感内容\n' "${#violations[@]}" >&2
+  shown=0
+  for v in "${violations[@]}"; do
+    printf '  - %s\n' "$v" >&2
+    shown=$((shown + 1))
+    if [[ $shown -ge 100 ]]; then
+      printf '  ...（其余省略）\n' >&2
+      break
+    fi
+  done
+  printf '\n确认是合成/测试样本可写入 .git-sanitize-allow（每行一个 ERE）；\n' >&2
+  printf '确需绕过请先确认内容已脱敏，再用 git commit --no-verify。\n' >&2
+  exit 1
+fi
+
+exit 0
