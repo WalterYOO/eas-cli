@@ -1,7 +1,7 @@
-//! 私密临时文件/目录权限（UNIX 0700/0600；Windows 依赖当前用户 ACL）。
+//! 私密临时文件/目录权限（UNIX 0700/0600；Windows 当前用户受保护 DACL）。
 //!
-//! Windows 的 `%TEMP%` 与用户配置目录默认只允许当前用户及管理员访问，没有 POSIX mode；
-//! 本模块在 Windows 上退化为普通创建/写入，同时保持调用方接口跨平台一致。
+//! Windows 没有 POSIX mode；本模块创建目录/文件后显式设置受保护 DACL，
+//! 仅允许当前用户、SYSTEM 与 Administrators 访问，避免继承宽松的共享父目录权限。
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -20,7 +20,12 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        fs::DirBuilder::new().create(dir)
+        fs::DirBuilder::new().create(dir)?;
+        if let Err(err) = apply_private_acl(dir) {
+            let _ = fs::remove_dir(dir);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -39,6 +44,11 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
             format!("failed to create temp file {}: {err}", path.display()),
         ))
     })?;
+    if let Err(err) = tighten_file_permissions(path) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
     file.write_all(bytes).map_err(|err| {
         Error::Io(std::io::Error::new(
             err.kind(),
@@ -46,11 +56,10 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         ))
     })?;
     file.flush()?;
-    tighten_file_permissions(path)?;
     Ok(())
 }
 
-/// 收紧已存在文件权限：Unix 设为 0600；Windows 无操作。
+/// 收紧已存在文件权限：Unix 设为 0600；Windows 设置当前用户受保护 DACL。
 pub fn tighten_file_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -64,9 +73,129 @@ pub fn tighten_file_permissions(path: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
-        Ok(())
+        apply_private_acl(path).map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to set private ACL on {}: {err}", path.display()),
+            ))
+        })
     }
+}
+
+#[cfg(windows)]
+fn apply_private_acl(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::slice;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct TokenHandle(HANDLE);
+    impl Drop for TokenHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct SecurityDescriptor(*mut core::ffi::c_void);
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(self.0 as _);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let mut token: HANDLE = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let token = TokenHandle(token);
+
+        let mut size = 0u32;
+        let _ = GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut size);
+        if size == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let words = (size as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0usize; words];
+        let mut written = 0u32;
+        if GetTokenInformation(
+            token.0,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut written,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let user = &*(buffer.as_ptr() as *const TOKEN_USER);
+        let mut sid_text: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_text) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let sid_len = (0..).find(|index| *sid_text.add(*index) == 0).unwrap_or(0);
+        let sid = String::from_utf16_lossy(slice::from_raw_parts(sid_text, sid_len));
+        let _ = LocalFree(sid_text as _);
+
+        let sddl = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)");
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let descriptor = SecurityDescriptor(descriptor);
+        let mut present = 0;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut defaulted = 0;
+        if GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) == 0
+            || present == 0
+            || dacl.is_null()
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let path_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let err = SetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        );
+        if err != 0 {
+            return Err(std::io::Error::from_raw_os_error(err as i32));
+        }
+    }
+    Ok(())
 }
 
 /// 在系统临时目录下创建唯一私有临时目录（自动寻找未占用名字）。

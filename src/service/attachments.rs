@@ -441,9 +441,9 @@ fn validate_output_path(path: &Path) -> Result<()> {
             path.display()
         )));
     }
-    if text.ends_with('/') {
+    if text.chars().last().is_some_and(std::path::is_separator) {
         return Err(Error::Config(format!(
-            "invalid output path (must not end with '/'): {}",
+            "invalid output path (must not end with a path separator): {}",
             path.display()
         )));
     }
@@ -557,8 +557,35 @@ fn validate_single_component(name: &str) -> Result<()> {
     }
 }
 
+/// Windows 上逐级检查已存在的祖先目录，拒绝路径中途的 junction/reparse point。
+#[cfg(windows)]
+fn validate_existing_ancestors(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => check_real_directory_metadata(ancestor, &meta)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(io_with_context(
+                    format!("failed to inspect directory {}", ancestor.display()),
+                    err,
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn validate_existing_ancestors(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 /// 若路径已存在，要求它是真实目录（`symlink_metadata` 不跟随 symlink）；不存在则允许。
 fn validate_existing_real_directory(path: &Path) -> Result<()> {
+    validate_existing_ancestors(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => check_real_directory_metadata(path, &meta),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -599,6 +626,7 @@ fn check_real_directory_metadata(path: &Path, meta: &fs::Metadata) -> Result<()>
 /// 写入前再次校验 + 临时文件 `create_new` + 同目录 `rename`（替换最终目录项而非跟随
 /// 最终文件名 symlink）降低风险，更严格的 `openat`/`O_NOFOLLOW` 目录句柄暂未引入。
 fn ensure_real_directory(path: &Path) -> Result<()> {
+    validate_existing_ancestors(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => check_real_directory_metadata(path, &meta),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1657,6 +1685,42 @@ mod tests {
         );
         assert!(transport.requests().is_empty());
         assert!(dir_entries(&outside).is_empty());
+        assert!(stored_attachment(&store, message_id, 1)
+            .local_path
+            .is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn download_rejects_directory_under_ancestor_junction() {
+        let (root, store, _folder_id, message_id) = setup_with_message(
+            "ancestor-junction",
+            vec![new_attachment(Some("a.txt"), "1:msg1:1", Some(3))],
+            "1:msg1",
+        );
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let linked = root.path().join("linked");
+        create_dir_link(&linked, &outside);
+        let attachments_dir = linked.join("attachments");
+        let transport = MockTransport::new(vec![]);
+
+        let err = download_attachment(
+            &transport,
+            &store,
+            "1:msg1",
+            "1:msg1:1",
+            None,
+            &attachments_dir,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "err={err}");
+        assert!(
+            err.to_string().contains("not a real directory"),
+            "err={err}"
+        );
+        assert!(transport.requests().is_empty());
+        assert!(!outside.join("attachments").exists());
         assert!(stored_attachment(&store, message_id, 1)
             .local_path
             .is_none());

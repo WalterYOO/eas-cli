@@ -161,8 +161,8 @@ eas-cli smime show 1 --json  # 同样按 seq，--id 可改用本地 id / ServerI
 - 加密邮件（`smime.p7m`）：配置了 `pfx_path` 时用 `openssl pkcs12` + `openssl cms -decrypt`；未配置时 macOS 用 `security cms -D`（登录钥匙串身份，首次可能弹授权框，锁屏/无人值守会等待），Windows 用原生证书库 `CurrentUser\My`（CryptoAPI，私钥不导出、不落临时文件；可能触发智能卡/PIN 系统提示）。
 - 解密出的 signedData / MIME 会继续拆包：内层签名在 macOS/Linux 用 `openssl cms -verify`（未配置 `ca_file` 时 `-noverify`），在 Windows 未配置 `pfx_path` 时用原生 CryptoAPI 验签；MIME 正文（text/plain 优先，其次 text/html）解 base64/quoted-printable/charset 后展示。配置 `ca_file` 时在 Windows 上原生校验证书链，失败保留正文并给出 warning/error。
 - Windows 身份选择：`CurrentUser\My` 中有私钥、当前有效、EKU 含 `emailProtection`（或无 EKU）、邮箱匹配的证书；多张取 `NotAfter` 最新，仍不唯一时用 `[smime] cert_thumbprint` 指定。
-- 签名邮件（`smime.p7s` detached）：显示签名者证书摘要与正文；EAS 同步下来的 `Body` 是服务器提取后的文本而非原始签名 MIME 实体，验签通常返回 `verification_failed`，不会冒充 valid。
-- 解密/验签过程中产生的临时文件在 0700 临时目录内、权限 0600，结束后自动清理；解密明文不写入 `message.body_text`。
+- 签名邮件：opaque `signed-data`（`smime.p7s` 内嵌 eContent）直接验签并提取内嵌正文；detached `multipart/signed` 若服务器不提供原始签名 MIME 实体则验签可能返回 `verification_failed`，不会冒充 valid。
+- 解密/验签过程中产生的临时文件：macOS/Linux 位于 0700 临时目录、文件 0600；Windows 设置仅当前用户/SYSTEM/Administrators 的受保护 DACL，结束后自动清理；解密明文不写入 `message.body_text`。
 - 失败时 `read` 不崩溃：human 输出显示 S/MIME 状态与脱敏错误信息，JSON 的 `smime` 字段包含 `kind`/`status`/`backend`（`openssl_pfx`/`openssl`/`security_cms`/`windows_store`）/`signer`/`body_text`/`warning`/`error`。
 
 ### 发信（签名 / 加密）
@@ -186,8 +186,8 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - 加密前对全部收件人（To + Cc + Bcc + 自己，去重）取有效证书：缓存 → 未命中一次 `ResolveRecipients`（每个地址独立 `<To>`）→ 写 `cert_cache`（source=`gal`）→ 仍缺则报错并列出缺失地址与原因，**不发送、不降级明文**。自身证书可回退从所配置 pfx 的 signer cert 提取。
 - 证书校验：有效期、EKU `emailProtection`、KeyUsage 加密用途、证书 email 与地址匹配；多张取最新有效（最晚 `notAfter`）。
 - `--dry-run` 不联网、不读 pfx、不取证书，输出模式与外层头摘要（不泄露 Bcc 地址）。
-- pfx 支持旧 PBE 算法回退（`openssl pkcs12 -legacy`）；临时提取的 `key.pem`/`signer.pem`/`chain.pem` 位于 0700 目录、0600 权限，成功/失败后清理。
-- Windows 未配置 pfx 时签名使用 `CryptSignMessage`（SHA-256、opaque attached）、加密使用 `CryptEncryptMessage`（AES-128-CBC），身份来自 `CurrentUser\My`；私钥只通过系统证书库/CNG 使用，不导出。收件人证书元数据解析仍经 `openssl x509`（需要 openssl）。
+- pfx 支持旧 PBE 算法回退（`openssl pkcs12 -legacy`）；临时提取的 `key.pem`/`signer.pem`/`chain.pem`：macOS/Linux 位于 0700 目录、0600 权限，Windows 为当前用户受保护 DACL，成功/失败后清理。
+- Windows 未配置 pfx 时签名使用 `CryptSignMessage`（SHA-256、opaque attached，并嵌入系统链中的非根中间证书）、加密使用 `CryptEncryptMessage`（AES-128-CBC），身份来自 `CurrentUser\My`；私钥只通过系统证书库/CNG 使用，不导出。验签链校验仅使用 `ca_file` 根证书与 CMS 内嵌/附加中间证书并禁用 AIA 联网；收件人证书元数据解析仍经 `openssl x509`（需要 openssl）。
 
 ## 本地数据
 
@@ -234,6 +234,6 @@ $env:EAS_TEST_WINDOWS_CERT_STORE = "1"     # 可选：启用真实 CurrentUser\M
 cargo test --offline --locked
 ```
 
-`EAS_TEST_WINDOWS_CREDENTIALS=1` 可在交互式 Windows 桌面会话中启用 Credential Manager 真实往返测试；`EAS_TEST_WINDOWS_INTERACTIVE=1` 启用导入临时合成证书的 `CurrentUser\My` 原生签名/解密往返测试（测试自动清理证书与密钥容器）。CI（`.github/workflows/ci.yml`）在 `macos-latest` 与 `windows-latest` 上运行 fmt、clippy、test 与 release build。
+`EAS_TEST_WINDOWS_CREDENTIALS=1` 可在交互式 Windows 桌面会话中启用 Credential Manager 真实往返测试；`EAS_TEST_WINDOWS_INTERACTIVE=1` 启用导入临时合成证书的 `CurrentUser\My` 原生签名/解密/链嵌入往返测试（测试自动清理证书与密钥容器）。这两类交互式测试在普通 CI 中跳过，需手动验收。CI（`.github/workflows/ci.yml`）在 `macos-latest` 与 `windows-latest` 上运行 fmt、clippy、非交互 test 与 release build。
 
 测试全部离线运行：使用 mock transport、临时目录与测试时生成的合成证书/密钥/消息，不含真实凭据、私钥或邮件内容。

@@ -434,10 +434,17 @@ fn run_folders(config_path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn missing_directory_error(what: &str) -> Error {
+    let hint = if cfg!(windows) {
+        "set LOCALAPPDATA or USERPROFILE"
+    } else {
+        "set HOME"
+    };
+    Error::Config(format!("cannot determine {what} ({hint})"))
+}
+
 fn open_store() -> Result<Store> {
-    let path = store::default_db_path().ok_or_else(|| {
-        Error::Config("cannot determine data directory (HOME unset?)".to_string())
-    })?;
+    let path = store::default_db_path().ok_or_else(|| missing_directory_error("data directory"))?;
     Store::open(&path)
 }
 
@@ -572,9 +579,8 @@ fn run_watch(
     ping::validate_heartbeat(heartbeat)?;
     let config = config::load(config_path)?;
     let account = config.require_account()?;
-    let db_path = store::default_db_path().ok_or_else(|| {
-        Error::Config("cannot determine data directory (HOME unset?)".to_string())
-    })?;
+    let db_path =
+        store::default_db_path().ok_or_else(|| missing_directory_error("data directory"))?;
     if !db_path.is_file() {
         return Err(Error::Config(format!(
             "no local mailbox data for {}; run `eas-cli sync` first",
@@ -1159,9 +1165,8 @@ fn run_download(
     let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
     let message_ref = resolved.message.id.to_string();
     let (_source, password) = keychain::resolve_password(&account.email)?;
-    let attachments_dir = store::default_attachments_dir().ok_or_else(|| {
-        Error::Config("cannot determine attachments directory (HOME unset?)".to_string())
-    })?;
+    let attachments_dir = store::default_attachments_dir()
+        .ok_or_else(|| missing_directory_error("attachments directory"))?;
     let transport = Transport::new(TransportConfig::from_account(account, &password));
     let outcome = attachments_service::download_attachment(
         &transport,
@@ -1551,15 +1556,22 @@ fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<Str
         let prepared = send_service::send_message(&transport, &params, !input.no_save_sent)?;
         send_output_from_prepared(&prepared, true, false, mode)
     } else {
+        let mut smime_config = config.smime.clone();
+        if let Some(pfx) = &input.pfx {
+            smime_config.pfx_path = Some(pfx.clone());
+        }
+        let uses_pfx_identity =
+            (mode.needs_sign() || mode.needs_encrypt()) && smime_config.pfx_path.is_some();
+        if input.pfx_password_stdin && !uses_pfx_identity {
+            return Err(Error::Config(
+                "--pfx-pass-stdin requires S/MIME signing or encryption with a PKCS#12 identity (--pfx or [smime] pfx_path)".to_string(),
+            ));
+        }
         let pfx_password = if input.pfx_password_stdin {
             Some(read_pfx_password_stdin()?)
         } else {
             None
         };
-        let mut smime_config = config.smime.clone();
-        if let Some(pfx) = &input.pfx {
-            smime_config.pfx_path = Some(pfx.clone());
-        }
         let (_source, password) = keychain::resolve_password(&account.email)?;
         let transport = Transport::new(TransportConfig::from_account(account, &password));
         let store = open_store()?;

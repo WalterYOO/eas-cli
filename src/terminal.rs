@@ -230,19 +230,19 @@ mod imp {
     use windows_sys::Win32::Foundation::BOOL;
     use windows_sys::Win32::System::Console::{
         GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler, SetConsoleMode, CTRL_BREAK_EVENT,
-        CTRL_CLOSE_EVENT, CTRL_C_EVENT, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+        CTRL_C_EVENT, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
     };
 
     const NO_MODE: u32 = u32::MAX;
     static ORIGINAL_MODE: AtomicU32 = AtomicU32::new(NO_MODE);
 
     unsafe extern "system" fn handle_ctrl_event(event: u32) -> BOOL {
-        if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
-            let mode = ORIGINAL_MODE.load(Ordering::SeqCst);
-            if mode != NO_MODE {
-                let handle = GetStdHandle(STD_INPUT_HANDLE);
-                SetConsoleMode(handle, mode);
-            }
+        let mode = ORIGINAL_MODE.load(Ordering::SeqCst);
+        if mode != NO_MODE {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            SetConsoleMode(handle, mode);
+        }
+        if matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
             std::process::exit(130);
         }
         0
@@ -262,13 +262,14 @@ mod imp {
                 std::io::Error::last_os_error()
             )));
         }
+        ORIGINAL_MODE.store(original_mode, Ordering::SeqCst);
         if unsafe { SetConsoleMode(handle, original_mode & !ENABLE_ECHO_INPUT) } == 0 {
+            ORIGINAL_MODE.store(NO_MODE, Ordering::SeqCst);
             return Err(Error::Config(format!(
                 "failed to disable terminal echo: {}",
                 std::io::Error::last_os_error()
             )));
         }
-        ORIGINAL_MODE.store(original_mode, Ordering::SeqCst);
         if unsafe { SetConsoleCtrlHandler(Some(handle_ctrl_event), 1) } == 0 {
             let err = std::io::Error::last_os_error();
             unsafe {

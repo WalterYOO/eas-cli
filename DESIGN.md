@@ -641,7 +641,7 @@ S/MIME（P8）
   - 如需更可控，再换 `Security.framework`（`objc2-security` / `security-framework` CMSDecoder）
 - **验证样例**：spike 里 `sync_items` 的 `1:1:1tbiEXAMPLEID`（Subject 业务创新部…）附件 `smime.p7m`（FileReference `1:1tbiEXAMPLEID:1`，39498 bytes）
 - **钥匙串**：`security find-identity -v -p smime` 已有 2 个有效身份
-- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/backend/signer/body_text/warning/error`）。签名邮件 detached `smime.p7s`：EAS 的 `Body` 是提取后的纯文本，不等于原始签名 MIME 实体，验签通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。
+- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/backend/signer/body_text/warning/error`）。签名附件优先识别 opaque attached `signed-data`（`smime.p7s` 内嵌 eContent）：即使服务器同时提供了外部 `Body` 文本，也以内嵌 eContent 为准验签并提取正文；仅当附件是 detached 签名时才用外部候选正文验签，缺少原始签名 MIME 实体时通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。
 - **真实钥匙串联调（2026-12-22 已完成）**：正常 HOME 且用户授权钥匙串时，`security cms -D` 成功解密真实 `smime.p7m`；`read`/`smime show` 对抽查的 7 封真实加密邮件均 exit 0，内层 signedData 得到 `decrypted_and_verified` 并提取签名者摘要；普通加密 MIME 得到 `decrypted`。最大件（13.5MB）约 17.9s 完成。联调中发现并修复无 `ca_file` 时 warning 重复拼接问题（`InspectedPayload.warning` 只保留 payload 解析级 warning，验签 warning 仅由 `verify.warning` 持有，`9d686e5`）。
 
 ### 8.2 发信：签名 + 加密 —— 收件人公钥从哪来
@@ -725,10 +725,10 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 - **身份选择**：有私钥、当前有效（NotBefore ≤ now ≤ NotAfter）、EKU 含 emailProtection（或无 EKU）、SAN `rfc822Name` 或 Subject email 匹配当前账号邮箱；多个匹配取 NotAfter 最新，仍不唯一则报错要求配置 `cert_thumbprint`。
 - **收信**：
   - 解密：`CryptDecryptMessage`（`CRYPT_DECRYPT_MESSAGE_PARA` 引用系统证书库）
-  - 验签：opaque `CryptVerifyMessageSignature`、detached `CryptVerifyDetachedMessageSignature`；签名者 Subject/Issuer 从 `CMSG_SIGNER_INFO_PARAM` + 证书查询取得，不依赖 openssl
-  - 证书链：配置 `ca_file` 时加入临时 extra store 并校验证书链；未配置时沿用「仅验签名 + 标注未校验证书链」语义
+  - 验签：opaque `CryptVerifyMessageSignature`、detached `CryptVerifyDetachedMessageSignature`；要求 CMS 中恰好 1 个签名者（多签名者报错）；签名者 Subject/Issuer 从 `CMSG_SIGNER_INFO_PARAM` + 证书查询取得，不依赖 openssl
+  - 证书链：配置 `ca_file` 时校验链，要求 leaf 具备 `emailProtection` EKU（`RequestedUsage` + 显式检查），禁用 AIA/在线证书获取（`CERT_CHAIN_DISABLE_AIA` + `CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL`）；`ca_file` 中自签证书作为排他根，非自签证书与 CMS 内嵌的非自签中间证书放入附加 store（内嵌证书不能成为信任根）；未配置 `ca_file` 时沿用「仅验签名 + 标注未校验证书链」语义
 - **发信**：
-  - 签名：`CryptSignMessage`（SHA-256，opaque attached，与现有格式一致）
+  - 签名：`CryptSignMessage`（SHA-256，opaque attached，与现有格式一致），并将系统链中的非根中间证书嵌入 CMS
   - 加密：`CryptEncryptMessage`（AES-128-CBC `szOID_NIST_AES128_CBC`，收件人证书沿用 `cert_cache`/GAL）
   - 私钥只通过系统 store/CNG 使用，不导出、不落临时文件；可能触发智能卡/PIN 系统弹窗，需在文档说明
 - **分平台抽象**：证书选择、错误映射、pipeline 衔接通过 trait 封装以便离线 mock 单测；CryptoAPI 调用保持薄封装；不提交任何测试证书/私钥（Windows CI 运行时生成临时证书并清理）。
@@ -739,7 +739,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 ## 9. 安全与运维
 
 - 日志：默认只写 stderr；`RUST_LOG=debug` 可开调试，但**所有请求头（Authorization）与密码字段脱敏**
-- 本地 DB 与附件目录权限：Unix 0600/0700；Windows 依赖 `%TEMP%`/`%LOCALAPPDATA%` 当前用户 ACL（临时私密材料不放宽权限）；不加密（用户目录内）
+- 本地 DB 与附件目录权限：Unix 0600/0700；Windows 临时私密文件/目录显式设置受保护 DACL（当前用户、SYSTEM、Administrators），附件目录逐级检查祖先目录拒绝 junction/reparse point；不加密（用户目录内）
 - 网络：只访问配置的 server；不验证 SSL 跳过（`--insecure` 不提供）
 - 频率：同步串行请求，服务器响应 ~0.2s；翻页时 每页之间无额外 sleep（必要时 50–100ms）
 - 凭据：见 §5.3
