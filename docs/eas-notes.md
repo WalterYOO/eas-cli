@@ -59,3 +59,12 @@
 - **钥匙串路径**：`security cms -D -i <p7m>` 使用 `$HOME/Library/Keychains` 登录钥匙串；隔离 HOME 测试时找不到钥匙串（失败快），正常 HOME 且钥匙串锁定时会等待授权弹窗。生产建议配置 `[smime] pfx_path` + 环境变量密码走 openssl 非交互后端。
 - **pfx 后端**：`openssl pkcs12` 默认失败时回退 `-legacy`（旧 PBE 算法兼容）；`openssl cms -decrypt -binary` 保持字节原样；密码只经 `env:` + 环境变量传递，不进入 argv/日志/DB。
 - **临时文件与安全**：解密用临时目录 0700 / 文件 0600，成功失败均清理；不把解密明文写回 `message.body_text`、不改 `local_path`。
+
+## P8b 实测（2026-12-22）
+
+- **ResolveRecipients 实测**：page 10 请求每个地址一个 `<To>`；Options `CertificateRetrieval=1` + `MaxCertificates`；响应每个地址 `Response{To, Status, Recipient{...Certificates{Certificate(base64 DER)}}}`；外部地址无 Response。真实 GAL 返回公司证书（EXAMPLE-CA 签发），指纹/有效期解析正确。
+- **certs 命令**：默认缓存优先（命中不发请求）→ 未命中一次 GAL 查询 → 写 `cert_cache(source='gal')`；`--refresh` 绕缓存重查；缺证书地址 exit 1 并在 stderr/JSON error 中给出原因。`subject` 输出为 openssl RFC2253 转义 UTF-8（如 `CN=\E5\BC\A0...`），可读性一般（P9 可考虑 `-nameopt utf8` 展示）。
+- **send --encrypt 实测**：收件人集合 = To+Cc+Bcc+自己（去重），对全部收件人取证书；缺任一证书则 exit 1 不发送。真实给自己发加密信：SendMail 200，回取 `smime.p7m` 813B、AES-128-CBC、收件人 serial 与本人证书一致。
+- **send --sign 实测**：用临时合成 pfx（`--pfx` + `EAS_PFX_PASSWORD` env）发给自己，服务器接受外层 `application/pkcs7-mime; smime-type=signed-data`；回取 `smime.p7s` 1767B，`openssl cms -verify -inform DER -noverify` 验证成功且恢复原始 MIME（CRLF）。pfx 密码仅经环境变量/`env:` 传递。
+- **外层 MIME 与 Bcc**：Bcc 地址写入提交给服务器的外层 MIME 头（服务器投递剥离），用户可见输出（dry-run/JSON）仅显示数量；DKIM/网关会看到外层 Bcc 属于 EAS raw SendMail 的固有限制。
+- **真实公司 pfx 组合联调**：自动模式禁止把真实 pfx 密码字面写入命令，待用户授权后补测真实 `--sign --encrypt` 与解密验签。

@@ -492,6 +492,7 @@ max_pages    = 40
 pfx_path         = "/path/to/signer.pfx"  # 设置后优先 openssl 本地解密/验签（不弹钥匙串）
 pfx_password_env = "EAS_PFX_PASSWORD"     # p12 密码从该环境变量读取，绝不入 config/DB/日志
 ca_file          = "/path/to/chain.pem"   # 可选；未设置时验签用 -noverify 并标注未校验证书链
+default_mode     = "sign_encrypt"         # 可选：plain | sign | encrypt | sign_encrypt（CLI --sign/--encrypt 覆盖）
 ```
 
 ### 5.3 凭据
@@ -640,6 +641,8 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 ```
 
 ---
+
+- **P8b 实现**（已完成）：`src/eas/resolve.rs`（page 10 请求/响应）；`src/service/certs.rs` + `src/store/cert_cache.rs`（证书校验、选择最新有效、缓存优先→GAL→自身 pfx 兜底、`certs` 命令）；`src/smime.rs` + `src/service/send.rs` + `src/mime.rs`（pfx 提取→sign→encrypt，sign-only/encrypt-only/sign-then-encrypt，外层 `application/pkcs7-mime`，用户可见输出不泄露 Bcc；任一收件人缺有效证书则失败不发送）；`[smime] default_mode` 与 CLI `--sign/--encrypt/--pfx/--pfx-pass-stdin`。
 
 ## 9. 安全与运维
 

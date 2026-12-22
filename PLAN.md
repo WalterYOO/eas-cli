@@ -18,7 +18,7 @@
 | P5 | 发信（raw MIME + 附件） | ✅ 已完成 2026-12-22 | `send` 给自己发信，Inbox 同步可见 |
 | P6 | 邮件状态变更（已读/移动/删除） | ✅ 已完成 2026-12-22 | 三种操作后服务器侧同步回读验证 |
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | ✅ 已完成 2026-12-22 | 二次 `sync` 只拉变化；`search` 有结果 |
-| P8 | S/MIME 解密/验签 | 🚧 8a 已完成 2026-12-22 | 用钥匙串身份解密 smime.p7m 并打印正文 |
+| P8 | S/MIME 解密/验签 | ✅ 8a/8b 完成 2026-12-22（真实 pfx 联调待授权） | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | 待开始 | `login` 存 Keychain；README/帮助完整 |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9。P4/P5 可并行。
@@ -239,24 +239,22 @@ eas-cli read <smime-encrypted-msg-id>   # 打印解密后的正文
 - 真实 p7m 解密成功路径（真实 pfx 或正常 HOME 钥匙串授权）待主控用真实凭据另测（见下）。
 - 独立审查两轮：第一轮 2 should-fix（`0` 开头明文误判 DER、过时文案）+ 4 nit，全部修复（严格 DER sniff、文案、附件名匹配、fetched 语义、pkcs12 `-legacy` 回退 + `cms -binary`、signer 按 issuerAndSerialNumber 匹配）；复审通过（338 tests，无 blocker/should-fix）。
 
-### 8b 发信：签名 + 加密
+### 8b 发信：签名 + 加密（已完成 2026-12-22）
 
 任务：
-- [ ] `eas/resolve.rs`：`ResolveRecipients` 请求/响应（**每个收件人一个 `<To>` 元素**；`Options{CertificateRetrieval=1, MaxCertificates}`；解析 `Recipient/Certificates/Certificate` base64 DER）
-- [ ] `service/certs.rs`：收件人证书查找/校验/缓存（`cert_cache` 表）
+- [x] `eas/resolve.rs`：`ResolveRecipients` 请求/响应（**每个收件人一个 `<To>` 元素**；`Options{CertificateRetrieval=1, MaxCertificates}`；解析 `Recipient/Certificates/Certificate` base64 DER）
+- [x] `service/certs.rs`：收件人证书查找/校验/缓存（`cert_cache` 表）
   - 流程：cache → 未命中查 GAL → 写入 cache → 仍缺则**报错并列出缺证书地址**（不静默明文）
   - 校验：有效期、EKU `emailProtection`、KeyUsage `keyEncipherment`/`keyAgreement`、证书 email 与地址匹配、多张取最新有效
-  - 兜底来源：从已收到的签名邮件提取证书（`signed_mail`）；手动导入（`manual`）；自己证书取钥匙串身份
+  - 兜底来源：`cert_cache` 中 `manual`/`signed_mail` 记录参与查找；自身证书缺失时从已配置 pfx 提取 signer cert（`source="pfx"`，不写 cache）
   - 收件人集合 = To + Cc + Bcc + **自己**
-- [ ] `smime.rs` 发信组装（sign-then-encrypt）：
-  - 签名（私钥来源二选一）：
-    - PKCS#12/PEM（推荐，非交互、不弹钥匙串）：解出 signer.pem + key.pem（0600）+ 链，`openssl cms -sign -binary -nodetach -md sha256 -signer ... -inkey ... [-certfile chain] -outform DER`。本机样例 `~/path/to/identity.pfx`（SHA-1 `XXXX...` = 钥匙串身份 `<keychain-identity>`）
-    - 钥匙串身份：`security cms -S -N "<identity>" -G -P -H SHA256`（每次弹 Keychain 授权框，锁屏/无人值守会挂起）
+- [x] `smime.rs` 发信组装（sign-then-encrypt）：
+  - 签名（PKCS#12，非交互、不弹钥匙串）：解出 signer.pem + key.pem（0600）+ 链，`openssl cms -sign -binary -nodetach -md sha256 -signer ... -inkey ... [-certfile chain] -outform DER`。本机样例 `~/path/to/identity.pfx`（SHA-1 `XXXX...` = 钥匙串身份 `<keychain-identity>`）
   - 加密：`openssl cms -encrypt -binary -outform DER -aes128 -recip cert1.pem -recip cert2.pem`（公开证书 PEM）
-  - 外层：`application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"`（base64）；Bcc 不进 MIME 头
-- [ ] CLI：`send --sign --encrypt`（`--sign-only` 可选），`certs <email>...` 查询/刷新证书；config `[smime]` 默认（含 pfx 路径/密码来源）
+  - 外层：`application/pkcs7-mime; smime-type=enveloped-data; name="smime.p7m"`（base64）；**Bcc 头写入提交给服务器的外层 MIME 供 EAS 路由**（服务器投递时剥离），CLI/JSON/dry-run 用户可见输出只显示数量不泄露地址
+- [x] CLI：`send --sign --encrypt`（含单 `--sign`/`--encrypt`、`--pfx`、`--pfx-pass-stdin`），`certs <email>... [--refresh]` 查询/刷新证书；config `[smime]` 默认（含 pfx 路径/密码来源/`default_mode`）
 - [x] 链路验证（2026-12-22，spike7b.py）：发给 alice + bob@example.com；SendMail HTTP 200；Inbox 同步到 `1:1:1tbiEXAMPLEID`（smime.p7m 5049B 附件、正文空）；ItemOperations 取回 = 发出的 p7m；解密 = signedData；`openssl cms -verify`（-noverify 及 -CAfile EXAMPLE-CA 链）均通过
-- [ ] 端到端验证：用 Apple Mail（钥匙串身份）/对方客户端实际打开，确认验签通过 + 解密正文
+- [ ] 端到端验证：用 Apple Mail（钥匙串身份）/对方客户端实际打开，确认验签通过 + 解密正文（真实公司 pfx 签名+加密联调因 auto mode 禁止 pfx 密码字面写入命令，待用户授权后执行）
 
 **验收**：
 ```
@@ -267,6 +265,14 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 ```
 
 **风险**：`security cms` 行为、钥匙串授权、多身份选择；`openssl cms -encrypt` 与 Exchange/Apple Mail 的互操作（算法 AES-128-CBC、编码格式）→ 先手工命令行验证，再写进代码。
+
+**验收记录（2026-12-22，主控实测，隔离 HOME + 独立 DB）**：
+- `certs alice@example.com bob@example.com`：真实 GAL 返回两张 EXAMPLE-CA 证书并写 `cert_cache(source='gal')`，human/JSON 字段与指纹正确；`--refresh` 正常；`test@example.com` 返回 missing 原因且 exit 1。
+- `send --to alice@example.com --encrypt`：真实 SendMail 成功（exit 0），`sync` 收件箱新增 1 封（`smime.p7m` 813B，AES-128-CBC，收件人 serial 匹配本人证书）；`--dry-run` 显示 Mode: encrypt 且 Bcc 仅显示 `(1 recipients)`。
+- `send --sign`：用临时目录合成 pfx（非公司真实密钥）经真实 EAS 发给本人成功；回取 `smime.p7s` 由 `openssl cms -verify -inform DER -noverify` 验证 `CMS Verification successful`，还原内容含原正文/头且 CRLF。
+- 缺证书地址：`send --to test@example.com --encrypt` exit 1，stderr 列出 `test@example.com: no ResolveRecipients response (address not found in GAL)`，未调用 SendMail；无 pfx 配置 `--sign` exit 1 并提示配置 pfx_path/--pfx/--pfx-pass-stdin。
+- 真实公司 pfx 的 `--sign --encrypt` 组合联调与对端 Apple Mail 打开：待用户授权 pfx 密码后补测（离线合成证书测试已覆盖 sign+encrypt 往返，含附件/中文主题/HTML/Bcc）。
+- 独立审查两轮：第一轮无 blocker，2 项测试 should-fix（pfx 兜底测试、硬编码 WBXML 夹具）+ nits，已全部修复；复审通过（389 tests，无 blocker/should-fix，仅 2 个非阻塞 nit）。
 
 ---
 
