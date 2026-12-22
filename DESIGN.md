@@ -653,6 +653,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 ---
 
 - **P8b 实现**（已完成）：`src/eas/resolve.rs`（page 10 请求/响应）；`src/service/certs.rs` + `src/store/cert_cache.rs`（证书校验、选择最新有效、缓存优先→GAL→自身 pfx 兜底、`certs` 命令）；`src/smime.rs` + `src/service/send.rs` + `src/mime.rs`（pfx 提取→sign→encrypt，sign-only/encrypt-only/sign-then-encrypt，外层 `application/pkcs7-mime`，用户可见输出不泄露 Bcc；任一收件人缺有效证书则失败不发送）；`[smime] default_mode` 与 CLI `--sign/--encrypt/--pfx/--pfx-pass-stdin`。
+- **真实公司 pfx 联调（2026-12-22 已完成）**：`eas-cli send --sign --encrypt --pfx ~/path/to/identity.pfx --pfx-pass-stdin` 从本人发给本人成功；同步回取 `smime.p7m` 后经钥匙串 `security cms -D` + 内层 `openssl cms -verify` 得到 `decrypted_and_verified`（签名者 `CN=张三, emailAddress=alice@example.com`，issuer EXAMPLE-CA），解密正文与发送内容一致（CRLF 归一化）；另用从 pfx 提取的 EXAMPLE-CA 公共证书作临时 `ca_file` 重跑，证书链校验通过且无 warning。测试信已永久删除；pfx 密码仅经 stdin 传入子进程，临时 CA/config/输出已清理。Apple Mail GUI 打开未单独执行。
 
 ## 9. 安全与运维
 
@@ -674,7 +675,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | S/MIME 解密在子进程 `security cms` 下的行为（钥匙串弹窗/无身份处理） | 解密失败 | **已验证（2026-12-22）**：正常 HOME + 钥匙串授权下真实 `smime.p7m` 解密成功（含内层 signedData 验签与签名者摘要）；失败时降级显示「加密邮件」提示。另：钥匙串私钥访问会弹 GUI 授权框，锁屏/无人时挂起；支持 `--pfx` + 密码（openssl cms）绕过 |
 | 收件人没有 GAL 证书（外部地址/未配置证书的同事） | 无法加密 | 发信时报错并列出缺证书地址，由用户决定；可从签名邮件提取证书兜底 |
 | 证书过期/轮换 | 加密失败或收件人解不开 | cert_cache 存 notAfter；过期自动重查 GAL；GAL 返回多张时选最新有效 |
-| `security cms -S` / `openssl cms -encrypt` 组合的互操作性（算法、编码） | 对方客户端解不开 | 已实测（2026-12-22）：openssl cms sign（pfx 私钥）+ encrypt 经 EAS SendMail 发出，回取附件解密+验签（含 EXAMPLE-CA 链）通过；待对方客户端实际打开确认 |
+| `security cms -S` / `openssl cms -encrypt` 组合的互操作性（算法、编码） | 对方客户端解不开 | 已实测（2026-12-22）：真实公司 pfx 经 eas-cli `send --sign --encrypt` 自发自收，回取附件经钥匙串解密+内层验签得 `decrypted_and_verified`，临时 `ca_file` 验证 EXAMPLE-CA 链通过；Apple Mail/对方客户端实际打开未单独执行 |
 | EAS 12.0 是 2007 年代协议，某些服务器行为不标准（例如 `MoreAvailable`、空响应） | 兼容性 | spike 抓包作回归夹具；改动前后跑 decode 测试 |
 | 文件夹 server_id 可能变化（如服务器重建） | 本地 folder 映射错 | `sync --folders` 刷新；按 name 可查 |
 
