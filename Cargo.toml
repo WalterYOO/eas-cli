@@ -1,6 +1,6 @@
 [package]
 name = "eas-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "macOS CLI email client for EAS 12.0"
 license = "MIT"
