@@ -74,6 +74,7 @@ fn help_and_version_work_for_all_commands() {
         "version",
         "folders",
         "sync",
+        "watch",
         "list",
         "read",
         "show",
@@ -99,6 +100,7 @@ fn help_and_version_work_for_all_commands() {
         vec!["version", "--help"],
         vec!["folders", "--help"],
         vec!["sync", "--help"],
+        vec!["watch", "--help"],
         vec!["list", "--help"],
         vec!["search", "--help"],
         vec!["read", "--help"],
@@ -308,6 +310,66 @@ fn whoami_and_missing_local_data_work_offline() {
         .path()
         .join("Library/Application Support/eas-cli")
         .is_dir());
+}
+
+#[test]
+fn watch_validates_heartbeat_and_local_data_offline() {
+    let tmp = TempDir::new("watch-errors");
+    let config = tmp.path().join("config.toml");
+    fs::write(
+        &config,
+        "[account]\nemail = \"alice@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let config_arg = config.to_str().unwrap();
+
+    // 心跳越界在联网/读取本地库前失败，错误信息含合法范围。
+    for bad in ["0", "59", "8001"] {
+        let out = run(
+            &[
+                "--config",
+                config_arg,
+                "watch",
+                "--heartbeat",
+                bad,
+                "--once",
+            ],
+            Some(tmp.path()),
+            Stdio::null(),
+        );
+        assert_eq!(out.status.code(), Some(1), "heartbeat={bad}");
+        assert!(out.stdout.is_empty(), "stdout={}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("60..=8000"), "heartbeat={bad}: {err}");
+    }
+
+    // 未同步过本地库：提示先 sync，且不创建本地库/不联网。
+    let out = run(
+        &["--json", "--config", config_arg, "watch", "--once"],
+        Some(tmp.path()),
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "stdout={}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("no local mailbox data"), "{err}");
+    assert!(err.contains("eas-cli sync"), "{err}");
+    assert!(
+        !tmp.path()
+            .join("Library/Application Support/eas-cli/eas.db")
+            .exists(),
+        "watch must not create a local database"
+    );
+
+    // --all 与 -f 互斥为 clap 用法错误（退出码 2）。
+    let conflict = run(
+        &["--config", config_arg, "watch", "-f", "1", "--all"],
+        Some(tmp.path()),
+        Stdio::null(),
+    );
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(conflict.stdout.is_empty());
 }
 
 const MAIL_SCHEMA_SQL: &str = r#"

@@ -4,6 +4,7 @@ pub mod folder_sync;
 pub mod item_ops;
 pub mod models;
 pub mod r#move;
+pub mod ping;
 pub mod resolve;
 pub mod send;
 pub mod status;

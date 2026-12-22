@@ -7,3 +7,4 @@ pub mod read;
 pub mod send;
 pub mod smime;
 pub mod sync;
+pub mod watch;

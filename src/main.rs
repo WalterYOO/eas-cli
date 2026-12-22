@@ -25,6 +25,7 @@ use crate::cli::{Cli, Command, SmimeAction};
 use crate::config::AccountConfig;
 use crate::eas::folder_sync;
 use crate::eas::models::Folder;
+use crate::eas::ping;
 use crate::eas::transport::{CommandTransport, Transport, TransportConfig};
 use crate::error::{Error, Result};
 use crate::service::attachments as attachments_service;
@@ -34,6 +35,7 @@ use crate::service::read as read_service;
 use crate::service::send as send_service;
 use crate::service::smime as smime_service;
 use crate::service::sync as sync_service;
+use crate::service::watch as watch_service;
 use crate::smime::{SignMode, SmimeKind, SmimeResult, SmimeStatus, SystemRunner};
 use crate::store::{FolderStats, SearchResult, SeqMessage, Store, StoredAttachment, StoredMessage};
 
@@ -62,6 +64,20 @@ fn run(cli: Cli) -> Result<()> {
         Command::Sync { folder, all } => {
             run_sync(&config_path, folder.as_deref(), all, cli.json, cli.quiet)
         }
+        Command::Watch {
+            folder,
+            all,
+            heartbeat,
+            once,
+        } => run_watch(
+            &config_path,
+            &folder,
+            all,
+            heartbeat,
+            once,
+            cli.json,
+            cli.quiet,
+        ),
         Command::List {
             folder,
             unread,
@@ -530,6 +546,107 @@ fn sync_output_text(
         Ok(None)
     } else {
         Ok(Some(format_sync_outcome(outcome)))
+    }
+}
+fn run_watch(
+    config_path: &Path,
+    folders: &[String],
+    all: bool,
+    heartbeat: u32,
+    once: bool,
+    json: bool,
+    quiet: bool,
+) -> Result<()> {
+    // 心跳越界在读取配置/凭据/联网前失败。
+    ping::validate_heartbeat(heartbeat)?;
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let db_path = store::default_db_path().ok_or_else(|| {
+        Error::Config("cannot determine data directory (HOME unset?)".to_string())
+    })?;
+    if !db_path.is_file() {
+        return Err(Error::Config(format!(
+            "no local mailbox data for {}; run `eas-cli sync` first",
+            account.email
+        )));
+    }
+    let store = Store::open(&db_path)?;
+    let _ = local_account(&store, account)?;
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let base_transport_config = TransportConfig::from_account(account, &password);
+    let mut ping_config = base_transport_config.clone();
+    // Ping 无变化时服务端会挂满整个心跳，读超时必须大于 heartbeat。
+    ping_config.timeout = std::time::Duration::from_secs(u64::from(heartbeat) + 15);
+    let ping_transport = Transport::new(ping_config);
+    let sync_transport = Transport::new(base_transport_config);
+    let base_sync = sync_service::SyncOptions::from_sync_config(&config.sync);
+    let options = watch_service::WatchOptions {
+        folders: folders.to_vec(),
+        all,
+        heartbeat,
+        once,
+        max_rounds: None,
+    };
+    let mut reporter = StdioWatchReporter { json, quiet };
+    watch_service::WatchRunner {
+        store: &store,
+        ping_transport: &ping_transport,
+        sync_transport: &sync_transport,
+        account,
+        options: &options,
+        base_sync: &base_sync,
+    }
+    .run(&mut reporter)
+}
+/// `watch` 输出：`--json` 输出 NDJSON（每行一个 JSON 对象，flush）；人类可读
+/// 启动信息/进度写 stderr，同步摘要写 stdout；`--quiet` 抑制人类可读输出。
+struct StdioWatchReporter {
+    json: bool,
+    quiet: bool,
+}
+
+impl watch_service::WatchReporter for StdioWatchReporter {
+    fn event(&mut self, event: &watch_service::WatchEvent) -> Result<()> {
+        if self.json {
+            let line = watch_service::event_json_line(event)?;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{line}")?;
+            stdout.flush()?;
+            return Ok(());
+        }
+        match event {
+            watch_service::WatchEvent::Started { heartbeat, folders } => {
+                if !self.quiet {
+                    eprintln!(
+                        "{}",
+                        watch_service::format_started_human(*heartbeat, folders)
+                    );
+                }
+            }
+            watch_service::WatchEvent::Sync { summary, .. } => {
+                if !self.quiet {
+                    println!("{}", watch_service::format_sync_human(summary));
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            watch_service::WatchEvent::NoChanges => {
+                if !self.quiet {
+                    println!("no changes");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn progress(&mut self, message: &str) {
+        if !self.json && !self.quiet {
+            eprintln!("{}", sanitize_cell(message));
+        }
+    }
+
+    fn warning(&mut self, message: &str) {
+        eprintln!("warning: {}", sanitize_cell(message));
     }
 }
 

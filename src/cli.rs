@@ -1,7 +1,7 @@
 //! CLI 定义（clap derive）。
 //!
-//! 子命令：`login` / `whoami` / `version` / `folders` / `sync` / `list` / `search` / `read` / `show` /
-//! `attachments` / `download` / `send` / `certs` / `mark` / `move` / `delete` /
+//! 子命令：`login` / `whoami` / `version` / `folders` / `sync` / `watch` / `list` / `search` /
+//! `read` / `show` / `attachments` / `download` / `send` / `certs` / `mark` / `move` / `delete` /
 //! `smime show`；全局 `--config PATH`、`--json`、`--quiet`。
 
 use std::path::PathBuf;
@@ -95,6 +95,38 @@ pub enum Command {
         /// 同步所有邮件类型文件夹（收件箱/草稿/已删除/已发送/垃圾邮件）
         #[arg(long = "all")]
         all: bool,
+    },
+
+    /// 长轮询监听邮件文件夹（Ping；有变化时自动对变化文件夹执行增量 sync）
+    ///
+    /// 默认监听收件箱；-f 可重复指定多个文件夹；--all 监听所有邮件类型文件夹。
+    /// 每轮心跳有变化时对变化文件夹增量同步并输出摘要；--json 输出 NDJSON 事件行。
+    Watch {
+        /// 监听文件夹（显示名如 收件箱，或 server_id 如 1；可重复）；省略且未 --all 时默认收件箱
+        #[arg(
+            short = 'f',
+            long = "folder",
+            value_name = "NAME",
+            action = clap::ArgAction::Append,
+            conflicts_with = "all"
+        )]
+        folder: Vec<String>,
+
+        /// 监听所有邮件类型文件夹（收件箱/草稿/已删除/已发送/垃圾邮件）
+        #[arg(long = "all")]
+        all: bool,
+
+        /// 心跳秒数（合法范围 60..=8000）
+        #[arg(
+            long = "heartbeat",
+            value_name = "SECONDS",
+            default_value_t = crate::eas::ping::DEFAULT_HEARTBEAT
+        )]
+        heartbeat: u32,
+
+        /// 只执行一轮 Ping（有变化则同步后）并退出，便于脚本/测试
+        #[arg(long = "once")]
+        once: bool,
     },
 
     /// 列出本地缓存的邮件（默认收件箱，按时间倒序；不联网）
@@ -550,6 +582,62 @@ mod tests {
 
         // -f 与 --all 互斥。
         assert!(parse(&["eas-cli", "sync", "-f", "1", "--all"]).is_err());
+    }
+
+    #[test]
+    fn parses_watch_defaults_and_flags() {
+        let cli = parse(&["eas-cli", "watch"]).expect("parse watch");
+        assert_eq!(
+            cli.command,
+            Command::Watch {
+                folder: vec![],
+                all: false,
+                heartbeat: 60,
+                once: false,
+            }
+        );
+
+        let cli = parse(&[
+            "eas-cli",
+            "watch",
+            "-f",
+            "收件箱",
+            "--folder",
+            "5",
+            "--heartbeat",
+            "300",
+            "--once",
+            "--json",
+        ])
+        .expect("parse watch flags");
+        assert!(cli.json);
+        assert_eq!(
+            cli.command,
+            Command::Watch {
+                folder: vec!["收件箱".to_string(), "5".to_string()],
+                all: false,
+                heartbeat: 300,
+                once: true,
+            }
+        );
+
+        let cli = parse(&["eas-cli", "watch", "--all", "--heartbeat", "8000"])
+            .expect("parse watch --all");
+        assert_eq!(
+            cli.command,
+            Command::Watch {
+                folder: vec![],
+                all: true,
+                heartbeat: 8000,
+                once: false,
+            }
+        );
+
+        // -f 与 --all 互斥；非数字/负数心跳为 clap 用法错误。
+        assert!(parse(&["eas-cli", "watch", "-f", "1", "--all"]).is_err());
+        assert!(parse(&["eas-cli", "watch", "--all", "-f", "1"]).is_err());
+        assert!(parse(&["eas-cli", "watch", "--heartbeat", "abc"]).is_err());
+        assert!(parse(&["eas-cli", "watch", "--heartbeat", "-60"]).is_err());
     }
 
     #[test]
