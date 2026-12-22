@@ -571,14 +571,13 @@ fn run_watch(
         )));
     }
     let store = Store::open(&db_path)?;
-    let _ = local_account(&store, account)?;
+    // 目标文件夹解析/校验（本地 DB 读取、名称解析、默认收件箱、--all）必须在读取
+    // Keychain 密码和联网之前完成；配置/目标错误时不触碰 Keychain。
+    let targets = watch_service::resolve_watch_targets(&store, account, folders, all)?;
     let (_source, password) = keychain::resolve_password(&account.email)?;
-    let base_transport_config = TransportConfig::from_account(account, &password);
-    let mut ping_config = base_transport_config.clone();
-    // Ping 无变化时服务端会挂满整个心跳，读超时必须大于 heartbeat。
-    ping_config.timeout = std::time::Duration::from_secs(u64::from(heartbeat) + 15);
+    let (ping_config, sync_config) = watch_transport_configs(account, &password, heartbeat);
     let ping_transport = Transport::new(ping_config);
-    let sync_transport = Transport::new(base_transport_config);
+    let sync_transport = Transport::new(sync_config);
     let base_sync = sync_service::SyncOptions::from_sync_config(&config.sync);
     let options = watch_service::WatchOptions {
         folders: folders.to_vec(),
@@ -587,7 +586,12 @@ fn run_watch(
         once,
         max_rounds: None,
     };
-    let mut reporter = StdioWatchReporter { json, quiet };
+    let mut reporter = StdioWatchReporter {
+        json,
+        quiet,
+        out: std::io::stdout(),
+        err: std::io::stderr(),
+    };
     watch_service::WatchRunner {
         store: &store,
         ping_transport: &ping_transport,
@@ -595,44 +599,64 @@ fn run_watch(
         account,
         options: &options,
         base_sync: &base_sync,
+        resolved_targets: Some(&targets),
     }
     .run(&mut reporter)
 }
+/// Ping 无变化时服务端会挂满整个心跳，读超时必须大于 heartbeat（预留 15s）。
+fn watch_ping_timeout(heartbeat: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from(heartbeat) + 15)
+}
+/// 构造 watch 使用的两份传输配置：ping 用 `heartbeat + 15s` 超时，sync 保持默认。
+fn watch_transport_configs(
+    account: &AccountConfig,
+    password: &str,
+    heartbeat: u32,
+) -> (TransportConfig, TransportConfig) {
+    let sync_config = TransportConfig::from_account(account, password);
+    let mut ping_config = sync_config.clone();
+    ping_config.timeout = watch_ping_timeout(heartbeat);
+    (ping_config, sync_config)
+}
 /// `watch` 输出：`--json` 输出 NDJSON（每行一个 JSON 对象，flush）；人类可读
 /// 启动信息/进度写 stderr，同步摘要写 stdout；`--quiet` 抑制人类可读输出。
-struct StdioWatchReporter {
+type StdioWatchReporter = WatchOutput<std::io::Stdout, std::io::Stderr>;
+
+struct WatchOutput<W: Write, E: Write> {
     json: bool,
     quiet: bool,
+    out: W,
+    err: E,
 }
 
-impl watch_service::WatchReporter for StdioWatchReporter {
+impl<W: Write, E: Write> watch_service::WatchReporter for WatchOutput<W, E> {
     fn event(&mut self, event: &watch_service::WatchEvent) -> Result<()> {
         if self.json {
             let line = watch_service::event_json_line(event)?;
-            let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "{line}")?;
-            stdout.flush()?;
+            writeln!(self.out, "{line}")?;
+            self.out.flush()?;
             return Ok(());
         }
         match event {
             watch_service::WatchEvent::Started { heartbeat, folders } => {
                 if !self.quiet {
-                    eprintln!(
+                    writeln!(
+                        self.err,
                         "{}",
                         watch_service::format_started_human(*heartbeat, folders)
-                    );
+                    )?;
                 }
             }
             watch_service::WatchEvent::Sync { summary, .. } => {
                 if !self.quiet {
-                    println!("{}", watch_service::format_sync_human(summary));
-                    let _ = std::io::stdout().flush();
+                    writeln!(self.out, "{}", watch_service::format_sync_human(summary))?;
+                    self.out.flush()?;
                 }
             }
             watch_service::WatchEvent::NoChanges => {
                 if !self.quiet {
-                    println!("no changes");
-                    let _ = std::io::stdout().flush();
+                    writeln!(self.out, "no changes")?;
+                    self.out.flush()?;
                 }
             }
         }
@@ -641,12 +665,12 @@ impl watch_service::WatchReporter for StdioWatchReporter {
 
     fn progress(&mut self, message: &str) {
         if !self.json && !self.quiet {
-            eprintln!("{}", sanitize_cell(message));
+            let _ = writeln!(self.err, "{}", sanitize_cell(message));
         }
     }
 
     fn warning(&mut self, message: &str) {
-        eprintln!("warning: {}", sanitize_cell(message));
+        let _ = writeln!(self.err, "warning: {}", sanitize_cell(message));
     }
 }
 
@@ -2761,6 +2785,7 @@ mod tests {
     use crate::config::SyncConfig;
     use crate::eas::transport::test_support::{MockResponse, MockServer};
     use crate::eas::transport::Scheme;
+    use crate::service::watch::WatchReporter;
     use crate::wbxml::{self, tokens, WbxmlNode};
     use std::cell::{Cell, RefCell};
     use std::net::TcpListener;
@@ -3821,6 +3846,138 @@ mod tests {
             .expect("render")
             .expect("json output");
         assert!(json.contains("\"elapsed_ms\": 7"));
+    }
+    fn sample_watch_events() -> Vec<watch_service::WatchEvent> {
+        vec![
+            watch_service::WatchEvent::Started {
+                heartbeat: 60,
+                folders: vec![watch_service::WatchFolder {
+                    server_id: "1".to_string(),
+                    name: "收件箱".to_string(),
+                }],
+            },
+            watch_service::WatchEvent::Sync {
+                folder_server_id: "1".to_string(),
+                summary: sync_service::FolderSyncSummary {
+                    folder_id: 1,
+                    folder: "收件箱".to_string(),
+                    server_id: "1".to_string(),
+                    folder_type: 2,
+                    adds: 2,
+                    updates: 1,
+                    deletes: 0,
+                    pages: 1,
+                    final_sync_key: Some("11".to_string()),
+                    hit_max_pages: false,
+                    rebootstrapped: false,
+                },
+            },
+            watch_service::WatchEvent::NoChanges,
+        ]
+    }
+    fn memory_watch_output(json: bool, quiet: bool) -> WatchOutput<Vec<u8>, Vec<u8>> {
+        WatchOutput {
+            json,
+            quiet,
+            out: Vec::new(),
+            err: Vec::new(),
+        }
+    }
+    #[test]
+    fn watch_output_json_writes_valid_ndjson_even_with_quiet() {
+        let events = sample_watch_events();
+        for quiet in [false, true] {
+            let mut output = memory_watch_output(true, quiet);
+            for event in &events {
+                output.event(event).expect("event");
+            }
+            output.progress("syncing 收件箱 (1)...");
+            output.warning("ignored 999");
+            assert!(
+                output.err.starts_with(b"warning:"),
+                "json mode must not print human startup/progress: {}",
+                String::from_utf8_lossy(&output.err)
+            );
+            let text = String::from_utf8(output.out).expect("utf8 stdout");
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), events.len());
+            let parsed: Vec<serde_json::Value> = lines
+                .iter()
+                .map(|line| serde_json::from_str(line).expect("valid NDJSON line"))
+                .collect();
+            assert_eq!(parsed[0]["event"], "started");
+            assert_eq!(parsed[0]["heartbeat"], 60);
+            assert_eq!(parsed[0]["folders"][0]["server_id"], "1");
+            assert_eq!(parsed[1]["event"], "sync");
+            assert_eq!(parsed[1]["folder_server_id"], "1");
+            assert_eq!(parsed[1]["summary"]["adds"], 2);
+            assert_eq!(parsed[1]["summary"]["pages"], 1);
+            assert_eq!(parsed[2]["event"], "no_changes");
+            assert!(text.ends_with('\n'));
+        }
+    }
+    #[test]
+    fn watch_output_human_quiet_suppresses_started_sync_and_progress() {
+        let mut output = memory_watch_output(false, true);
+        for event in sample_watch_events() {
+            output.event(&event).expect("event");
+        }
+        output.progress("syncing 收件箱 (1)...");
+        output.warning("ignored 999");
+        assert!(
+            output.out.is_empty(),
+            "quiet must suppress stdout summaries"
+        );
+        let err = String::from_utf8(output.err).expect("utf8 stderr");
+        assert!(!err.contains("watching"), "{err}");
+        assert!(!err.contains("adds="), "{err}");
+        assert!(!err.contains("syncing"), "{err}");
+        assert!(err.contains("warning: ignored 999"), "{err}");
+    }
+    #[test]
+    fn watch_output_human_prints_started_to_stderr_and_summary_to_stdout() {
+        let mut output = memory_watch_output(false, false);
+        for event in sample_watch_events() {
+            output.event(&event).expect("event");
+        }
+        output.progress("syncing 收件箱 (1)...");
+        let out = String::from_utf8(output.out).expect("utf8 stdout");
+        let err = String::from_utf8(output.err).expect("utf8 stderr");
+        assert!(err.contains("watching 1 folder(s)"), "{err}");
+        assert!(err.contains("收件箱 (1)"), "{err}");
+        assert!(err.contains("heartbeat=60s"), "{err}");
+        assert!(err.contains("syncing 收件箱 (1)..."), "{err}");
+        assert!(
+            out.contains("收件箱 (1): adds=2 updates=1 deletes=0 pages=1"),
+            "{out}"
+        );
+        assert!(out.contains("no changes"), "{out}");
+    }
+    #[test]
+    fn watch_transport_configs_set_ping_timeout_and_keep_sync_default() {
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        for heartbeat in [60u32, 300, 8000] {
+            let (ping_config, sync_config) =
+                watch_transport_configs(&account, "fake-secret", heartbeat);
+            assert_eq!(
+                ping_config.timeout,
+                std::time::Duration::from_secs(u64::from(heartbeat) + 15)
+            );
+            assert_eq!(ping_config.timeout, watch_ping_timeout(heartbeat));
+            assert_eq!(sync_config.timeout, crate::eas::transport::DEFAULT_TIMEOUT);
+            assert_eq!(sync_config.timeout, Duration::from_secs(30));
+            assert_eq!(ping_config.server, sync_config.server);
+            assert_eq!(ping_config.email, sync_config.email);
+            assert_eq!(ping_config.device_id, sync_config.device_id);
+            assert_eq!(ping_config.max_retries, sync_config.max_retries);
+            assert!(!format!("{ping_config:?}").contains("fake-secret"));
+            assert!(!format!("{sync_config:?}").contains("fake-secret"));
+        }
     }
     #[test]
     fn format_message_detail_sanitizes_control_chars_and_summarizes_attachments() {

@@ -21,6 +21,8 @@ use crate::store::{Store, StoredFolder};
 pub const INITIAL_RETRY_BACKOFF_SECS: u64 = 2;
 /// Ping 网络错误后的最大重试退避（秒）。
 pub const MAX_RETRY_BACKOFF_SECS: u64 = 30;
+/// `Status=2` 但没有可同步的已监听文件夹时的短退避（秒），避免异常服务端导致忙循环。
+pub const EMPTY_CHANGES_BACKOFF_SECS: u64 = 1;
 /// Ping 请求的文件夹 class。
 const PING_FOLDER_CLASS: &str = "Email";
 
@@ -165,6 +167,9 @@ pub struct WatchRunner<'a> {
     pub account: &'a AccountConfig,
     pub options: &'a WatchOptions,
     pub base_sync: &'a SyncOptions,
+    /// 可选：调用方预先解析好的监听目标（main 在读取 Keychain 前预解析目标并传回，
+    /// 避免重复解析）；为 `None` 时按 `options` 在内部解析。
+    pub resolved_targets: Option<&'a [StoredFolder]>,
 }
 
 impl WatchRunner<'_> {
@@ -186,12 +191,15 @@ impl WatchRunner<'_> {
                 "--all cannot be combined with -f/--folder".to_string(),
             ));
         }
-        let targets = resolve_watch_targets(
-            self.store,
-            self.account,
-            &self.options.folders,
-            self.options.all,
-        )?;
+        let targets: Vec<StoredFolder> = match self.resolved_targets {
+            Some(targets) => targets.to_vec(),
+            None => resolve_watch_targets(
+                self.store,
+                self.account,
+                &self.options.folders,
+                self.options.all,
+            )?,
+        };
         let folders_for_request: Vec<(&str, &str)> = targets
             .iter()
             .map(|folder| (folder.server_id.as_str(), PING_FOLDER_CLASS))
@@ -214,6 +222,7 @@ impl WatchRunner<'_> {
             .collect();
         let initial_backoff = Duration::from_secs(INITIAL_RETRY_BACKOFF_SECS);
         let mut backoff = initial_backoff;
+        let mut warned_unwatched: HashSet<String> = HashSet::new();
         let mut rounds: u64 = 0;
         loop {
             if self
@@ -250,8 +259,17 @@ impl WatchRunner<'_> {
                     }
                 }
                 PingResponse::Changes(ids) => {
-                    self.sync_changed(reporter, &monitored, &ids)?;
-                    if self.options.once {
+                    let synced =
+                        self.sync_changed(reporter, &monitored, &mut warned_unwatched, &ids)?;
+                    if synced == 0 {
+                        // 没有任何已监听 folder 实际同步：--once 视为无变化；
+                        // 循环模式短退避，避免异常服务端持续 Status=2 导致忙循环。
+                        if self.options.once {
+                            reporter.event(&WatchEvent::NoChanges)?;
+                            return Ok(());
+                        }
+                        sleep(Duration::from_secs(EMPTY_CHANGES_BACKOFF_SECS));
+                    } else if self.options.once {
                         return Ok(());
                     }
                 }
@@ -262,21 +280,27 @@ impl WatchRunner<'_> {
         }
     }
 
+    /// 返回实际同步的文件夹数（事件数）；未监听的 id 只 warning 并忽略。
     fn sync_changed(
         &self,
         reporter: &mut dyn WatchReporter,
         monitored: &HashSet<&str>,
+        warned_unwatched: &mut HashSet<String>,
         ids: &[String],
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut seen = HashSet::new();
+        let mut synced = 0usize;
         for id in ids {
             if !seen.insert(id.as_str()) {
                 continue;
             }
             if !monitored.contains(id.as_str()) {
-                reporter.warning(&format!(
-                    "ignoring Ping change for unwatched folder server_id {id}"
-                ));
+                // 同一未监听 id 在整个 watch 周期内只警告一次，避免异常服务端刷屏。
+                if warned_unwatched.insert(id.clone()) {
+                    reporter.warning(&format!(
+                        "ignoring Ping change for unwatched folder server_id {id}"
+                    ));
+                }
                 continue;
             }
             let mut options = self.base_sync.clone();
@@ -290,17 +314,21 @@ impl WatchRunner<'_> {
                 &mut |message| reporter.progress(message),
             )?;
             for summary in outcome.folders {
+                synced += 1;
                 reporter.event(&WatchEvent::Sync {
                     folder_server_id: id.clone(),
                     summary,
                 })?;
             }
         }
-        Ok(())
+        Ok(synced)
     }
 }
 
-fn resolve_watch_targets(
+/// 在联网/读取凭据前解析并校验监听目标（默认收件箱 / `-f` / `--all`）。
+///
+/// 需要本地已同步账号及文件夹数据；缺失时返回含 `eas-cli sync` 指引的 [`Error::Config`]。
+pub fn resolve_watch_targets(
     store: &Store,
     account: &AccountConfig,
     queries: &[String],
@@ -312,20 +340,21 @@ fn resolve_watch_targets(
             account.email
         ))
     })?;
+    let local_folders = store.list_folders(local.id)?;
     let candidates: Vec<StoredFolder> = if all {
-        let folders: Vec<StoredFolder> = store
-            .list_folders(local.id)?
-            .into_iter()
+        let folders: Vec<StoredFolder> = local_folders
+            .iter()
             .filter(|folder| sync_service::MAIL_FOLDER_TYPES.contains(&folder.folder_type))
+            .cloned()
             .collect();
         if folders.is_empty() {
-            return Err(Error::Config(format!(
-                "no mail folders found for {}; run `eas-cli sync` first",
-                account.email
-            )));
+            return Err(no_mail_folders_error(&account.email));
         }
         folders
     } else if queries.is_empty() {
+        if local_folders.is_empty() {
+            return Err(no_mail_folders_error(&account.email));
+        }
         vec![sync_service::resolve_folder(store, local.id, None)?]
     } else {
         let mut folders = Vec::with_capacity(queries.len());
@@ -345,6 +374,11 @@ fn resolve_watch_targets(
     Ok(targets)
 }
 
+fn no_mail_folders_error(email: &str) -> Error {
+    Error::Config(format!(
+        "no mail folders found for {email}; run `eas-cli sync` first"
+    ))
+}
 fn heartbeat_invalid_error(server_heartbeat: Option<u32>) -> Error {
     let mut message = format!(
         "Ping failed: heartbeat invalid (Status=5); valid heartbeat range is {MIN_HEARTBEAT}..={MAX_HEARTBEAT}"
@@ -696,6 +730,7 @@ mod tests {
             account: &account,
             options,
             base_sync: &base_sync,
+            resolved_targets: None,
         };
         let mut recorder = Recorder::default();
         runner.run(&mut recorder)?;
@@ -710,6 +745,31 @@ mod tests {
             once,
             max_rounds: None,
         }
+    }
+
+    fn run_runner_recording_sleep(
+        store: &Store,
+        ping: &MockTransport,
+        sync: &MockTransport,
+        options: &WatchOptions,
+    ) -> (Result<Recorder>, Vec<Duration>) {
+        let account = test_account();
+        let base_sync = base_sync_options();
+        let runner = WatchRunner {
+            store,
+            ping_transport: ping,
+            sync_transport: sync,
+            account: &account,
+            options,
+            base_sync: &base_sync,
+            resolved_targets: None,
+        };
+        let mut recorder = Recorder::default();
+        let mut sleeps: Vec<Duration> = Vec::new();
+        let result = runner
+            .run_with_sleep(&mut recorder, &mut |duration| sleeps.push(duration))
+            .map(|()| recorder);
+        (result, sleeps)
     }
 
     #[test]
@@ -817,11 +877,180 @@ mod tests {
         let ping = MockTransport::new(vec![ok(ping_changes(&["999"]))]);
         let sync = MockTransport::new(vec![]);
         let recorder = run_runner(&store, &ping, &sync, &options(&[], false, true)).expect("run");
-        assert_eq!(recorder.events.len(), 1);
-        assert!(matches!(recorder.events[0], WatchEvent::Started { .. }));
+        // once 模式下没有任何已监听 folder 被同步：按无变化处理。
+        assert_eq!(
+            recorder.events,
+            vec![
+                WatchEvent::Started {
+                    heartbeat: 60,
+                    folders: vec![WatchFolder {
+                        server_id: "1".to_string(),
+                        name: "收件箱".to_string(),
+                    }],
+                },
+                WatchEvent::NoChanges,
+            ]
+        );
         assert_eq!(recorder.warnings.len(), 1);
         assert!(recorder.warnings[0].contains("999"));
         assert!(sync.requests().is_empty());
+    }
+
+    #[test]
+    fn status_2_empty_folders_once_reports_no_changes() {
+        let db = TempDb::new("changes-empty-once");
+        let store = Store::open(&db.path).unwrap();
+        seed_folders(&store, &[("1", "收件箱", 2)], &[]);
+        let ping = MockTransport::new(vec![ok(ping_changes(&[]))]);
+        let sync = MockTransport::new(vec![]);
+        let (result, sleeps) =
+            run_runner_recording_sleep(&store, &ping, &sync, &options(&[], false, true));
+        let recorder = result.expect("run once");
+        assert_eq!(
+            recorder.events,
+            vec![
+                WatchEvent::Started {
+                    heartbeat: 60,
+                    folders: vec![WatchFolder {
+                        server_id: "1".to_string(),
+                        name: "收件箱".to_string(),
+                    }],
+                },
+                WatchEvent::NoChanges,
+            ]
+        );
+        assert!(sleeps.is_empty());
+        assert!(recorder.warnings.is_empty());
+        assert!(sync.requests().is_empty());
+        assert_eq!(ping.requests().len(), 1);
+    }
+
+    #[test]
+    fn status_2_empty_folders_loop_sleeps_instead_of_busy_looping() {
+        let db = TempDb::new("changes-empty-loop");
+        let store = Store::open(&db.path).unwrap();
+        seed_folders(&store, &[("1", "收件箱", 2)], &[]);
+        let ping = MockTransport::new(vec![ok(ping_changes(&[])), ok(ping_changes(&[]))]);
+        let sync = MockTransport::new(vec![]);
+        let mut opts = options(&[], false, false);
+        opts.max_rounds = Some(2);
+        let (result, sleeps) = run_runner_recording_sleep(&store, &ping, &sync, &opts);
+        let recorder = result.expect("run loop");
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(EMPTY_CHANGES_BACKOFF_SECS),
+                Duration::from_secs(EMPTY_CHANGES_BACKOFF_SECS),
+            ]
+        );
+        assert_eq!(EMPTY_CHANGES_BACKOFF_SECS, 1);
+        assert_eq!(recorder.events.len(), 1);
+        assert!(matches!(recorder.events[0], WatchEvent::Started { .. }));
+        assert!(recorder.warnings.is_empty());
+        assert!(sync.requests().is_empty());
+        assert_eq!(ping.requests().len(), 2);
+    }
+
+    #[test]
+    fn status_2_unwatched_only_loop_backs_off_and_warns_once() {
+        let db = TempDb::new("changes-unwatched-loop");
+        let store = Store::open(&db.path).unwrap();
+        seed_folders(&store, &[("1", "收件箱", 2)], &[]);
+        let ping = MockTransport::new(vec![ok(ping_changes(&["999"])), ok(ping_changes(&["999"]))]);
+        let sync = MockTransport::new(vec![]);
+        let mut opts = options(&[], false, false);
+        opts.max_rounds = Some(2);
+        let (result, sleeps) = run_runner_recording_sleep(&store, &ping, &sync, &opts);
+        let recorder = result.expect("run loop");
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(EMPTY_CHANGES_BACKOFF_SECS),
+                Duration::from_secs(EMPTY_CHANGES_BACKOFF_SECS),
+            ]
+        );
+        // 同一未监听 id 不刷屏：两轮只有一条 warning。
+        assert_eq!(recorder.warnings.len(), 1, "{:?}", recorder.warnings);
+        assert!(recorder.warnings[0].contains("999"));
+        assert_eq!(recorder.events.len(), 1);
+        assert!(matches!(recorder.events[0], WatchEvent::Started { .. }));
+        assert!(sync.requests().is_empty());
+        assert_eq!(ping.requests().len(), 2);
+    }
+
+    #[test]
+    fn status_2_multiple_watched_folders_sync_each_and_emit_events() {
+        let db = TempDb::new("multi-changes");
+        let store = Store::open(&db.path).unwrap();
+        let account_id = seed_folders(
+            &store,
+            &[("1", "收件箱", 2), ("3", "已发送", 5)],
+            &[("1", "10"), ("3", "20")],
+        );
+        let ping = MockTransport::new(vec![ok(ping_changes(&["3", "1"]))]);
+        let sync = MockTransport::new(vec![
+            ok(foldersync_response(&[
+                ("1", "收件箱", 2),
+                ("3", "已发送", 5),
+            ])),
+            ok(sync_response("3", "21", vec![add_node("3:a", "sent")])),
+            ok(foldersync_response(&[
+                ("1", "收件箱", 2),
+                ("3", "已发送", 5),
+            ])),
+            ok(sync_response("1", "11", vec![add_node("1:a", "inbox")])),
+        ]);
+        let recorder =
+            run_runner(&store, &ping, &sync, &options(&["1", "3"], false, true)).expect("run");
+        let sync_requests = sync.requests();
+        let commands: Vec<&str> = sync_requests
+            .iter()
+            .map(|(cmd, _, _)| cmd.as_str())
+            .collect();
+        assert_eq!(commands, vec!["FolderSync", "Sync", "FolderSync", "Sync"]);
+        let collections: Vec<String> = sync_requests
+            .iter()
+            .filter(|(cmd, _, _)| cmd == "Sync")
+            .map(|(_, body, _)| request_collection_id(body))
+            .collect();
+        assert_eq!(collections, vec!["3".to_string(), "1".to_string()]);
+        let keys: Vec<String> = sync_requests
+            .iter()
+            .filter(|(cmd, _, _)| cmd == "Sync")
+            .map(|(_, body, _)| request_sync_key(body))
+            .collect();
+        assert_eq!(keys, vec!["20".to_string(), "10".to_string()]);
+        let sync_events: Vec<(String, FolderSyncSummary)> = recorder
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                WatchEvent::Sync {
+                    folder_server_id,
+                    summary,
+                } => Some((folder_server_id.clone(), summary.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sync_events.len(), 2);
+        assert_eq!(sync_events[0].0, "3");
+        assert_eq!(sync_events[0].1.server_id, "3");
+        assert_eq!(sync_events[0].1.adds, 1);
+        assert_eq!(sync_events[0].1.final_sync_key.as_deref(), Some("21"));
+        assert_eq!(sync_events[1].0, "1");
+        assert_eq!(sync_events[1].1.server_id, "1");
+        assert_eq!(sync_events[1].1.adds, 1);
+        assert_eq!(sync_events[1].1.final_sync_key.as_deref(), Some("11"));
+        assert!(!recorder.events.contains(&WatchEvent::NoChanges));
+        let folder1 = store.folder_by_server_id(account_id, "1").unwrap().unwrap();
+        let folder3 = store.folder_by_server_id(account_id, "3").unwrap().unwrap();
+        assert_eq!(
+            store.get_sync_key(folder1.id).unwrap().as_deref(),
+            Some("11")
+        );
+        assert_eq!(
+            store.get_sync_key(folder3.id).unwrap().as_deref(),
+            Some("21")
+        );
     }
 
     #[test]
@@ -941,6 +1170,21 @@ mod tests {
         assert!(ping.requests().is_empty());
         assert!(sync.requests().is_empty());
     }
+    #[test]
+    fn default_inbox_with_empty_folder_table_suggests_sync() {
+        let db = TempDb::new("empty-folders");
+        let store = Store::open(&db.path).unwrap();
+        seed_folders(&store, &[], &[]);
+        let ping = MockTransport::new(vec![]);
+        let sync = MockTransport::new(vec![]);
+        let err = run_runner(&store, &ping, &sync, &options(&[], false, true)).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("no mail folders"), "{message}");
+        assert!(message.contains("eas-cli sync"), "{message}");
+        assert!(ping.requests().is_empty());
+        assert!(sync.requests().is_empty());
+    }
 
     #[test]
     fn unknown_folder_fails_before_network() {
@@ -1035,6 +1279,7 @@ mod tests {
             account: &account,
             options: &opts,
             base_sync: &base_sync,
+            resolved_targets: None,
         };
         let mut recorder = Recorder::default();
         let mut sleeps: Vec<Duration> = Vec::new();
@@ -1072,6 +1317,7 @@ mod tests {
             account: &account,
             options: &opts,
             base_sync: &base_sync,
+            resolved_targets: None,
         };
         let mut recorder = Recorder::default();
         let mut sleeps: Vec<Duration> = Vec::new();
