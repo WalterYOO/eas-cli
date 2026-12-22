@@ -1,6 +1,7 @@
 //! 附件列表与下载（DESIGN.md §4.3 ItemOperations Fetch / §5.1 attachment / §6 CLI）。
 //!
-//! - 列表复用 [`resolve_message`] 的解析规则；
+//! - 列表与下载接收已解析的完整消息身份（账号 + 文件夹 + 本地 id + ServerId），
+//!   在 service 层精确复查，不按全局前缀重查；
 //! - 下载按 `FileReference` 发起 ItemOperations Fetch（幂等），base64 解码后落盘；
 //! - 默认落盘目录：`{attachments_dir}/{safe_server_id_dir(message.server_id)}/{safe_display_name}`，
 //!   文件名/目录名经过严格 sanitize，路径不逃逸 attachments 目录；
@@ -8,18 +9,20 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
 use crate::eas::item_ops;
 use crate::eas::transport::CommandTransport;
 use crate::error::{Error, Result};
-use crate::service::read::resolve_message;
-use crate::store::{Store, StoredAttachment, StoredMessage};
+use crate::service::read::require_message_exact;
+use crate::store::{MessageIdentity, Store, StoredAttachment, StoredMessage};
 
 /// sanitize 后为空/非法时的兜底文件名。
 pub const FALLBACK_FILE_NAME: &str = "attachment";
@@ -162,9 +165,9 @@ pub struct AttachmentList {
     pub attachments: Vec<StoredAttachment>,
 }
 
-/// 列出消息的附件（`<id>` 解析规则同 `read`）。
-pub fn list_attachments(store: &Store, message_ref: &str) -> Result<AttachmentList> {
-    let message = resolve_message(store, message_ref)?;
+/// 列出消息的附件（仅匹配已解析的完整消息身份）。
+pub fn list_attachments(store: &Store, expected: &MessageIdentity) -> Result<AttachmentList> {
+    let message = require_message_exact(store, expected)?;
     let attachments = message.attachments.clone();
     Ok(AttachmentList {
         message,
@@ -230,7 +233,7 @@ pub fn resolve_attachment(message: &StoredMessage, attach_ref: &str) -> Result<S
         .collect();
     match matches.len() {
         0 => Err(Error::Config(format!(
-            "attachment not found in message {}: {query}; run `eas-cli attachments {}` to list available attachments",
+            "attachment not found in message {}: {query}; run `eas-cli attachments --id {}` to list available attachments",
             message.id, message.id
         ))),
         1 => Ok(matches[0].clone()),
@@ -265,28 +268,84 @@ fn ambiguous_attachment_error(
 
 /// 通过 ItemOperations Fetch 下载附件并落盘，更新 DB `attachment.local_path`。
 ///
+/// - 仅接受已解析的完整消息身份，并在 Fetch 前后与 DB 写入时精确校验（id 复用/
+///   跨账号变化时明确失败，不访问另一账号数据）；
 /// - `out_path` 为 `Some` 时写到用户指定路径（空/根/含 `..`/非 UTF-8 路径在 Fetch 前拒绝；
 ///   父目录不存在会自动创建）；
 /// - 否则写到 `attachments_dir/<safe_server_id_dir(server_id)>/<sanitize_file_name(display_name)>`；
 ///   `attachments_dir` 与该子目录必须是真实目录（symlink/文件会被拒绝）；
 /// - Fetch/解析失败时不写文件、不更新 DB；
-/// - DB 更新失败（含附件行不存在返回 `false`）时：若目标文件是本次新建的则清理；
-///   若目标路径在下载前已存在则保留文件并在错误信息中报告路径；
+/// - 同一目标文件的默认路径选择、覆盖/回滚按父目录串行化（Unix 下为进程内互斥 +
+///   父目录 `flock`，可同机跨进程；非 Unix 下仅进程内互斥，不提供跨进程保证），
+///   备份在锁内原子创建；DB 更新失败时仅在当前文件仍是本次写入内容时恢复旧内容，若当前文件
+///   已被其它写入改变则保留不覆盖，备份缺失时也绝不先删除当前文件；
 /// - 响应字节数与 `attachment.size` 不一致返回 `size_mismatch=true` 与 warning；
 ///   空 Data 且 `size` 未知也返回 warning（不静默当正常 0 字节）。
 pub fn download_attachment(
     transport: &dyn CommandTransport,
     store: &Store,
-    message_ref: &str,
+    expected: &MessageIdentity,
     attach_ref: &str,
     out_path: Option<&Path>,
     attachments_dir: &Path,
 ) -> Result<DownloadOutcome> {
-    let message = resolve_message(store, message_ref)?;
+    download_attachment_impl(
+        transport,
+        store,
+        expected,
+        attach_ref,
+        out_path,
+        attachments_dir,
+        || {},
+    )
+}
+
+fn download_attachment_impl<F: FnOnce()>(
+    transport: &dyn CommandTransport,
+    store: &Store,
+    expected: &MessageIdentity,
+    attach_ref: &str,
+    out_path: Option<&Path>,
+    attachments_dir: &Path,
+    after_write: F,
+) -> Result<DownloadOutcome> {
+    let message = require_message_exact(store, expected)?;
     let attachment = resolve_attachment(&message, attach_ref)?;
 
     // 路径与参数校验提前到网络请求之前（非法 -o / 非 UTF-8 / 危险目录不触发 Fetch）。
-    let target = choose_target_path(&message, &attachment, out_path, attachments_dir)?;
+    // 默认输出目录此时只做只读校验、不创建目录；真正的目标文件名在获取锁并读取
+    // 最新消息快照后再选择，避免并发下载同一 display_name 互相覆盖。
+    if let Some(path) = out_path {
+        validate_output_path(path)?;
+    } else {
+        validate_default_target_parent(&message, attachments_dir)?;
+    }
+
+    let request = item_ops::build_fetch_attachment_request(&attachment.file_reference)?;
+    let response = transport.post("ItemOperations", &request, true)?;
+    let bytes = item_ops::parse_fetch_attachment_response(&response)?;
+
+    // Fetch 期间消息/附件可能已被删除或 id 被复用；创建目录/加锁前先按完整身份复查。
+    let refreshed = require_message_exact(store, expected)?;
+    let attachment = require_current_attachment(&refreshed, &attachment, expected)?;
+
+    let lock_dir = if let Some(path) = out_path {
+        prepare_target_parent(path, true, attachments_dir)?;
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        prepare_default_target_parent(&refreshed, attachments_dir)?;
+        attachments_dir.join(safe_server_id_dir(&refreshed.server_id))
+    };
+    let _lock = acquire_download_lock(&lock_dir)?;
+
+    // 持锁后基于最新精确身份快照重新解析附件并选择目标路径；锁覆盖
+    // “选择路径 → 备份/写入 → 更新 DB/回滚”全流程。
+    let fresh_message = require_message_exact(store, expected)?;
+    let attachment = require_current_attachment(&fresh_message, &attachment, expected)?;
+    let target = choose_target_path(&fresh_message, &attachment, out_path, attachments_dir)?;
     let path_string = target.to_str().map(str::to_string).ok_or_else(|| {
         Error::Config(format!(
             "output path is not valid UTF-8: {}",
@@ -294,22 +353,57 @@ pub fn download_attachment(
         ))
     })?;
 
-    let request = item_ops::build_fetch_attachment_request(&attachment.file_reference)?;
-    let response = transport.post("ItemOperations", &request, true)?;
-    let bytes = item_ops::parse_fetch_attachment_response(&response)?;
-
-    prepare_target_parent(&target, out_path.is_some(), attachments_dir)?;
     let target_existed = path_entry_exists(&target)?;
-    write_atomic(&target, &bytes)?;
-    match store.update_attachment_local_path(attachment.id, &path_string) {
-        Ok(true) => {}
+    let backup = if target_existed {
+        Some(back_up_existing_target(&target)?)
+    } else {
+        None
+    };
+
+    if let Err(write_err) = write_atomic(&target, &bytes) {
+        if let Some(backup) = &backup {
+            return match restore_existing_target(&target, backup, &bytes) {
+                Ok(()) => Err(write_err),
+                Err(restore_msg) => Err(Error::Io(std::io::Error::other(format!(
+                    "{write_err}; additionally failed to restore previous file: {restore_msg}"
+                )))),
+            };
+        }
+        return Err(write_err);
+    }
+
+    after_write();
+
+    match store.update_attachment_local_path(
+        expected,
+        attachment.id,
+        &attachment.file_reference,
+        &path_string,
+    ) {
+        Ok(true) => {
+            if let Some(backup) = &backup {
+                if let Err(err) = fs::remove_file(backup) {
+                    return Err(Error::Io(std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "recorded local_path for attachment {} and wrote {}, \
+                             but failed to remove backup file {}: {err}",
+                            attachment.id,
+                            target.display(),
+                            backup.display()
+                        ),
+                    )));
+                }
+            }
+        }
         Ok(false) => {
             return Err(local_path_update_error(
                 attachment.id,
                 &target,
                 &path_string,
-                target_existed,
-                "attachment row not found",
+                backup.as_deref(),
+                &bytes,
+                "attachment row not found or message identity changed",
             ));
         }
         Err(err) => {
@@ -317,7 +411,8 @@ pub fn download_attachment(
                 attachment.id,
                 &target,
                 &path_string,
-                target_existed,
+                backup.as_deref(),
+                &bytes,
                 &err.to_string(),
             ));
         }
@@ -327,8 +422,8 @@ pub fn download_attachment(
     stored.local_path = Some(path_string.clone());
 
     let bytes_len = bytes.len();
-    let expected = attachment.size;
-    let size_mismatch = expected.is_some_and(|size| u64::from(size) != bytes_len as u64);
+    let expected_size = attachment.size;
+    let size_mismatch = expected_size.is_some_and(|size| u64::from(size) != bytes_len as u64);
     let label = attachment
         .display_name
         .as_deref()
@@ -339,10 +434,10 @@ pub fn download_attachment(
             "attachment {} ({}) size mismatch: Sync metadata says {} bytes, fetched {} bytes",
             attachment.id,
             label,
-            expected.unwrap_or_default(),
+            expected_size.unwrap_or_default(),
             bytes_len
         ))
-    } else if bytes_len == 0 && expected.is_none() {
+    } else if bytes_len == 0 && expected_size.is_none() {
         Some(format!(
             "attachment {} ({}) response Data is empty (0 bytes) and Sync metadata has no size; saved empty file",
             attachment.id, label
@@ -360,38 +455,325 @@ pub fn download_attachment(
     })
 }
 
-/// DB `local_path` 更新失败后的错误构造与清理策略。
+static DOWNLOAD_MUTEX: Mutex<()> = Mutex::new(());
+
+/// 同一目标目录内覆盖/回滚与默认文件名选择的串行化锁。
 ///
-/// 本次新建的文件直接删除，避免留下未被 DB 追踪的孤儿文件；若目标在下载前已存在，
-/// 无法恢复旧内容，保留已写入文件并在错误里明确报告路径。
+/// Unix：进程内全局互斥 + 对目标父目录 `flock`，可在同一主机跨进程串行化。
+/// 非 Unix：仅进程内全局互斥（没有跨进程文件锁）；同时备份/回滚流程存在跨进程窗口，
+/// 不能依赖本锁防止其它进程并发修改同一路径。
+struct DownloadLock {
+    _process_guard: MutexGuard<'static, ()>,
+    #[cfg(unix)]
+    _dir_file: File,
+}
+
+#[cfg(unix)]
+impl Drop for DownloadLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self._dir_file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn acquire_download_lock(dir: &Path) -> Result<DownloadLock> {
+    let process_guard = DOWNLOAD_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let dir_file = File::open(dir).map_err(|err| {
+            io_with_context(
+                format!("failed to open directory {} for locking", dir.display()),
+                err,
+            )
+        })?;
+        loop {
+            let result = unsafe { libc::flock(dir_file.as_raw_fd(), libc::LOCK_EX) };
+            if result == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(io_with_context(
+                format!("failed to lock directory {}", dir.display()),
+                err,
+            ));
+        }
+        Ok(DownloadLock {
+            _process_guard: process_guard,
+            _dir_file: dir_file,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(DownloadLock {
+            _process_guard: process_guard,
+        })
+    }
+}
+
+fn require_current_attachment(
+    message: &StoredMessage,
+    attachment: &StoredAttachment,
+    expected: &MessageIdentity,
+) -> Result<StoredAttachment> {
+    message
+        .attachments
+        .iter()
+        .find(|candidate| {
+            candidate.id == attachment.id && candidate.file_reference == attachment.file_reference
+        })
+        .cloned()
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "attachment {} is no longer available in message {}; run `eas-cli sync` and retry",
+                attachment.id, expected.message_id
+            ))
+        })
+}
+
+/// DB `local_path` 更新失败后的错误构造与清理/还原策略。
+///
+/// 本次新建的文件仅在内容仍是本次写入时删除；若目标在下载前已存在，仅在当前文件
+/// 仍是本次写入内容时恢复备份，否则保留当前文件与备份；备份缺失时绝不先删除当前文件。
 fn local_path_update_error(
     attachment_id: i64,
     target: &Path,
     path_string: &str,
-    target_existed: bool,
+    backup: Option<&Path>,
+    written_bytes: &[u8],
     reason: &str,
 ) -> Error {
-    if target_existed {
-        Error::Db(format!(
-            "failed to record local_path for attachment {attachment_id}: {reason}; \
-             downloaded file remains at {path_string} (target existed before download)"
-        ))
-    } else {
-        match fs::remove_file(target) {
+    if let Some(backup) = backup {
+        return match restore_existing_target(target, backup, written_bytes) {
             Ok(()) => Error::Db(format!(
                 "failed to record local_path for attachment {attachment_id}: {reason}; \
-                 removed written file {path_string}"
+                 restored previous file at {path_string}"
             )),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Error::Db(format!(
+            Err(restore_msg) => Error::Db(format!(
                 "failed to record local_path for attachment {attachment_id}: {reason}; \
-                 written file {path_string} was already removed"
+                 failed to restore previous file at {path_string}: {restore_msg}"
             )),
-            Err(err) => Error::Db(format!(
-                "failed to record local_path for attachment {attachment_id}: {reason}; \
-                 failed to remove written file {path_string}: {err}"
-            )),
+        };
+    }
+    match remove_written_target_if_unchanged(target, written_bytes) {
+        Ok(()) => Error::Db(format!(
+            "failed to record local_path for attachment {attachment_id}: {reason}; \
+             removed written file {path_string}"
+        )),
+        Err(RemoveWrittenError::AlreadyMissing) => Error::Db(format!(
+            "failed to record local_path for attachment {attachment_id}: {reason}; \
+             written file {path_string} was already removed"
+        )),
+        Err(RemoveWrittenError::Other(message)) => Error::Db(format!(
+            "failed to record local_path for attachment {attachment_id}: {reason}; \
+             failed to remove written file {path_string}: {message}"
+        )),
+    }
+}
+
+enum RemoveWrittenError {
+    AlreadyMissing,
+    Other(String),
+}
+
+fn remove_written_target_if_unchanged(
+    target: &Path,
+    written_bytes: &[u8],
+) -> std::result::Result<(), RemoveWrittenError> {
+    match fs::read(target) {
+        Ok(current) if current == written_bytes => match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Err(RemoveWrittenError::AlreadyMissing)
+            }
+            Err(err) => Err(RemoveWrittenError::Other(err.to_string())),
+        },
+        Ok(_) => Err(RemoveWrittenError::Other(format!(
+            "file {} was changed by another writer; kept it",
+            target.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(RemoveWrittenError::AlreadyMissing)
+        }
+        Err(err) => Err(RemoveWrittenError::Other(format!(
+            "failed to verify written file {}: {err}",
+            target.display()
+        ))),
+    }
+}
+
+/// 在目标同目录原子创建唯一备份占位并改名已有目标文件，返回备份路径。
+///
+/// 调用方须持有对应的 [`DownloadLock`]。Unix 下该锁通过父目录 `flock` 跨进程生效；
+/// 非 Unix 下只有进程内互斥，备份/写入/回滚期间存在跨进程竞争窗口。
+fn back_up_existing_target(target: &Path) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(target).map_err(|err| {
+        io_with_context(format!("failed to inspect path {}", target.display()), err)
+    })?;
+    if meta.file_type().is_dir() {
+        return Err(Error::Io(std::io::Error::other(format!(
+            "failed to write attachment to {}: target is a directory",
+            target.display()
+        ))));
+    }
+    let backup = claim_unique_backup_path(target)?;
+    #[cfg(unix)]
+    let rename_result = fs::rename(target, &backup);
+    #[cfg(not(unix))]
+    let rename_result = {
+        // 非 Unix：无跨进程目录锁，仅依赖进程内 DownloadLock；此替换步骤存在跨进程窗口。
+        let _ = fs::remove_file(&backup);
+        fs::rename(target, &backup)
+    };
+    if let Err(err) = rename_result {
+        let _ = fs::remove_file(&backup);
+        return Err(io_with_context(
+            format!(
+                "failed to back up existing file {} before overwriting",
+                target.display()
+            ),
+            err,
+        ));
+    }
+    Ok(backup)
+}
+
+/// 用 `create_new` 占位保证备份路径唯一（pid + 时间 + 计数器），避免先检测再 rename 竞争。
+fn claim_unique_backup_path(target: &Path) -> Result<PathBuf> {
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| Error::Config(format!("invalid output path: {}", target.display())))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..100 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut backup_name = OsString::from(".");
+        backup_name.push(file_name);
+        backup_name.push(format!(".bak-{}-{}-{}", std::process::id(), nanos, counter));
+        let candidate = target.with_file_name(backup_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(io_with_context(
+                    format!("failed to reserve backup path for {}", target.display()),
+                    err,
+                ))
+            }
         }
     }
+    Err(Error::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("failed to allocate a backup path for {}", target.display()),
+    )))
+}
+
+/// 校验当前目标仍是本次写入的内容后，用备份原子替换恢复旧文件。
+///
+/// 备份缺失时绝不先删除当前目标；当前内容被其它写入改变时保留当前文件与备份并报错。
+/// Unix 下由父目录 `flock` 串行化同机跨进程操作；非 Unix 下只有进程内互斥，
+/// 备份与恢复步骤存在跨进程窗口。
+fn restore_existing_target(
+    target: &Path,
+    backup: &Path,
+    written_bytes: &[u8],
+) -> std::result::Result<(), String> {
+    match fs::symlink_metadata(backup) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "backup file {} is missing; keeping current file at {} unchanged",
+                backup.display(),
+                target.display()
+            ))
+        }
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect backup {}: {err}; keeping current file at {} unchanged",
+                backup.display(),
+                target.display()
+            ))
+        }
+    }
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                return Err(format!(
+                    "current path {} is a directory; keeping it and backup {}",
+                    target.display(),
+                    backup.display()
+                ));
+            }
+            match fs::read(target) {
+                Ok(current) if current == written_bytes => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "current file {} was changed by another writer; kept it and backup {}",
+                        target.display(),
+                        backup.display()
+                    ))
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed to verify current file {}: {err}; kept it and backup {}",
+                        target.display(),
+                        backup.display()
+                    ))
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                // 非 Unix：无跨进程目录锁；删除当前目标与 rename 备份之间仅进程内互斥，
+                // 存在跨进程回滚窗口。
+                if let Err(err) = fs::remove_file(target) {
+                    return Err(format!(
+                        "failed to remove written file {}: {err}; previous file remains at {}",
+                        target.display(),
+                        backup.display()
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect current file {}: {err}; backup remains at {}",
+                target.display(),
+                backup.display()
+            ))
+        }
+    }
+    fs::rename(backup, target).map_err(|err| {
+        format!(
+            "failed to move backup {} back to {}: {err}",
+            backup.display(),
+            target.display()
+        )
+    })
+}
+
+fn validate_default_target_parent(message: &StoredMessage, attachments_dir: &Path) -> Result<()> {
+    validate_existing_real_directory(attachments_dir)?;
+    let dir = attachments_dir.join(safe_server_id_dir(&message.server_id));
+    validate_existing_real_directory(&dir)?;
+    Ok(())
 }
 
 fn choose_target_path(
@@ -405,9 +787,8 @@ fn choose_target_path(
         return Ok(path.to_path_buf());
     }
 
-    validate_existing_real_directory(attachments_dir)?;
+    validate_default_target_parent(message, attachments_dir)?;
     let dir = attachments_dir.join(safe_server_id_dir(&message.server_id));
-    validate_existing_real_directory(&dir)?;
 
     let display = attachment.display_name.as_deref().unwrap_or("");
     let base = sanitize_file_name(display);
@@ -479,6 +860,12 @@ fn prepare_target_parent(
     if let Some(parent) = target.parent() {
         ensure_real_directory(parent)?;
     }
+    Ok(())
+}
+
+fn prepare_default_target_parent(message: &StoredMessage, attachments_dir: &Path) -> Result<()> {
+    ensure_real_directory(attachments_dir)?;
+    ensure_real_directory(&attachments_dir.join(safe_server_id_dir(&message.server_id)))?;
     Ok(())
 }
 
@@ -691,13 +1078,15 @@ fn io_with_context(context: String, err: std::io::Error) -> Error {
 mod tests {
     use super::*;
     use crate::eas::models::Folder;
+    use crate::service::read::resolve_message;
     use crate::store::NewAttachment;
     use crate::store::NewMessage;
     use crate::wbxml::{encode, tokens, WbxmlNode};
     use base64::Engine;
     use std::cell::RefCell;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -876,6 +1265,90 @@ mod tests {
             .unwrap()
     }
 
+    fn identity_for_message(store: &Store, message_id: i64) -> MessageIdentity {
+        let message = store.get_message(message_id).unwrap().unwrap();
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        MessageIdentity::new(folder.account_id, &message)
+    }
+
+    fn identity_for_ref(store: &Store, message_ref: &str) -> MessageIdentity {
+        let message = resolve_message(store, message_ref).unwrap();
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        MessageIdentity::new(folder.account_id, &message)
+    }
+
+    fn setup_second_inbox(store: &Store) -> (i64, i64) {
+        let account_id = store
+            .upsert_account(
+                "bob@example.com",
+                "mail.example.com",
+                "eascli-87654321",
+                "eascli",
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        (account_id, folders[0].id)
+    }
+
+    fn sensitive_replacement(server_id: &str, file_reference: &str) -> NewMessage {
+        NewMessage {
+            server_id: server_id.to_string(),
+            subject: Some("Sensitive B".to_string()),
+            has_attachments: true,
+            attachments: vec![new_attachment(Some("same.bin"), file_reference, Some(3))],
+            ..NewMessage::default()
+        }
+    }
+
+    struct MutatingTransport<'a> {
+        store: &'a Store,
+        reply: Vec<u8>,
+        after_post: Box<dyn Fn(&Store)>,
+        posts: RefCell<usize>,
+    }
+
+    impl CommandTransport for MutatingTransport<'_> {
+        fn post(&self, _cmd: &str, _body: &[u8], _idempotent: bool) -> Result<Vec<u8>> {
+            *self.posts.borrow_mut() += 1;
+            (self.after_post)(self.store);
+            Ok(self.reply.clone())
+        }
+    }
+
+    struct SignalTransport {
+        reply: Vec<u8>,
+        fetched: Arc<AtomicBool>,
+    }
+
+    impl CommandTransport for SignalTransport {
+        fn post(&self, _cmd: &str, _body: &[u8], _idempotent: bool) -> Result<Vec<u8>> {
+            self.fetched.store(true, Ordering::SeqCst);
+            Ok(self.reply.clone())
+        }
+    }
+
+    struct BarrierTransport {
+        reply: Vec<u8>,
+        barrier: Arc<Barrier>,
+    }
+
+    impl CommandTransport for BarrierTransport {
+        fn post(&self, _cmd: &str, _body: &[u8], _idempotent: bool) -> Result<Vec<u8>> {
+            self.barrier.wait();
+            Ok(self.reply.clone())
+        }
+    }
+
     fn create_dir_link(link: &Path, target: &Path) {
         #[cfg(unix)]
         {
@@ -1003,7 +1476,7 @@ mod tests {
             ],
             "1:msg1",
         );
-        let list = list_attachments(&store, "1:msg1").unwrap();
+        let list = list_attachments(&store, &identity_for_ref(&store, "1:msg1")).unwrap();
         assert_eq!(list.message.id, message_id);
         assert_eq!(list.attachments.len(), 2);
         assert_eq!(
@@ -1019,11 +1492,20 @@ mod tests {
             Some("smime.p7s")
         );
 
-        let by_local = list_attachments(&store, &message_id.to_string()).unwrap();
+        let by_local = list_attachments(&store, &identity_for_message(&store, message_id)).unwrap();
         assert_eq!(by_local.message.id, message_id);
-        let by_prefix = list_attachments(&store, "1:msg").unwrap();
+        let by_prefix = list_attachments(&store, &identity_for_ref(&store, "1:msg1")).unwrap();
         assert_eq!(by_prefix.attachments.len(), 2);
-        assert!(list_attachments(&store, "missing").is_err());
+        assert!(list_attachments(
+            &store,
+            &MessageIdentity {
+                account_id: 1,
+                folder_id: 1,
+                message_id: 999_999,
+                server_id: "missing".to_string()
+            }
+        )
+        .is_err());
     }
 
     #[test]
@@ -1046,7 +1528,7 @@ mod tests {
         let outcome = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             &first.id.to_string(),
             None,
             &attachments_dir,
@@ -1083,7 +1565,7 @@ mod tests {
         let outcome2 = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:2",
             None,
             &attachments_dir,
@@ -1115,7 +1597,7 @@ mod tests {
         let outcome = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             &stored_attachment(&store, message_id, 1).id.to_string(),
             Some(&out_path),
             &root.attachments_dir(),
@@ -1151,7 +1633,7 @@ mod tests {
         let first = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1160,7 +1642,7 @@ mod tests {
         let second = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:2",
             None,
             &attachments_dir,
@@ -1205,7 +1687,7 @@ mod tests {
         let first = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1219,7 +1701,7 @@ mod tests {
         let again = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             &stored_attachment(&store, message_id, first.attachment.id)
                 .id
                 .to_string(),
@@ -1230,6 +1712,11 @@ mod tests {
         assert_eq!(again.path, first.path);
         assert_eq!(fs::read(dir.join("a-2.txt")).unwrap(), b"new");
         assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"keep");
+        let leftovers: Vec<String> = dir_entries(&dir)
+            .into_iter()
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
     }
 
     #[test]
@@ -1251,7 +1738,7 @@ mod tests {
         let first = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1269,7 +1756,7 @@ mod tests {
         let second = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:2",
             None,
             &attachments_dir,
@@ -1296,7 +1783,7 @@ mod tests {
         let outcome = download_attachment(
             &transport,
             &store,
-            server_id,
+            &identity_for_ref(&store, server_id),
             "ref:1",
             None,
             &attachments_dir,
@@ -1350,7 +1837,7 @@ mod tests {
             let err = download_attachment(
                 &transport,
                 &store,
-                "1:msg1",
+                &identity_for_ref(&store, "1:msg1"),
                 "1:msg1:1",
                 None,
                 &attachments_dir,
@@ -1379,7 +1866,7 @@ mod tests {
         let outcome = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1413,7 +1900,7 @@ mod tests {
         let outcome = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1435,11 +1922,18 @@ mod tests {
             ],
             "1:msg1",
         );
-        let message = list_attachments(&store, "1:msg1").unwrap().message;
+        let message = list_attachments(&store, &identity_for_ref(&store, "1:msg1"))
+            .unwrap()
+            .message;
         let err = resolve_attachment(&message, "1:msg1:").unwrap_err();
         assert!(err.to_string().contains("ambiguous"));
         let err = resolve_attachment(&message, "nope").unwrap_err();
         assert!(err.to_string().contains("not found"));
+        assert!(
+            err.to_string()
+                .contains(&format!("eas-cli attachments --id {}", message.id)),
+            "{err}"
+        );
         let err = resolve_attachment(&message, "   ").unwrap_err();
         assert!(err.to_string().contains("must not be empty"));
         // 本地 id 不存在时回落到 file_reference 前缀。
@@ -1448,7 +1942,9 @@ mod tests {
 
         let (_root2, store2, _folder2, _message2) =
             setup_with_message("resolve-none", vec![], "1:noatt");
-        let no_att = list_attachments(&store2, "1:noatt").unwrap().message;
+        let no_att = list_attachments(&store2, &identity_for_ref(&store2, "1:noatt"))
+            .unwrap()
+            .message;
         let err = resolve_attachment(&no_att, "1").unwrap_err();
         assert!(err.to_string().contains("no attachments"));
     }
@@ -1487,7 +1983,7 @@ mod tests {
         let err = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1528,7 +2024,7 @@ mod tests {
         let err = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1552,7 +2048,7 @@ mod tests {
     }
 
     #[test]
-    fn download_db_update_failure_keeps_preexisting_output_and_reports_path() {
+    fn download_db_update_failure_restores_preexisting_output_and_removes_backup() {
         let (root, store, _folder_id, message_id) = setup_with_message(
             "db-fail-existing",
             vec![new_attachment(Some("a.txt"), "1:msg1:1", Some(3))],
@@ -1570,7 +2066,7 @@ mod tests {
         let err = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             Some(&out),
             &root.attachments_dir(),
@@ -1579,17 +2075,64 @@ mod tests {
         assert!(matches!(err, Error::Db(_)));
         let message = err.to_string();
         assert!(
-            message.contains("downloaded file remains at"),
+            message.contains("restored previous file at"),
             "message={message}"
         );
         assert!(message.contains("existing.bin"), "message={message}");
-        assert_eq!(fs::read(&out).unwrap(), b"new");
+        assert!(message.contains("forced-failure"), "message={message}");
+        assert_eq!(fs::read(&out).unwrap(), b"old");
         assert!(stored_attachment(&store, message_id, 1)
             .local_path
             .is_none());
         let leftovers: Vec<String> = dir_entries(root.path())
             .into_iter()
-            .filter(|name| name.contains(".tmp-"))
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
+    }
+
+    #[test]
+    fn download_db_update_missing_row_restores_preexisting_output() {
+        let (root, store, _folder_id, message_id) = setup_with_message(
+            "db-skip-existing",
+            vec![new_attachment(Some("a.txt"), "1:msg1:1", Some(3))],
+            "1:msg1",
+        );
+        install_trigger(
+            &root,
+            "CREATE TRIGGER skip_attachment_update BEFORE UPDATE ON attachment \
+             BEGIN SELECT RAISE(IGNORE); END;",
+        );
+        let out = root.path().join("existing.bin");
+        fs::write(&out, b"old").unwrap();
+        let transport = MockTransport::new(vec![MockReply::Ok(success_response(b"new"))]);
+
+        let err = download_attachment(
+            &transport,
+            &store,
+            &identity_for_ref(&store, "1:msg1"),
+            "1:msg1:1",
+            Some(&out),
+            &root.attachments_dir(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Db(_)));
+        let message = err.to_string();
+        assert!(
+            message.contains("attachment row not found"),
+            "message={message}"
+        );
+        assert!(
+            message.contains("restored previous file at"),
+            "message={message}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"old");
+        assert!(stored_attachment(&store, message_id, 1)
+            .local_path
+            .is_none());
+        let leftovers: Vec<String> = dir_entries(root.path())
+            .into_iter()
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
             .collect();
         assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
     }
@@ -1609,7 +2152,7 @@ mod tests {
         let err = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &root.attachments_dir(),
@@ -1644,7 +2187,7 @@ mod tests {
         let err = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1692,7 +2235,7 @@ mod tests {
             let err = download_attachment(
                 &transport,
                 &store,
-                "1:msg1",
+                &identity_for_ref(&store, "1:msg1"),
                 "1:msg1:1",
                 Some(&case),
                 &root.attachments_dir(),
@@ -1721,7 +2264,7 @@ mod tests {
         let outcome = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1760,7 +2303,7 @@ mod tests {
         let first = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:1",
             None,
             &attachments_dir,
@@ -1769,7 +2312,7 @@ mod tests {
         let second = download_attachment(
             &transport,
             &store,
-            "1:msg1",
+            &identity_for_ref(&store, "1:msg1"),
             "1:msg1:2",
             None,
             &attachments_dir,
@@ -1841,6 +2384,501 @@ mod tests {
         let leftovers: Vec<String> = dir_entries(dir)
             .into_iter()
             .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
+    }
+
+    #[test]
+    fn stale_identity_after_cross_account_reuse_fails_without_fetch_or_write() {
+        let (root, store, folder_id, id_a) = setup_with_message(
+            "stale-cross-account",
+            vec![new_attachment(Some("same.bin"), "1:abc:1", Some(3))],
+            "1:abc",
+        );
+        let expected_a = identity_for_message(&store, id_a);
+        let att_a_id = stored_attachment(&store, id_a, 1).id;
+
+        store
+            .apply_sync_page(
+                folder_id,
+                None,
+                &[],
+                &[],
+                &["1:abc".to_string()],
+                "2026-12-20T10:01:00.000Z",
+            )
+            .unwrap();
+        let (_account2, folder2) = setup_second_inbox(&store);
+        let id_b = store
+            .upsert_message(folder2, &sensitive_replacement("1:abc", "1:abc:1"))
+            .unwrap();
+        assert_eq!(id_b, id_a, "SQLite should reuse the deleted message id");
+        let b = store.get_message(id_b).unwrap().unwrap();
+        assert_eq!(b.attachments[0].id, att_a_id);
+
+        let err = list_attachments(&store, &expected_a).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(!err.to_string().contains("Sensitive B"), "{err}");
+        assert!(!err.to_string().contains("bob@example.com"), "{err}");
+
+        let out = root.path().join("out.bin");
+        let transport = MockTransport::new(vec![]);
+        let err = download_attachment(
+            &transport,
+            &store,
+            &expected_a,
+            "1:abc:1",
+            Some(&out),
+            &root.attachments_dir(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(!err.to_string().contains("Sensitive B"), "{err}");
+        assert!(transport.requests().is_empty());
+        assert!(!out.exists());
+        let leftovers: Vec<String> = dir_entries(root.path())
+            .into_iter()
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
+        assert_eq!(
+            store.get_message(id_b).unwrap().unwrap().attachments[0].local_path,
+            None
+        );
+
+        // 账号 2 自己解析出的身份可正常列出并下载。
+        let expected_b = identity_for_message(&store, id_b);
+        let listed = list_attachments(&store, &expected_b).unwrap();
+        assert_eq!(listed.attachments.len(), 1);
+        assert_eq!(listed.attachments[0].file_reference, "1:abc:1");
+        let transport = MockTransport::new(vec![MockReply::Ok(success_response(b"BBB"))]);
+        let outcome = download_attachment(
+            &transport,
+            &store,
+            &expected_b,
+            "1:abc:1",
+            Some(&out),
+            &root.attachments_dir(),
+        )
+        .unwrap();
+        assert_eq!(outcome.bytes, 3);
+        assert_eq!(fs::read(&out).unwrap(), b"BBB");
+        assert_eq!(
+            store.get_message(id_b).unwrap().unwrap().attachments[0]
+                .local_path
+                .as_deref(),
+            Some(out.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn download_rejects_identity_change_during_fetch_before_writing() {
+        let (root, store, folder_id, id_a) = setup_with_message(
+            "mutation-during-fetch",
+            vec![new_attachment(Some("same.bin"), "1:abc:1", Some(3))],
+            "1:abc",
+        );
+        let expected_a = identity_for_message(&store, id_a);
+        let (_account2, folder2) = setup_second_inbox(&store);
+        let out = root.path().join("out.bin");
+        let transport = MutatingTransport {
+            store: &store,
+            reply: success_response(b"AAA"),
+            after_post: Box::new(move |store: &Store| {
+                store
+                    .apply_sync_page(
+                        folder_id,
+                        None,
+                        &[],
+                        &[],
+                        &["1:abc".to_string()],
+                        "2026-12-20T10:01:00.000Z",
+                    )
+                    .unwrap();
+                store
+                    .apply_sync_page(
+                        folder2,
+                        Some("K-b"),
+                        &[sensitive_replacement("1:abc", "1:abc:1")],
+                        &[],
+                        &[],
+                        "2026-12-20T10:02:00.000Z",
+                    )
+                    .unwrap();
+            }),
+            posts: RefCell::new(0),
+        };
+
+        let err = download_attachment(
+            &transport,
+            &store,
+            &expected_a,
+            "1:abc:1",
+            Some(&out),
+            &root.attachments_dir(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(!err.to_string().contains("Sensitive B"), "{err}");
+        assert!(!err.to_string().contains("bob@example.com"), "{err}");
+        assert_eq!(*transport.posts.borrow(), 1);
+        assert!(!out.exists());
+        let leftovers: Vec<String> = dir_entries(root.path())
+            .into_iter()
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
+        let b = store.get_message(id_a).unwrap().unwrap();
+        assert_eq!(b.folder_id, folder2);
+        assert_eq!(b.subject.as_deref(), Some("Sensitive B"));
+        assert_eq!(b.attachments[0].local_path, None);
+    }
+
+    #[test]
+    fn concurrent_downloads_same_target_serialize_rollback_and_success() {
+        let (root, store, folder_id, id_a) = setup_with_message(
+            "concurrent-rollback",
+            vec![new_attachment(Some("same.bin"), "1:a:1", Some(3))],
+            "1:a",
+        );
+        let id_b = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "1:b".to_string(),
+                    subject: Some("B".to_string()),
+                    has_attachments: true,
+                    attachments: vec![new_attachment(Some("same.bin"), "1:b:1", Some(3))],
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        let identity_a = identity_for_message(&store, id_a);
+        let identity_b = identity_for_message(&store, id_b);
+        let out = root.path().join("out.bin");
+        fs::write(&out, b"old").unwrap();
+        install_trigger(
+            &root,
+            &format!(
+                "CREATE TRIGGER fail_first_attachment_update BEFORE UPDATE ON attachment \
+                 WHEN OLD.message_id = {id_a} \
+                 BEGIN SELECT RAISE(ABORT, 'forced-first-failure'); END;"
+            ),
+        );
+
+        let db_path = root.path().join("eas.db");
+        let store_a = Store::open(&db_path).unwrap();
+        let store_b = Store::open(&db_path).unwrap();
+        let attachments_dir = root.attachments_dir();
+        let barrier = Arc::new(Barrier::new(2));
+        let second_fetched = Arc::new(AtomicBool::new(false));
+        let second_done = Arc::new(AtomicBool::new(false));
+
+        let barrier_first = Arc::clone(&barrier);
+        let fetched_first = Arc::clone(&second_fetched);
+        let done_first = Arc::clone(&second_done);
+        let out_first = out.clone();
+        let dir_first = attachments_dir.clone();
+        let first = std::thread::spawn(move || {
+            let transport = MockTransport::new(vec![MockReply::Ok(success_response(b"AAA"))]);
+            let hook = move || {
+                barrier_first.wait();
+                let started = std::time::Instant::now();
+                while !fetched_first.load(Ordering::SeqCst) {
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(5),
+                        "second download did not fetch in time"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                assert!(
+                    !done_first.load(Ordering::SeqCst),
+                    "second download must wait for the target lock"
+                );
+            };
+            download_attachment_impl(
+                &transport,
+                &store_a,
+                &identity_a,
+                "1:a:1",
+                Some(&out_first),
+                &dir_first,
+                hook,
+            )
+        });
+
+        let barrier_second = Arc::clone(&barrier);
+        let fetched_second = Arc::clone(&second_fetched);
+        let done_second = Arc::clone(&second_done);
+        let out_second = out.clone();
+        let dir_second = attachments_dir.clone();
+        let second = std::thread::spawn(move || {
+            let transport = SignalTransport {
+                reply: success_response(b"BBB"),
+                fetched: fetched_second,
+            };
+            barrier_second.wait();
+            let result = download_attachment(
+                &transport,
+                &store_b,
+                &identity_b,
+                "1:b:1",
+                Some(&out_second),
+                &dir_second,
+            );
+            done_second.store(true, Ordering::SeqCst);
+            result
+        });
+
+        let first_result = first.join().expect("first thread panicked");
+        let second_result = second.join().expect("second thread panicked");
+        let first_err = first_result.unwrap_err();
+        assert!(matches!(first_err, Error::Db(_)), "{first_err:?}");
+        let first_msg = first_err.to_string();
+        assert!(
+            first_msg.contains("forced-first-failure"),
+            "message={first_msg}"
+        );
+        let second_outcome = second_result.expect("second download should succeed");
+        assert_eq!(second_outcome.bytes, 3);
+        assert_eq!(second_outcome.path, out.to_str().unwrap());
+        assert_eq!(fs::read(&out).unwrap(), b"BBB");
+
+        let verify = Store::open(&db_path).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"BBB");
+        assert_eq!(
+            verify.get_message(id_a).unwrap().unwrap().attachments[0].local_path,
+            None
+        );
+        assert_eq!(
+            verify.get_message(id_b).unwrap().unwrap().attachments[0]
+                .local_path
+                .as_deref(),
+            Some(out.to_str().unwrap())
+        );
+        let leftovers: Vec<String> = dir_entries(root.path())
+            .into_iter()
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
+    }
+
+    #[test]
+    fn concurrent_default_downloads_same_display_name_get_distinct_paths() {
+        let (root, store, _folder_id, message_id) = setup_with_message(
+            "concurrent-default-names",
+            vec![
+                new_attachment(Some("same.bin"), "1:msg1:1", Some(3)),
+                new_attachment(Some("same.bin"), "1:msg1:2", Some(3)),
+            ],
+            "1:msg1",
+        );
+        let identity = identity_for_message(&store, message_id);
+        let attachments_dir = root.attachments_dir();
+        let db_path = root.path().join("eas.db");
+        let barrier = Arc::new(Barrier::new(2));
+
+        let spawn_download = |attach_ref: &'static str, reply: &'static [u8]| {
+            let identity = identity.clone();
+            let attachments_dir = attachments_dir.clone();
+            let db_path = db_path.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let store = Store::open(&db_path).unwrap();
+                let transport = BarrierTransport {
+                    reply: success_response(reply),
+                    barrier,
+                };
+                download_attachment(
+                    &transport,
+                    &store,
+                    &identity,
+                    attach_ref,
+                    None,
+                    &attachments_dir,
+                )
+            })
+        };
+
+        let first = spawn_download("1:msg1:1", b"AAA");
+        let second = spawn_download("1:msg1:2", b"BBB");
+        let first = first.join().expect("first thread panicked").unwrap();
+        let second = second.join().expect("second thread panicked").unwrap();
+
+        assert_ne!(
+            first.path, second.path,
+            "same display name must not collide"
+        );
+        assert_eq!(first.attachment.file_reference, "1:msg1:1");
+        assert_eq!(second.attachment.file_reference, "1:msg1:2");
+        assert_eq!(fs::read(&first.path).unwrap(), b"AAA");
+        assert_eq!(fs::read(&second.path).unwrap(), b"BBB");
+        assert_eq!(
+            PathBuf::from(&first.path).parent(),
+            Some(attachments_dir.join("1_msg1").as_path())
+        );
+        assert_eq!(
+            PathBuf::from(&second.path).parent(),
+            Some(attachments_dir.join("1_msg1").as_path())
+        );
+
+        let verify = Store::open(&db_path).unwrap();
+        let stored = verify.get_message(message_id).unwrap().unwrap();
+        for outcome in [&first, &second] {
+            let row = stored
+                .attachments
+                .iter()
+                .find(|attachment| attachment.id == outcome.attachment.id)
+                .expect("attachment row");
+            assert_eq!(row.local_path.as_deref(), Some(outcome.path.as_str()));
+        }
+        assert_ne!(
+            stored.attachments[0].local_path,
+            stored.attachments[1].local_path
+        );
+        let dir = attachments_dir.join("1_msg1");
+        let leftovers: Vec<String> = dir_entries(&dir)
+            .into_iter()
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
+    }
+
+    #[test]
+    fn rollback_missing_backup_keeps_current_file_and_reports_error() {
+        let (root, store, _folder_id, message_id) = setup_with_message(
+            "backup-missing",
+            vec![new_attachment(Some("a.bin"), "1:msg1:1", Some(3))],
+            "1:msg1",
+        );
+        install_trigger(
+            &root,
+            "CREATE TRIGGER fail_attachment_update BEFORE UPDATE ON attachment \
+             BEGIN SELECT RAISE(ABORT, 'forced-failure'); END;",
+        );
+        let out = root.path().join("target.bin");
+        fs::write(&out, b"old").unwrap();
+        let parent = root.path().to_path_buf();
+        let after_write = move || {
+            let mut removed = 0;
+            for entry in fs::read_dir(&parent).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".target.bin.bak-") {
+                    fs::remove_file(entry.path()).unwrap();
+                    removed += 1;
+                }
+            }
+            assert_eq!(removed, 1, "expected exactly one backup file");
+        };
+        let transport = MockTransport::new(vec![MockReply::Ok(success_response(b"new"))]);
+        let err = download_attachment_impl(
+            &transport,
+            &store,
+            &identity_for_ref(&store, "1:msg1"),
+            "1:msg1:1",
+            Some(&out),
+            &root.attachments_dir(),
+            after_write,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Db(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("backup file"), "message={message}");
+        assert!(
+            message.contains("keeping current file"),
+            "message={message}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"new");
+        assert_eq!(stored_attachment(&store, message_id, 1).local_path, None);
+        let leftovers: Vec<String> = dir_entries(root.path())
+            .into_iter()
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
+    }
+
+    #[test]
+    fn rollback_does_not_overwrite_content_changed_by_another_writer() {
+        let (root, store, _folder_id, message_id) = setup_with_message(
+            "backup-changed-target",
+            vec![new_attachment(Some("a.bin"), "1:msg1:1", Some(3))],
+            "1:msg1",
+        );
+        install_trigger(
+            &root,
+            "CREATE TRIGGER fail_attachment_update BEFORE UPDATE ON attachment \
+             BEGIN SELECT RAISE(ABORT, 'forced-failure'); END;",
+        );
+        let out = root.path().join("target.bin");
+        fs::write(&out, b"old").unwrap();
+        let out_for_hook = out.clone();
+        let after_write = move || {
+            fs::write(&out_for_hook, b"OTHER").unwrap();
+        };
+        let transport = MockTransport::new(vec![MockReply::Ok(success_response(b"new"))]);
+        let err = download_attachment_impl(
+            &transport,
+            &store,
+            &identity_for_ref(&store, "1:msg1"),
+            "1:msg1:1",
+            Some(&out),
+            &root.attachments_dir(),
+            after_write,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Db(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains("changed by another writer"),
+            "message={message}"
+        );
+        assert!(message.contains("kept it and backup"), "message={message}");
+        assert_eq!(fs::read(&out).unwrap(), b"OTHER");
+        let backups: Vec<_> = dir_entries(root.path())
+            .into_iter()
+            .filter(|name| name.starts_with(".target.bin.bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "backups={backups:?}");
+        assert_eq!(fs::read(root.path().join(&backups[0])).unwrap(), b"old");
+        assert_eq!(stored_attachment(&store, message_id, 1).local_path, None);
+        let temp_leftovers: Vec<String> = dir_entries(root.path())
+            .into_iter()
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(temp_leftovers.is_empty(), "leftovers={temp_leftovers:?}");
+    }
+
+    #[test]
+    fn download_rejects_directory_target_without_touching_directory() {
+        let (root, store, _folder_id, message_id) = setup_with_message(
+            "directory-target",
+            vec![new_attachment(Some("a.bin"), "1:msg1:1", Some(3))],
+            "1:msg1",
+        );
+        let target_dir = root.path().join("outdir");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("sentinel"), b"keep").unwrap();
+        let transport = MockTransport::new(vec![MockReply::Ok(success_response(b"new"))]);
+        let err = download_attachment(
+            &transport,
+            &store,
+            &identity_for_ref(&store, "1:msg1"),
+            "1:msg1:1",
+            Some(&target_dir),
+            &root.attachments_dir(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        assert!(err.to_string().contains("target is a directory"), "{err}");
+        assert!(target_dir.is_dir());
+        assert_eq!(fs::read(target_dir.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(dir_entries(&target_dir), vec!["sentinel".to_string()]);
+        assert_eq!(stored_attachment(&store, message_id, 1).local_path, None);
+        let leftovers: Vec<String> = dir_entries(root.path())
+            .into_iter()
+            .filter(|name| name.contains(".tmp-") || name.contains(".bak-"))
             .collect();
         assert!(leftovers.is_empty(), "leftovers={leftovers:?}");
     }

@@ -140,7 +140,74 @@ fn lookup_encrypt_recipients(params: &SendParams) -> Vec<String> {
     recipients
 }
 
-fn missing_cert_error(outcome: &CertLookupOutcome, params: &SendParams) -> Error {
+fn is_email_local_continuation_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '%' | '+' | '-')
+}
+
+fn has_email_local_prefix(text: &str, start: usize) -> bool {
+    let mut chars = text[..start].chars().rev();
+    match chars.next() {
+        None => false,
+        Some(ch) if is_email_local_continuation_char(ch) => true,
+        Some('.') => {
+            // 前一个点是 local-part 内的点号（如 x.hidden@example.com）时，
+            // 当前匹配仍属于同一地址；句末点号、引号、星号、斜杠、括号、逗号等
+            // 标点则视为分隔符。
+            let mut previous = chars.next();
+            while previous == Some('.') {
+                previous = chars.next();
+            }
+            previous.is_some_and(is_email_local_continuation_char)
+        }
+        Some(_) => false,
+    }
+}
+
+fn has_email_domain_suffix(text: &str, end: usize) -> bool {
+    let mut chars = text[end..].chars();
+    match chars.next() {
+        None => false,
+        Some(ch) if ch.is_alphanumeric() || matches!(ch, '_' | '-') => true,
+        Some('.') => chars
+            .next()
+            .is_some_and(|next| next.is_alphanumeric() || next == '-'),
+        Some(_) => false,
+    }
+}
+
+fn redact_address_occurrences(text: &str, address: &str) -> String {
+    let address = address.trim();
+    if address.is_empty() {
+        return text.to_string();
+    }
+    let lower_text = text.to_ascii_lowercase();
+    let needle = address.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut search_from = 0;
+    while let Some(relative) = lower_text[search_from..].find(&needle) {
+        let start = search_from + relative;
+        let end = start + needle.len();
+        let before_ok = !has_email_local_prefix(text, start);
+        let after_ok = !has_email_domain_suffix(text, end);
+        if before_ok && after_ok {
+            out.push_str(&text[cursor..start]);
+            out.push_str("[redacted]");
+            cursor = end;
+            search_from = end;
+        } else {
+            search_from = text[start..]
+                .chars()
+                .next()
+                .map(|ch| start + ch.len_utf8())
+                .unwrap_or(end);
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn hidden_bcc_addresses(params: &SendParams) -> HashSet<String> {
     let normalized = |values: &[String]| -> HashSet<String> {
         values
             .iter()
@@ -151,23 +218,76 @@ fn missing_cert_error(outcome: &CertLookupOutcome, params: &SendParams) -> Error
     let mut visible = normalized(&params.to);
     visible.extend(normalized(&params.cc));
     visible.extend(normalized(std::slice::from_ref(&params.from)));
+    bcc.into_iter()
+        .filter(|address| !visible.contains(address))
+        .collect()
+}
 
+fn redact_hidden_bcc_reason(reason: &str, hidden_bcc: &HashSet<String>) -> String {
+    let mut redacted = reason.to_string();
+    for address in hidden_bcc {
+        redacted = redact_address_occurrences(&redacted, address);
+    }
+    redacted
+}
+
+fn redact_hidden_bcc_error(err: Error, hidden_bcc: &HashSet<String>) -> Error {
+    if hidden_bcc.is_empty() {
+        return err;
+    }
+    match err {
+        Error::Config(message) => Error::Config(redact_hidden_bcc_reason(&message, hidden_bcc)),
+        Error::InvalidInput(message) => {
+            Error::InvalidInput(redact_hidden_bcc_reason(&message, hidden_bcc))
+        }
+        Error::Auth(message) => Error::Auth(redact_hidden_bcc_reason(&message, hidden_bcc)),
+        Error::Network(message) => Error::Network(redact_hidden_bcc_reason(&message, hidden_bcc)),
+        Error::Protocol(message) => Error::Protocol(redact_hidden_bcc_reason(&message, hidden_bcc)),
+        Error::Db(message) => Error::Db(redact_hidden_bcc_reason(&message, hidden_bcc)),
+        Error::Wbxml(err) => {
+            let original = err.to_string();
+            let redacted = redact_hidden_bcc_reason(&original, hidden_bcc);
+            if redacted == original {
+                Error::Wbxml(err)
+            } else {
+                Error::Protocol(redacted)
+            }
+        }
+        Error::Io(err) => {
+            let original = err.to_string();
+            let redacted = redact_hidden_bcc_reason(&original, hidden_bcc);
+            if redacted == original {
+                Error::Io(err)
+            } else {
+                Error::Io(std::io::Error::new(err.kind(), redacted))
+            }
+        }
+    }
+}
+
+fn missing_cert_error(outcome: &CertLookupOutcome, params: &SendParams) -> Error {
+    let hidden_bcc = hidden_bcc_addresses(params);
     let details: Vec<String> = outcome
         .missing
         .iter()
         .map(|missing| {
-            if bcc.contains(&missing.email) && !visible.contains(&missing.email) {
-                // 用户可见输出不泄露 Bcc 地址。
-                format!("bcc recipient: {}", missing.reason)
+            // 所有原因文本（含可见收件人的证书/GAL 原因）都统一脱敏隐藏 Bcc 地址。
+            let reason = redact_hidden_bcc_reason(&missing.reason, &hidden_bcc);
+            if hidden_bcc.contains(&missing.email) {
+                format!("bcc recipient: {reason}")
             } else {
-                format!("{}: {}", missing.email, missing.reason)
+                format!("{}: {reason}", missing.email)
             }
         })
         .collect();
-    Error::InvalidInput(format!(
-        "missing or invalid S/MIME certificate(s): {}",
-        details.join("; ")
-    ))
+    let message = redact_hidden_bcc_reason(
+        &format!(
+            "missing or invalid S/MIME certificate(s): {}",
+            details.join("; ")
+        ),
+        &hidden_bcc,
+    );
+    Error::InvalidInput(message)
 }
 
 fn sign_with_pfx(
@@ -246,6 +366,7 @@ pub fn send_secure_message(
 
     let mut recipient_certs: Vec<Vec<u8>> = Vec::new();
     if mode.needs_encrypt() {
+        let hidden_bcc = hidden_bcc_addresses(params);
         let recipients = lookup_encrypt_recipients(params);
         let mut outcome = certs::lookup_recipient_certs(
             command_transport,
@@ -254,7 +375,8 @@ pub fn send_secure_message(
             &recipients,
             CertSourcePreference::CacheFirst,
             now,
-        )?;
+        )
+        .map_err(|err| redact_hidden_bcc_error(err, &hidden_bcc))?;
         certs::apply_own_pfx_fallback(
             &mut outcome,
             &params.from,
@@ -262,9 +384,13 @@ pub fn send_secure_message(
             pfx_password_override,
             runner,
             now,
-        )?;
+        )
+        .map_err(|err| redact_hidden_bcc_error(err, &hidden_bcc))?;
         if !outcome.missing.is_empty() {
-            return Err(missing_cert_error(&outcome, params));
+            return Err(redact_hidden_bcc_error(
+                missing_cert_error(&outcome, params),
+                &hidden_bcc,
+            ));
         }
         recipient_certs = outcome
             .found
@@ -787,6 +913,44 @@ mod tests {
             .with_timezone(&Utc)
     }
 
+    #[test]
+    fn missing_cert_error_redacts_hidden_bcc_from_reason_text() {
+        let params = SendParams {
+            from: "alice@example.com".to_string(),
+            to: vec!["bob@example.com".to_string()],
+            cc: Vec::new(),
+            bcc: vec!["Hidden-Bcc@Example.com".to_string()],
+            subject: "s".to_string(),
+            body: "b".to_string(),
+            html: false,
+            attachments: Vec::new(),
+        };
+        let outcome = CertLookupOutcome {
+            requested: Vec::new(),
+            found: Vec::new(),
+            missing: vec![
+                crate::service::certs::MissingCert {
+                    email: "bob@example.com".to_string(),
+                    reason: "certificate email addresses [x@example.com] do not match recipient"
+                        .to_string(),
+                },
+                crate::service::certs::MissingCert {
+                    email: "hidden-bcc@example.com".to_string(),
+                    reason: "GAL lookup for hidden-bcc@example.com / HIDDEN-BCC@EXAMPLE.COM failed"
+                        .to_string(),
+                },
+            ],
+        };
+        let err = missing_cert_error(&outcome, &params).to_string();
+        assert!(err.contains("bob@example.com"), "{err}");
+        assert!(err.contains("bcc recipient"), "{err}");
+        assert!(err.contains("[redacted]"), "{err}");
+        assert!(
+            !err.to_ascii_lowercase().contains("hidden-bcc@example.com"),
+            "{err}"
+        );
+    }
+
     fn smime_pfx_config(pfx: &Path) -> SmimeConfig {
         SmimeConfig {
             pfx_path: Some(pfx.to_path_buf()),
@@ -1295,6 +1459,39 @@ mod tests {
         assert!(message.contains("bob@example.com"), "message={message}");
         assert!(message.contains("do not match"), "message={message}");
         assert!(raw_transport.calls().is_empty());
+
+        // 隐藏 Bcc 地址收到 email 不匹配的证书：可见收件人仍列出，Bcc 地址被隐藏。
+        let store3 = Store::open(&dir.join("eas3.db")).expect("open store 3");
+        let response = resolve_response_fixture(&[
+            ("alice@example.com", &alice.cert_der),
+            ("bob@example.com", &wrong.cert_der),
+            ("hidden-bcc@example.com", &wrong.cert_der),
+        ]);
+        let command_transport = MockCommandTransport::new(vec![Ok(response)]);
+        let raw_transport = MockRawTransport::new();
+        let err = send_secure_message(
+            &command_transport,
+            &raw_transport,
+            &store3,
+            &runner,
+            &params,
+            SignMode::Encrypt,
+            &SmimeConfig::default(),
+            None,
+            fixed_now(),
+            true,
+        )
+        .expect_err("invalid cert for visible and hidden bcc");
+        assert!(matches!(err, Error::InvalidInput(_)), "err={err:?}");
+        let message = err.to_string();
+        assert!(message.contains("bob@example.com"), "message={message}");
+        assert!(
+            !message.contains("hidden-bcc@example.com"),
+            "must mask bcc: {message}"
+        );
+        assert!(message.contains("bcc recipient"), "message={message}");
+        assert!(message.contains("do not match"), "message={message}");
+        assert!(raw_transport.calls().is_empty());
         // pfx 不存在的 sign-only 错误：给出配置提示。
         let empty_transport = MockCommandTransport::new(vec![]);
         let raw_transport = MockRawTransport::new();
@@ -1383,5 +1580,194 @@ mod tests {
         assert!(matches!(err, Error::Protocol(_)), "err={err:?}");
         assert!(!err.to_string().contains(wrong), "err={err}");
         assert!(raw_transport.calls().is_empty());
+    }
+
+    #[test]
+    fn hidden_bcc_redaction_respects_email_boundaries_and_case() {
+        let hidden: HashSet<String> = ["hidden@example.com".to_string()].into_iter().collect();
+        let input = "hidden@example.com prefixhidden@example.com x.hidden@example.com \
+                     hidden@example.com.evil hidden@example.com-extra hidden@example.com_extra \
+                     <HIDDEN@EXAMPLE.COM>, \"hidden@example.com\" \
+                     GAL lookup hidden@example.com. GAL lookup 'hidden@example.com' \
+                     GAL lookup *hidden@example.com* GAL lookup /hidden@example.com \
+                     (hidden@example.com), .hidden@example.com";
+        let redacted = redact_hidden_bcc_reason(input, &hidden);
+        assert_eq!(
+            redacted,
+            "[redacted] prefixhidden@example.com x.hidden@example.com \
+             hidden@example.com.evil hidden@example.com-extra hidden@example.com_extra \
+             <[redacted]>, \"[redacted]\" \
+             GAL lookup [redacted]. GAL lookup '[redacted]' \
+             GAL lookup *[redacted]* GAL lookup /[redacted] \
+             ([redacted]), .[redacted]"
+        );
+        // 句末点号后的标点/结尾仍视为分隔符，不能把整个句子漏掉。
+        assert_eq!(
+            redact_hidden_bcc_reason("lookup hidden@example.com.", &hidden),
+            "lookup [redacted]."
+        );
+        assert_eq!(
+            redact_hidden_bcc_reason("hidden@example.com.", &hidden),
+            "[redacted]."
+        );
+        // 多个隐藏地址同时处理，不因前一个替换影响后一个边界判断。
+        let hidden: HashSet<String> =
+            ["one@example.com".to_string(), "two@example.com".to_string()]
+                .into_iter()
+                .collect();
+        assert_eq!(
+            redact_hidden_bcc_reason("one@example.com,two@example.com;one@example.com", &hidden),
+            "[redacted],[redacted];[redacted]"
+        );
+    }
+
+    #[test]
+    fn missing_cert_error_redacts_hidden_bcc_in_visible_reason_but_keeps_traps() {
+        let params = SendParams {
+            from: "alice@example.com".to_string(),
+            to: vec!["visible@example.com".to_string()],
+            cc: Vec::new(),
+            bcc: vec!["Hidden@Example.com".to_string()],
+            subject: "s".to_string(),
+            body: "b".to_string(),
+            html: false,
+            attachments: Vec::new(),
+        };
+        let outcome = CertLookupOutcome {
+            requested: Vec::new(),
+            found: Vec::new(),
+            missing: vec![
+                crate::service::certs::MissingCert {
+                    email: "visible@example.com".to_string(),
+                    reason: "cert candidates [visible@example.com] include hidden@example.com; \
+                             traps prefixhidden@example.com hidden@example.com.evil \
+                             HIDDEN@EXAMPLE.COM visible@example.com; \
+                             GAL lookup hidden@example.com.; GAL lookup 'hidden@example.com'; \
+                             GAL lookup *hidden@example.com*; GAL lookup /hidden@example.com"
+                        .to_string(),
+                },
+                crate::service::certs::MissingCert {
+                    email: "hidden@example.com".to_string(),
+                    reason: "GAL lookup hidden@example.com failed".to_string(),
+                },
+            ],
+        };
+        let err = missing_cert_error(&outcome, &params).to_string();
+        assert!(err.contains("visible@example.com"), "{err}");
+        assert!(err.contains("prefixhidden@example.com"), "{err}");
+        assert!(err.contains("hidden@example.com.evil"), "{err}");
+        assert!(err.contains("bcc recipient"), "{err}");
+        assert_eq!(err.matches("[redacted]").count(), 7, "{err}");
+        assert!(err.contains("GAL lookup [redacted]."), "{err}");
+        assert!(err.contains("GAL lookup '[redacted]'"), "{err}");
+        assert!(err.contains("GAL lookup *[redacted]*"), "{err}");
+        assert!(err.contains("GAL lookup /[redacted]"), "{err}");
+        assert!(!err.contains("include hidden@example.com"), "{err}");
+        assert!(!err.contains("lookup hidden@example.com"), "{err}");
+        assert!(!err.contains("HIDDEN@EXAMPLE.COM"), "{err}");
+        assert!(!err.contains(": hidden@example.com"), "{err}");
+    }
+
+    #[test]
+    fn missing_cert_error_keeps_shared_cc_bcc_visible() {
+        let params = SendParams {
+            from: "alice@example.com".to_string(),
+            to: vec!["visible@example.com".to_string()],
+            cc: vec!["shared@example.com".to_string()],
+            bcc: vec!["SHARED@Example.com".to_string()],
+            subject: "s".to_string(),
+            body: "b".to_string(),
+            html: false,
+            attachments: Vec::new(),
+        };
+        let outcome = CertLookupOutcome {
+            requested: Vec::new(),
+            found: Vec::new(),
+            missing: vec![crate::service::certs::MissingCert {
+                email: "shared@example.com".to_string(),
+                reason: "no certificate for shared@example.com in GAL".to_string(),
+            }],
+        };
+        let err = missing_cert_error(&outcome, &params).to_string();
+        assert!(
+            err.contains("shared@example.com: no certificate for shared@example.com in GAL"),
+            "{err}"
+        );
+        assert!(!err.contains("[redacted]"), "{err}");
+        assert!(!err.contains("bcc recipient"), "{err}");
+    }
+
+    #[test]
+    fn gal_direct_transport_error_redacts_hidden_bcc_and_preserves_traps() {
+        let dir = TempDir::new("gal_direct_error");
+        let store = Store::open(&dir.join("eas.db")).expect("open store");
+        let params = SendParams {
+            from: "alice@example.com".to_string(),
+            to: vec!["visible@example.com".to_string()],
+            cc: Vec::new(),
+            bcc: vec!["hidden-bcc@example.com".to_string()],
+            subject: "s".to_string(),
+            body: "b".to_string(),
+            html: false,
+            attachments: Vec::new(),
+        };
+        let transport = MockCommandTransport::new(vec![Err(Error::Network(
+            "GAL request failed for hidden-bcc@example.com; candidates \
+             prefixhidden-bcc@example.com hidden-bcc@example.com.evil HIDDEN-BCC@EXAMPLE.COM"
+                .to_string(),
+        ))]);
+        let raw = MockRawTransport::new();
+        let runner = smime::SystemRunner;
+        let err = send_secure_message(
+            &transport,
+            &raw,
+            &store,
+            &runner,
+            &params,
+            SignMode::Encrypt,
+            &SmimeConfig::default(),
+            None,
+            fixed_now(),
+            true,
+        )
+        .expect_err("direct GAL error");
+        assert!(matches!(err, Error::Network(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "GAL request failed for [redacted]; candidates \
+                 prefixhidden-bcc@example.com hidden-bcc@example.com.evil [redacted]"
+            ),
+            "message={message}"
+        );
+        assert!(!message.contains("HIDDEN-BCC@EXAMPLE.COM"), "{message}");
+        assert!(raw.calls().is_empty());
+    }
+
+    #[test]
+    fn direct_certs_output_does_not_redact_recipient_emails() {
+        let outcome = CertLookupOutcome {
+            requested: vec!["hidden-bcc@example.com".to_string()],
+            found: Vec::new(),
+            missing: vec![crate::service::certs::MissingCert {
+                email: "hidden-bcc@example.com".to_string(),
+                reason: "GAL lookup for hidden-bcc@example.com failed".to_string(),
+            }],
+        };
+        let human = crate::render_certs_output(&outcome, false).expect("human certs");
+        assert!(
+            human.contains(
+                "hidden-bcc@example.com\n  error: GAL lookup for hidden-bcc@example.com failed"
+            ),
+            "{human}"
+        );
+        assert!(!human.contains("[redacted]"), "{human}");
+        let json = crate::render_certs_output(&outcome, true).expect("json certs");
+        assert!(json.contains("\"hidden-bcc@example.com\""), "{json}");
+        assert!(
+            json.contains("GAL lookup for hidden-bcc@example.com failed"),
+            "{json}"
+        );
+        assert!(!json.contains("[redacted]"), "{json}");
     }
 }

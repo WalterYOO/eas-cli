@@ -5,7 +5,8 @@
 //! - 移动：MoveItems（page 5）。
 //!
 //! 三者都是**非幂等**操作：`transport.post(..., false)`，不得自动重试；只有响应成功校验通过
-//! 之后才更新本地 DB（网络/协议失败不改变本地数据）。
+//! 之后才更新本地 DB（网络/协议失败不改变本地数据）。本地写入（SyncKey 与消息状态/删除/relocate）
+//! 在同一个 SQLite 事务中原子提交；但网络/协议异常时服务器可能已执行操作，本地不能假定服务器未变更。
 //!
 //! 本地 DB 更新按主控实测的服务器行为立即执行（Move 后服务器 Sync 不报告 Delete/Add 事件）：
 //! - mark：更新 `message.read` 并保存响应里的 SyncKey；
@@ -18,8 +19,12 @@ use crate::eas::status;
 use crate::eas::sync::{self, MutationKind, MutationResponse};
 use crate::eas::transport::CommandTransport;
 use crate::error::{Error, Result};
+use crate::service::read::require_message_exact;
+#[cfg(test)]
 use crate::service::read::resolve_message;
-use crate::store::{RelocateOutcome, Store, StoredFolder, StoredMessage};
+use crate::store::{
+    DeleteLocalOutcome, MessageIdentity, RelocateOutcome, Store, StoredFolder, StoredMessage,
+};
 
 /// 允许作为移动目标（且类型为邮件类）的文件夹类型：通用 1 + Inbox/Drafts/Deleted/Sent/Junk。
 pub const MAIL_FOLDER_TYPES: [u8; 6] = [1, 2, 3, 4, 5, 12];
@@ -61,8 +66,6 @@ pub enum DeleteLocalUpdate {
     Merged { kept_message_id: i64 },
     /// 已从本地删除源行（永久删除，或无法推导/缺少已删除文件夹时的软删除）。
     Deleted,
-    /// 本地找不到该消息行。
-    NotFound,
 }
 
 /// `delete` 结果。
@@ -142,17 +145,17 @@ fn validate_mutation_success(
 /// `prepare_mark` 的本地校验与请求准备结果（不含凭据/网络）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedMark {
+    identity: MessageIdentity,
     message: StoredMessage,
     folder: StoredFolder,
     read: bool,
     request: Vec<u8>,
 }
 
-/// 本地校验并构造标记已读/未读请求：解析消息、源文件夹与本地 SyncKey，再编码请求。
-///
-/// 不访问网络、不解析凭据；供 CLI 在取密码之前先行失败。
-pub fn prepare_mark(store: &Store, message_ref: &str, read: bool) -> Result<PreparedMark> {
-    let message = resolve_message(store, message_ref)?;
+/// 本地校验并构造标记已读/未读请求：按已解析身份精确复查消息、源文件夹与本地
+/// SyncKey，再编码请求。不访问网络、不解析凭据；供 CLI 在取密码之前先行失败。
+pub fn prepare_mark(store: &Store, expected: &MessageIdentity, read: bool) -> Result<PreparedMark> {
+    let message = require_message_exact(store, expected)?;
     let folder = folder_for_message(store, &message)?;
     let sync_key = require_sync_key(store, &folder)?;
     let request = sync::build_change_read_request(
@@ -163,6 +166,7 @@ pub fn prepare_mark(store: &Store, message_ref: &str, read: bool) -> Result<Prep
         false,
     )?;
     Ok(PreparedMark {
+        identity: expected.clone(),
         message,
         folder,
         read,
@@ -171,15 +175,17 @@ pub fn prepare_mark(store: &Store, message_ref: &str, read: bool) -> Result<Prep
 }
 
 /// 执行已准备好的标记请求：响应必须整体 Status=1、含非空 SyncKey 且目标 Change 项 Status=1；
-/// 成功后始终保存响应 SyncKey 并更新本地 `read`。任何失败都不修改本地 DB。
+/// 成功后在同一 SQLite 事务中保存响应 SyncKey 并更新本地 `read`（本地写入失败整体回滚）。
+/// 网络/协议异常时服务器可能已执行操作，本地不能假定服务器未变更。
 pub fn execute_mark(
     transport: &dyn CommandTransport,
     store: &Store,
     prepared: PreparedMark,
 ) -> Result<MarkOutcome> {
     let PreparedMark {
+        identity,
         message,
-        folder,
+        folder: _folder,
         read,
         request,
     } = prepared;
@@ -191,15 +197,8 @@ pub fn execute_mark(
     let item_status =
         validate_mutation_success(&response, MutationKind::Change, &message.server_id, "mark")?;
 
-    store.save_sync_key(folder.id, &response.sync_key)?;
-    let updated = store.update_message_read(message.id, read)?;
-    if !updated {
-        return Err(Error::Db(format!(
-            "message {} disappeared while updating read state",
-            message.id
-        )));
-    }
-    let refreshed = store.get_message(message.id)?.ok_or_else(|| {
+    store.apply_mark_local_update(&identity, &response.sync_key, read)?;
+    let refreshed = store.get_message_exact(&identity)?.ok_or_else(|| {
         Error::Db(format!(
             "message {} not found after updating read state",
             message.id
@@ -215,8 +214,15 @@ pub fn execute_mark(
 
 /// 标记消息已读/未读。
 ///
-/// 需要源文件夹已有本地 SyncKey（否则提示先运行 `eas-cli sync`）。成功后始终保存响应 SyncKey
-/// 并更新本地 `read`；任何失败都不修改本地 DB。
+/// 需要源文件夹已有本地 SyncKey（否则提示先运行 `eas-cli sync`）。成功后在同一事务中保存
+/// 响应 SyncKey 并更新本地 `read`（本地失败整体回滚）；网络/协议异常时服务器可能已执行操作。
+#[cfg(test)]
+fn test_identity_for_ref(store: &Store, message_ref: &str) -> Result<MessageIdentity> {
+    let message = resolve_message(store, message_ref)?;
+    let folder = folder_for_message(store, &message)?;
+    Ok(MessageIdentity::new(folder.account_id, &message))
+}
+
 #[cfg(test)]
 pub fn mark_message(
     transport: &dyn CommandTransport,
@@ -224,28 +230,29 @@ pub fn mark_message(
     message_ref: &str,
     read: bool,
 ) -> Result<MarkOutcome> {
-    let prepared = prepare_mark(store, message_ref, read)?;
+    let identity = test_identity_for_ref(store, message_ref)?;
+    let prepared = prepare_mark(store, &identity, read)?;
     execute_mark(transport, store, prepared)
 }
 
 /// `prepare_move` 的本地校验与请求准备结果（不含凭据/网络）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedMove {
+    identity: MessageIdentity,
     message: StoredMessage,
     src_folder: StoredFolder,
     dest_folder: StoredFolder,
     request: Vec<u8>,
 }
 
-/// 本地校验并构造移动请求：解析消息/源文件夹与目标文件夹（拒绝未知、非邮件或同文件夹目标）。
-///
-/// 不访问网络、不解析凭据；供 CLI 在取密码之前先行失败。
+/// 本地校验并构造移动请求：按已解析身份精确复查消息/源文件夹与目标文件夹
+/// （拒绝未知、非邮件或同文件夹目标）。不访问网络、不解析凭据；供 CLI 在取密码之前先行失败。
 pub fn prepare_move(
     store: &Store,
-    message_ref: &str,
+    expected: &MessageIdentity,
     dest_folder_ref: &str,
 ) -> Result<PreparedMove> {
-    let message = resolve_message(store, message_ref)?;
+    let message = require_message_exact(store, expected)?;
     let src_folder = folder_for_message(store, &message)?;
     let dest_ref = dest_folder_ref.trim();
     if dest_ref.is_empty() {
@@ -257,7 +264,7 @@ pub fn prepare_move(
         .find_folder_by_name_or_id(src_folder.account_id, dest_ref)?
         .ok_or_else(|| {
             Error::Config(format!(
-                "folder not found: {dest_ref}; run `eas-cli folders` to see available folders"
+                "folder not found: {dest_ref}; run `eas-cli sync` to refresh local folders"
             ))
         })?;
     if !is_mail_folder_type(dest_folder.folder_type) {
@@ -282,6 +289,7 @@ pub fn prepare_move(
         &dest_folder.server_id,
     )?;
     Ok(PreparedMove {
+        identity: expected.clone(),
         message,
         src_folder,
         dest_folder,
@@ -297,6 +305,7 @@ pub fn execute_move(
     prepared: PreparedMove,
 ) -> Result<MoveMessageOutcome> {
     let PreparedMove {
+        identity,
         message,
         src_folder,
         dest_folder,
@@ -313,7 +322,7 @@ pub fn execute_move(
             message.server_id, outcome.src_msg_id
         )));
     }
-    let local_update = store.relocate_message(message.id, dest_folder.id, &outcome.dst_msg_id)?;
+    let local_update = store.relocate_message(&identity, dest_folder.id, &outcome.dst_msg_id)?;
     Ok(MoveMessageOutcome {
         message_id: message.id,
         src_msg_id: outcome.src_msg_id,
@@ -336,104 +345,35 @@ pub fn move_message(
     message_ref: &str,
     dest_folder_ref: &str,
 ) -> Result<MoveMessageOutcome> {
-    let prepared = prepare_move(store, message_ref, dest_folder_ref)?;
+    let identity = test_identity_for_ref(store, message_ref)?;
+    let prepared = prepare_move(store, &identity, dest_folder_ref)?;
     execute_move(transport, store, prepared)
-}
-
-/// 从 `<src_folder_server_id>:<suffix>` 推导已删除文件夹中的 ServerId
-/// `<deleted_folder_server_id>:<suffix>`；格式不符合返回 None。
-pub fn derive_deleted_server_id(
-    src_folder_server_id: &str,
-    src_server_id: &str,
-    deleted_folder_server_id: &str,
-) -> Option<String> {
-    if src_folder_server_id.is_empty() || deleted_folder_server_id.is_empty() {
-        return None;
-    }
-    let prefix = format!("{src_folder_server_id}:");
-    let suffix = src_server_id.strip_prefix(&prefix)?;
-    if suffix.is_empty() {
-        return None;
-    }
-    Some(format!("{deleted_folder_server_id}:{suffix}"))
-}
-
-fn soft_delete_local(
-    store: &Store,
-    message: &StoredMessage,
-    src_folder: &StoredFolder,
-) -> Result<(Option<String>, DeleteLocalUpdate)> {
-    let deleted_folder = match store.folder_by_type(src_folder.account_id, 4)? {
-        Some(folder) => Some(folder),
-        None => store.folder_by_server_id(src_folder.account_id, "4")?,
-    };
-    if let Some(deleted_folder) = deleted_folder {
-        if let Some(new_server_id) = derive_deleted_server_id(
-            &src_folder.server_id,
-            &message.server_id,
-            &deleted_folder.server_id,
-        ) {
-            // 源已在已删除文件夹里（或推导出的新 ServerId 与原 ServerId 相同）：
-            // 不能做 no-op relocate（会留下原行并误报 relocated），按本地删除处理。
-            if src_folder.id == deleted_folder.id
-                || src_folder.server_id == deleted_folder.server_id
-                || new_server_id == message.server_id
-            {
-                let removed = store.delete_message_by_id(message.id)?;
-                return Ok((
-                    None,
-                    if removed {
-                        DeleteLocalUpdate::Deleted
-                    } else {
-                        DeleteLocalUpdate::NotFound
-                    },
-                ));
-            }
-            let outcome = store.relocate_message(message.id, deleted_folder.id, &new_server_id)?;
-            let update = match outcome {
-                RelocateOutcome::Moved => DeleteLocalUpdate::Relocated {
-                    message_id: message.id,
-                    folder_id: deleted_folder.id,
-                    server_id: new_server_id.clone(),
-                },
-                RelocateOutcome::Merged { target_message_id } => DeleteLocalUpdate::Merged {
-                    kept_message_id: target_message_id,
-                },
-                RelocateOutcome::NotFound => DeleteLocalUpdate::NotFound,
-            };
-            return Ok((Some(new_server_id), update));
-        }
-    }
-    let removed = store.delete_message_by_id(message.id)?;
-    Ok((
-        None,
-        if removed {
-            DeleteLocalUpdate::Deleted
-        } else {
-            DeleteLocalUpdate::NotFound
-        },
-    ))
 }
 
 /// `prepare_delete` 的本地校验与请求准备结果（不含凭据/网络）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedDelete {
+    identity: MessageIdentity,
     message: StoredMessage,
     folder: StoredFolder,
     request: Vec<u8>,
     permanent: bool,
 }
 
-/// 本地校验并构造删除请求：解析消息、源文件夹与本地 SyncKey，再编码请求。
-///
-/// 不访问网络、不解析凭据；供 CLI 在取密码之前先行失败。
-pub fn prepare_delete(store: &Store, message_ref: &str, permanent: bool) -> Result<PreparedDelete> {
-    let message = resolve_message(store, message_ref)?;
+/// 本地校验并构造删除请求：按已解析身份精确复查消息、源文件夹与本地 SyncKey，
+/// 再编码请求。不访问网络、不解析凭据；供 CLI 在取密码之前先行失败。
+pub fn prepare_delete(
+    store: &Store,
+    expected: &MessageIdentity,
+    permanent: bool,
+) -> Result<PreparedDelete> {
+    let message = require_message_exact(store, expected)?;
     let folder = folder_for_message(store, &message)?;
     let sync_key = require_sync_key(store, &folder)?;
     let request =
         sync::build_delete_request(&sync_key, &folder.server_id, &message.server_id, !permanent)?;
     Ok(PreparedDelete {
+        identity: expected.clone(),
         message,
         folder,
         request,
@@ -442,15 +382,17 @@ pub fn prepare_delete(store: &Store, message_ref: &str, permanent: bool) -> Resu
 }
 
 /// 执行已准备好的删除请求：响应必须整体 Status=1、含非空 SyncKey 且目标 Delete 项 Status=1；
-/// 成功后始终保存响应 SyncKey 并立即更新本地 DB。任何失败都不修改本地 DB。
+/// 成功后在同一 SQLite 事务中保存响应 SyncKey 并立即更新本地 DB（本地写入失败整体回滚）。
+/// 网络/协议异常时服务器可能已执行操作，本地不能假定服务器未变更。
 pub fn execute_delete(
     transport: &dyn CommandTransport,
     store: &Store,
     prepared: PreparedDelete,
 ) -> Result<DeleteOutcome> {
     let PreparedDelete {
+        identity,
         message,
-        folder,
+        folder: _folder,
         request,
         permanent,
     } = prepared;
@@ -467,19 +409,28 @@ pub fn execute_delete(
     let item_status =
         validate_mutation_success(&response, MutationKind::Delete, &message.server_id, context)?;
 
-    store.save_sync_key(folder.id, &response.sync_key)?;
-    let (new_server_id, local_update) = if permanent {
-        let removed = store.delete_message_by_id(message.id)?;
-        (
-            None,
-            if removed {
-                DeleteLocalUpdate::Deleted
-            } else {
-                DeleteLocalUpdate::NotFound
+    let local_outcome =
+        store.apply_delete_local_update(&identity, &response.sync_key, permanent)?;
+    let (new_server_id, local_update) = match local_outcome {
+        DeleteLocalOutcome::Relocated {
+            folder_id,
+            new_server_id,
+        } => (
+            Some(new_server_id.clone()),
+            DeleteLocalUpdate::Relocated {
+                message_id: message.id,
+                folder_id,
+                server_id: new_server_id,
             },
-        )
-    } else {
-        soft_delete_local(store, &message, &folder)?
+        ),
+        DeleteLocalOutcome::Merged {
+            kept_message_id,
+            new_server_id,
+        } => (
+            Some(new_server_id),
+            DeleteLocalUpdate::Merged { kept_message_id },
+        ),
+        DeleteLocalOutcome::Deleted => (None, DeleteLocalUpdate::Deleted),
     };
     Ok(DeleteOutcome {
         message,
@@ -494,7 +445,8 @@ pub fn execute_delete(
 /// 删除消息：`permanent=false` 软删除（`DeletesAsMoves=1`，进已删除），
 /// `permanent=true` 永久删除（`DeletesAsMoves=0`）。
 ///
-/// 成功后始终保存响应 SyncKey 并立即更新本地 DB；任何失败都不修改本地 DB。
+/// 成功后在同一事务中保存响应 SyncKey 并立即更新本地 DB（本地失败整体回滚）；
+/// 网络/协议异常时服务器可能已执行操作。
 #[cfg(test)]
 pub fn delete_message(
     transport: &dyn CommandTransport,
@@ -502,7 +454,8 @@ pub fn delete_message(
     message_ref: &str,
     permanent: bool,
 ) -> Result<DeleteOutcome> {
-    let prepared = prepare_delete(store, message_ref, permanent)?;
+    let identity = test_identity_for_ref(store, message_ref)?;
+    let prepared = prepare_delete(store, &identity, permanent)?;
     execute_delete(transport, store, prepared)
 }
 
@@ -523,7 +476,10 @@ fn with_context(err: Error, context: &str) -> Error {
 mod tests {
     use super::*;
     use crate::eas::models::{Folder, PresentFields};
-    use crate::store::{NewAttachment, NewMessage, Store, StoredFolder, BODY_STATE_FULL};
+    use crate::store::{
+        derive_deleted_server_id, MessageLookup, NewAttachment, NewMessage, Store, StoredFolder,
+        BODY_STATE_FULL,
+    };
     use crate::wbxml::{self, tokens, WbxmlNode};
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -703,10 +659,39 @@ mod tests {
             .expect("insert message");
         let message = env.store.get_message(id).unwrap().unwrap();
         let att_id = message.attachments[0].id;
+        let identity = MessageIdentity::new(folder.account_id, &message);
         env.store
-            .update_attachment_local_path(att_id, "/tmp/attachments/report.pdf")
+            .update_attachment_local_path(
+                &identity,
+                att_id,
+                &message.attachments[0].file_reference,
+                "/tmp/attachments/report.pdf",
+            )
             .unwrap();
         (id, att_id)
+    }
+
+    fn setup_second_inbox(store: &Store) -> (i64, StoredFolder) {
+        let account_id = store
+            .upsert_account(
+                "bob@example.com",
+                "mail.example.com",
+                "eascli-87654321",
+                "eascli",
+            )
+            .expect("upsert second account");
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .expect("upsert second account folders");
+        (account_id, folders.into_iter().next().expect("inbox"))
     }
 
     fn mutation_response_custom(
@@ -1030,7 +1015,7 @@ mod tests {
         let err = move_message(&mock, &env.store, "1:abc", "不存在的文件夹").unwrap_err();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
         assert!(err.to_string().contains("folder not found"), "{err}");
-        assert!(err.to_string().contains("eas-cli folders"), "{err}");
+        assert!(err.to_string().contains("eas-cli sync"), "{err}");
 
         let err = move_message(&mock, &env.store, "1:abc", "CONTACTS").unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
@@ -1534,20 +1519,313 @@ mod tests {
         let env = setup("prepare_local", true);
         let (id, _) = insert_message(&env, &env.inbox, "1:abc");
 
-        let err = prepare_mark(&env.store, "1:abc", true).unwrap_err();
+        let identity = test_identity_for_ref(&env.store, "1:abc").unwrap();
+        let err = prepare_mark(&env.store, &identity, true).unwrap_err();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
         assert!(err.to_string().contains("eas-cli sync"), "{err}");
 
-        let err = prepare_delete(&env.store, &id.to_string(), false).unwrap_err();
+        let err = prepare_delete(
+            &env.store,
+            &test_identity_for_ref(&env.store, &id.to_string()).unwrap(),
+            false,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
 
-        let err = prepare_move(&env.store, "1:abc", "不存在").unwrap_err();
+        let err = prepare_move(&env.store, &identity, "不存在").unwrap_err();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
 
-        let err = prepare_move(&env.store, "1:abc", "CONTACTS").unwrap_err();
+        let err = prepare_move(&env.store, &identity, "CONTACTS").unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
 
-        let err = prepare_mark(&env.store, "missing-id", true).unwrap_err();
+        let missing = MessageIdentity {
+            account_id: env.inbox.account_id,
+            folder_id: env.inbox.id,
+            message_id: i64::MAX,
+            server_id: "missing-id".to_string(),
+        };
+        let err = prepare_mark(&env.store, &missing, true).unwrap_err();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
+    }
+
+    #[test]
+    fn execute_after_message_disappeared_errors_without_updating_sync_key() {
+        let env = setup("execute_gone", true);
+        env.store.save_sync_key(env.inbox.id, "101").unwrap();
+        let (id, _) = insert_message(&env, &env.inbox, "1:abc");
+        let identity = test_identity_for_ref(&env.store, "1:abc").unwrap();
+        let prepared_mark = prepare_mark(&env.store, &identity, true).unwrap();
+        let prepared_move = prepare_move(&env.store, &identity, "垃圾邮件").unwrap();
+        let prepared_delete = prepare_delete(&env.store, &identity, false).unwrap();
+
+        env.store
+            .apply_sync_page(
+                env.inbox.id,
+                Some("200"),
+                &[],
+                &[],
+                &["1:abc".to_string()],
+                "2026-12-20T10:01:00.000Z",
+            )
+            .unwrap();
+        assert!(env.store.get_message(id).unwrap().is_none());
+
+        let mock_mark = MockTransport::new(vec![MockReply::Ok(mutation_response(
+            "1",
+            "201",
+            vec![(MutationKind::Change, "1:abc", "1")],
+        ))]);
+        let err = execute_mark(&mock_mark, &env.store, prepared_mark).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert_eq!(
+            env.store.get_sync_key(env.inbox.id).unwrap().as_deref(),
+            Some("200")
+        );
+
+        let mock_move = MockTransport::new(vec![MockReply::Ok(move_response(
+            "1:abc",
+            "3",
+            Some("5:abc"),
+        ))]);
+        let err = execute_move(&mock_move, &env.store, prepared_move).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert_eq!(mock_move.requests().len(), 1);
+
+        let mock_delete = MockTransport::new(vec![MockReply::Ok(mutation_response(
+            "1",
+            "202",
+            vec![(MutationKind::Delete, "1:abc", "1")],
+        ))]);
+        let err = execute_delete(&mock_delete, &env.store, prepared_delete).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert_eq!(
+            env.store.get_sync_key(env.inbox.id).unwrap().as_deref(),
+            Some("200")
+        );
+        assert!(env.store.get_message(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn stale_identity_after_same_account_id_reuse_is_rejected_everywhere() {
+        let env = setup("reuse_same_account", true);
+        env.store.save_sync_key(env.inbox.id, "101").unwrap();
+        let (id_a, _) = insert_message(&env, &env.inbox, "1:a");
+        let expected_a = test_identity_for_ref(&env.store, "1:a").unwrap();
+        let prepared_mark = prepare_mark(&env.store, &expected_a, true).unwrap();
+        let prepared_move = prepare_move(&env.store, &expected_a, "垃圾邮件").unwrap();
+        let prepared_soft_delete = prepare_delete(&env.store, &expected_a, false).unwrap();
+        let prepared_hard_delete = prepare_delete(&env.store, &expected_a, true).unwrap();
+
+        // 同步删除 A，再插入 B（server_id 不同）；SQLite 复用 message.id。
+        env.store
+            .apply_sync_page(
+                env.inbox.id,
+                None,
+                &[],
+                &[],
+                &["1:a".to_string()],
+                "2026-12-20T10:01:00.000Z",
+            )
+            .unwrap();
+        let mut replacement = sample_message("1:b");
+        replacement.subject = Some("Replacement B".to_string());
+        replacement.body_text = Some("replacement body".to_string());
+        replacement.attachments[0].file_reference = "1:b:1".to_string();
+        env.store
+            .apply_sync_page(
+                env.inbox.id,
+                Some("200"),
+                &[replacement],
+                &[],
+                &[],
+                "2026-12-20T10:02:00.000Z",
+            )
+            .unwrap();
+        let b = env.store.get_message_by_ref("1:b").unwrap();
+        let MessageLookup::Found(b) = b else {
+            panic!("replacement should exist");
+        };
+        assert_eq!(
+            b.id, id_a,
+            "id must be reused for this test to be meaningful"
+        );
+
+        let mock_mark = MockTransport::new(vec![MockReply::Ok(mutation_response(
+            "1",
+            "201",
+            vec![(MutationKind::Change, "1:a", "1")],
+        ))]);
+        let err = execute_mark(&mock_mark, &env.store, prepared_mark).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(!err.to_string().contains("1:b"), "{err}");
+        assert!(!err.to_string().contains("Replacement B"), "{err}");
+
+        let mock_move =
+            MockTransport::new(vec![MockReply::Ok(move_response("1:a", "3", Some("5:a")))]);
+        let err = execute_move(&mock_move, &env.store, prepared_move).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+
+        let mock_delete = MockTransport::new(vec![MockReply::Ok(mutation_response(
+            "1",
+            "202",
+            vec![(MutationKind::Delete, "1:a", "1")],
+        ))]);
+        let err = execute_delete(&mock_delete, &env.store, prepared_soft_delete).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+
+        let mock_delete = MockTransport::new(vec![MockReply::Ok(mutation_response(
+            "1",
+            "203",
+            vec![(MutationKind::Delete, "1:a", "1")],
+        ))]);
+        let err = execute_delete(&mock_delete, &env.store, prepared_hard_delete).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+
+        // 用旧身份重新 prepare 也在本地直接失败。
+        let err = prepare_mark(&env.store, &expected_a, true).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        let err = prepare_move(&env.store, &expected_a, "垃圾邮件").unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        let err = prepare_delete(&env.store, &expected_a, false).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+
+        let untouched = env.store.get_message(id_a).unwrap().unwrap();
+        assert_eq!(untouched.server_id, "1:b");
+        assert_eq!(untouched.subject.as_deref(), Some("Replacement B"));
+        assert_eq!(untouched.body_text.as_deref(), Some("replacement body"));
+        assert!(!untouched.read);
+        assert_eq!(untouched.folder_id, env.inbox.id);
+        assert_eq!(
+            env.store.get_sync_key(env.inbox.id).unwrap().as_deref(),
+            Some("200")
+        );
+
+        // B 的完整身份仍可正常 mark。
+        let expected_b = MessageIdentity::new(env.inbox.account_id, &untouched);
+        let prepared_b = prepare_mark(&env.store, &expected_b, true).unwrap();
+        let mock_b = MockTransport::new(vec![MockReply::Ok(mutation_response(
+            "1",
+            "204",
+            vec![(MutationKind::Change, "1:b", "1")],
+        ))]);
+        let outcome = execute_mark(&mock_b, &env.store, prepared_b).unwrap();
+        assert!(outcome.message.read);
+        assert_eq!(outcome.sync_key.as_deref(), Some("204"));
+        assert!(env.store.get_message(id_a).unwrap().unwrap().read);
+    }
+
+    #[test]
+    fn cross_account_id_reuse_cannot_access_or_leak_other_account_message() {
+        let env = setup("reuse_cross_account", true);
+        env.store.save_sync_key(env.inbox.id, "101").unwrap();
+        let (id_a, _) = insert_message(&env, &env.inbox, "1:a");
+        let expected_a = test_identity_for_ref(&env.store, "1:a").unwrap();
+        let prepared_mark = prepare_mark(&env.store, &expected_a, true).unwrap();
+        let prepared_move = prepare_move(&env.store, &expected_a, "垃圾邮件").unwrap();
+        let prepared_delete = prepare_delete(&env.store, &expected_a, true).unwrap();
+
+        env.store
+            .apply_sync_page(
+                env.inbox.id,
+                None,
+                &[],
+                &[],
+                &["1:a".to_string()],
+                "2026-12-20T10:01:00.000Z",
+            )
+            .unwrap();
+        let (account2, inbox2) = setup_second_inbox(&env.store);
+        let mut b = sample_message("1:a");
+        b.subject = Some("Sensitive B".to_string());
+        b.body_text = Some("secret body".to_string());
+        env.store
+            .apply_sync_page(
+                inbox2.id,
+                Some("300"),
+                &[b],
+                &[],
+                &[],
+                "2026-12-20T10:02:00.000Z",
+            )
+            .unwrap();
+        let MessageLookup::Found(b) = env
+            .store
+            .get_message_by_ref_for_account(account2, "1:a")
+            .unwrap()
+        else {
+            panic!("account 2 message should exist");
+        };
+        assert_eq!(b.id, id_a, "second account should reuse the deleted id");
+        assert_eq!(b.folder_id, inbox2.id);
+
+        let mock_mark = MockTransport::new(vec![MockReply::Ok(mutation_response(
+            "1",
+            "301",
+            vec![(MutationKind::Change, "1:a", "1")],
+        ))]);
+        let err = execute_mark(&mock_mark, &env.store, prepared_mark).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(!err.to_string().contains("bob@example.com"), "{err}");
+        assert!(!err.to_string().contains("Sensitive B"), "{err}");
+        assert!(!err.to_string().contains("secret body"), "{err}");
+
+        let mock_move =
+            MockTransport::new(vec![MockReply::Ok(move_response("1:a", "3", Some("5:a")))]);
+        let err = execute_move(&mock_move, &env.store, prepared_move).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(!err.to_string().contains("Sensitive B"), "{err}");
+
+        let mock_delete = MockTransport::new(vec![MockReply::Ok(mutation_response(
+            "1",
+            "302",
+            vec![(MutationKind::Delete, "1:a", "1")],
+        ))]);
+        let err = execute_delete(&mock_delete, &env.store, prepared_delete).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+
+        let err = prepare_mark(&env.store, &expected_a, true).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        let err = prepare_move(&env.store, &expected_a, "垃圾邮件").unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        let err = prepare_delete(&env.store, &expected_a, false).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+
+        let untouched = env
+            .store
+            .get_message_exact(&MessageIdentity::new(account2, &b))
+            .unwrap()
+            .unwrap();
+        assert_eq!(untouched.subject.as_deref(), Some("Sensitive B"));
+        assert_eq!(untouched.body_text.as_deref(), Some("secret body"));
+        assert!(!untouched.read);
+        assert_eq!(untouched.folder_id, inbox2.id);
+        assert_eq!(untouched.server_id, "1:a");
+        assert_eq!(
+            env.store.get_sync_key(inbox2.id).unwrap().as_deref(),
+            Some("300")
+        );
+        assert_eq!(
+            env.store.get_sync_key(env.inbox.id).unwrap().as_deref(),
+            Some("101")
+        );
+
+        // 账号 2 自己解析出的身份可正常操作。
+        let expected_b = MessageIdentity::new(account2, &untouched);
+        let prepared_b = prepare_mark(&env.store, &expected_b, true).unwrap();
+        let mock_b = MockTransport::new(vec![MockReply::Ok(mutation_response(
+            "1",
+            "303",
+            vec![(MutationKind::Change, "1:a", "1")],
+        ))]);
+        let outcome = execute_mark(&mock_b, &env.store, prepared_b).unwrap();
+        assert!(outcome.message.read);
+        assert_eq!(outcome.sync_key.as_deref(), Some("303"));
+        assert!(
+            env.store
+                .get_message_exact(&expected_b)
+                .unwrap()
+                .unwrap()
+                .read
+        );
     }
 }

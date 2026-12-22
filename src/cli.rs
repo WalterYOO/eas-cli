@@ -22,13 +22,13 @@ use clap::{Parser, Subcommand};
   eas-cli read 1\n  \
   eas-cli send --to bob@example.com --subject \"hi\" --body \"hello\"\n\n\
 约定：\n  \
-  - list/read/show 等邮件命令默认用文件夹内顺序序号（1 = 最新）；--id 可改用本地数字 id 或 ServerId 唯一前缀。\n  \
+  - read/show/attachments/download/mark/move/delete 等邮件命令默认用文件夹内顺序序号（1 = 最新）；--id 可改用本地数字 id 或 ServerId 唯一前缀。\n  \
   - 密码只存系统凭据库：macOS Keychain / Windows Credential Manager（service=\"eas-cli\"，account=邮箱）；EAS_PASSWORD 可临时覆盖（不安全，仅供脚本/测试）。\n  \
   - 配置文件默认 ~/.config/eas-cli/config.toml（Windows 为 %APPDATA%\\eas-cli\\config.toml，并兼容 ~/.config/eas-cli/config.toml），可用 --config PATH 覆盖；--json 输出结构化 JSON（错误始终写 stderr）。\n  \
-  - 默认文件夹为收件箱（server_id 1）；-f/--folder 接受显示名或 server_id。\n  \
+  - 默认文件夹按文件夹类型解析为收件箱（不依赖 server_id）；-f/--folder 接受显示名或 server_id。\n  \
   - read 默认显示纯文本（为空时自动回退到 HTML 并转可读文本）；read --html 显示原始 HTML 正文。\n  \
-  - S/MIME 收信：未配置 [smime] pfx_path 时，macOS 用登录钥匙串身份（security cms），Windows 用原生证书库 CurrentUser\\My（可用 [smime] cert_thumbprint 指定证书）；配置 pfx_path 时用 openssl（密码来自 pfx_pass_env 默认 EAS_PFX_PASSWORD，仅传子进程环境，不入配置/日志）。\n  \
-  - S/MIME 发信：--sign/--encrypt 使用 [smime] pfx_path 或 --pfx PATH（openssl；密码来自 pfx_pass_env 或 --pfx-pass-stdin）；Windows 未配置 pfx_path 时签名取原生证书库 CurrentUser\\My 身份、加密走原生 CryptoAPI。\n  \
+  - S/MIME 收信：未配置 [smime] pfx_path 时，macOS 用登录钥匙串身份（security cms），Windows 用原生证书库 CurrentUser\\My（可用 [smime] cert_thumbprint 指定证书）；配置 pfx_path 时用 openssl（密码来自 pfx_password_env 默认 EAS_PFX_PASSWORD，仅传子进程环境，不入配置/日志）。\n  \
+  - S/MIME 发信：--sign/--encrypt 使用 [smime] pfx_path 或 --pfx PATH（openssl；密码来自 pfx_password_env 或 --pfx-password-stdin）；Windows 未配置 pfx_path 时签名取原生证书库 CurrentUser\\My 身份、加密走原生 CryptoAPI。\n  \
   - 退出码：0 成功；1 一般/配置/数据库错误；2 用法错误；3 认证失败；4 网络错误；5 协议/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断。"
 )]
 pub struct Cli {
@@ -40,7 +40,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// 静默模式：`sync` 抑制 stderr 进度与 stdout 汇总（与 --json 同用时仍输出 JSON；错误仍写 stderr）
+    /// 静默模式：`sync` 与 `watch` 抑制 stderr 进度与 stdout 汇总（与 --json 同用时仍输出 JSON；错误仍写 stderr）
     #[arg(short = 'q', long = "quiet", global = true)]
     pub quiet: bool,
 

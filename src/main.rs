@@ -39,7 +39,9 @@ use crate::service::smime as smime_service;
 use crate::service::sync as sync_service;
 use crate::service::watch as watch_service;
 use crate::smime::{SignMode, SmimeKind, SmimeResult, SmimeStatus, SystemRunner};
-use crate::store::{FolderStats, SearchResult, SeqMessage, Store, StoredAttachment, StoredMessage};
+use crate::store::{
+    FolderStats, MessageIdentity, SearchResult, SeqMessage, Store, StoredAttachment, StoredMessage,
+};
 use crate::terminal::read_secret_interactive;
 #[cfg(test)]
 use crate::terminal::DropGuard;
@@ -482,7 +484,7 @@ fn validate_target_input(target: &str, by_id: bool) -> Result<()> {
 }
 
 /// 解析邮件 target：默认按文件夹内顺序序号（`folder` 省略为收件箱）；
-/// `by_id = true` 时沿用原有本地 id / ServerId 唯一前缀全局解析。
+/// `by_id = true` 时在当前账号范围内沿用原有本地 id / ServerId 唯一前缀解析。
 fn resolve_cli_target(
     store: &Store,
     account: &AccountConfig,
@@ -772,11 +774,13 @@ fn run_read(
     let config = config::load(config_path)?;
     let account = config.require_account()?;
     let store = open_store()?;
-    let mut message = if latest {
-        resolve_cli_latest(&store, account, folder, reverse)?.message
+    let resolved = if latest {
+        resolve_cli_latest(&store, account, folder, reverse)?
     } else {
-        resolve_cli_target(&store, account, folder, target.unwrap_or_default(), by_id)?.message
+        resolve_cli_target(&store, account, folder, target.unwrap_or_default(), by_id)?
     };
+    let smime_identity = resolved.identity();
+    let mut message = resolved.message;
     let resolve_password =
         |email: &str| keychain::resolve_password(email).map(|(_source, password)| password);
 
@@ -797,12 +801,19 @@ fn run_read(
     }
     let smime_hint = read_service::smime_hint(&message);
     let smime_result = crate::smime::detect_smime(&message).map(|kind| {
-        process_smime_for_message(&config, &store, account, &message, &resolve_password)
-            .unwrap_or_else(|err| smime_service::SmimeOutcome {
-                result: SmimeResult::error_result(kind, err.to_string()),
-                fetched: false,
-            })
-            .result
+        process_smime_for_message(
+            &config,
+            &store,
+            account,
+            &smime_identity,
+            &message,
+            &resolve_password,
+        )
+        .unwrap_or_else(|err| smime_service::SmimeOutcome {
+            result: SmimeResult::error_result(kind, err.to_string()),
+            fetched: false,
+        })
+        .result
     });
     if json {
         let output = ReadOutput {
@@ -1020,21 +1031,33 @@ fn process_smime_for_message(
     config: &config::AppConfig,
     store: &Store,
     account: &AccountConfig,
+    expected: &MessageIdentity,
     message: &StoredMessage,
     resolve_credentials: &dyn Fn(&str) -> Result<String>,
 ) -> Result<smime_service::SmimeOutcome> {
-    let kind = crate::smime::detect_smime(message).ok_or_else(|| {
+    let current = read_service::require_message_exact(store, expected)?;
+    if message.id != expected.message_id
+        || message.folder_id != expected.folder_id
+        || message.server_id != expected.server_id
+    {
+        return Err(Error::Config(format!(
+            "message {} no longer exists or has changed locally; run `eas-cli sync` and retry",
+            expected.message_id
+        )));
+    }
+    let kind = crate::smime::detect_smime(&current).ok_or_else(|| {
         Error::InvalidInput(format!(
             "message {} ({}) is not an S/MIME message",
-            message.id, message.server_id
+            current.id, current.server_id
         ))
     })?;
     let runner = SystemRunner;
-    if smime_service::has_local_smime_attachment(message) {
+    if smime_service::has_local_smime_attachment(&current) {
         return smime_service::decrypt_message(
             store,
+            expected,
             &UnavailableTransport,
-            message,
+            &current,
             &config.smime,
             &runner,
         );
@@ -1042,7 +1065,14 @@ fn process_smime_for_message(
     match resolve_credentials(&account.email) {
         Ok(password) => {
             let transport = Transport::new(TransportConfig::from_account(account, &password));
-            smime_service::decrypt_message(store, &transport, message, &config.smime, &runner)
+            smime_service::decrypt_message(
+                store,
+                expected,
+                &transport,
+                &current,
+                &config.smime,
+                &runner,
+            )
         }
         Err(err) => Ok(smime_service::SmimeOutcome {
             result: SmimeResult {
@@ -1055,7 +1085,7 @@ fn process_smime_for_message(
                 },
                 signer: None,
                 body_text: if kind == SmimeKind::Signed {
-                    message.body_text.clone()
+                    current.body_text.clone()
                 } else {
                     None
                 },
@@ -1081,7 +1111,9 @@ fn run_smime_show(
     let config = config::load(config_path)?;
     let account = config.require_account()?;
     let store = open_store()?;
-    let mut message = resolve_cli_target(&store, account, folder, target, by_id)?.message;
+    let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
+    let smime_identity = resolved.identity();
+    let mut message = resolved.message;
     let kind = crate::smime::detect_smime(&message).ok_or_else(|| {
         Error::InvalidInput(format!(
             "message {} ({}) is not an S/MIME message",
@@ -1094,14 +1126,20 @@ fn run_smime_show(
     if let Some(warning) = &fetch_outcome.warning {
         eprintln!("eas-cli: warning: {warning}");
     }
-    let outcome =
-        match process_smime_for_message(&config, &store, account, &message, &resolve_password) {
-            Ok(outcome) => outcome,
-            Err(err) => smime_service::SmimeOutcome {
-                result: SmimeResult::error_result(kind, err.to_string()),
-                fetched: false,
-            },
-        };
+    let outcome = match process_smime_for_message(
+        &config,
+        &store,
+        account,
+        &smime_identity,
+        &message,
+        &resolve_password,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => smime_service::SmimeOutcome {
+            result: SmimeResult::error_result(kind, err.to_string()),
+            fetched: false,
+        },
+    };
     if json {
         let output = SmimeShowOutput {
             message: SmimeMessageSummary::from_message(&message),
@@ -1131,8 +1169,8 @@ fn run_attachments(
     let account = config.require_account()?;
     let store = open_store()?;
     let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
-    let message_ref = resolved.message.id.to_string();
-    let list = attachments_service::list_attachments(&store, &message_ref)?;
+    let identity = resolved.identity();
+    let list = attachments_service::list_attachments(&store, &identity)?;
 
     if json {
         println!("{}", to_json(&list.attachments)?);
@@ -1157,7 +1195,7 @@ fn run_download(
     let account = config.require_account()?;
     let store = open_store()?;
     let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
-    let message_ref = resolved.message.id.to_string();
+    let identity = resolved.identity();
     let (_source, password) = keychain::resolve_password(&account.email)?;
     let attachments_dir = store::default_attachments_dir().ok_or_else(|| {
         Error::Config("cannot determine attachments directory (HOME unset?)".to_string())
@@ -1166,7 +1204,7 @@ fn run_download(
     let outcome = attachments_service::download_attachment(
         &transport,
         &store,
-        &message_ref,
+        &identity,
         attach_id,
         out_path,
         &attachments_dir,
@@ -1200,9 +1238,9 @@ fn run_mark(
     let account = config.require_account()?;
     let store = open_store()?;
     let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
-    let message_ref = resolved.message.id.to_string();
-    // 先做本地校验（消息解析 / 本地 SyncKey / 请求编码），再解析凭据，避免白问密码。
-    let prepared = mutate_service::prepare_mark(&store, &message_ref, read)?;
+    let identity = resolved.identity();
+    // 先做本地校验（消息身份 / 本地 SyncKey / 请求编码），再解析凭据，避免白问密码。
+    let prepared = mutate_service::prepare_mark(&store, &identity, read)?;
     let (_source, password) = keychain::resolve_password(&account.email)?;
     let transport = Transport::new(TransportConfig::from_account(account, &password));
     let outcome = mutate_service::execute_mark(&transport, &store, prepared)?;
@@ -1228,9 +1266,9 @@ fn run_move(
     let account = config.require_account()?;
     let store = open_store()?;
     let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
-    let message_ref = resolved.message.id.to_string();
-    // 先做本地校验（消息解析 / 目标文件夹 / 请求编码），再解析凭据。
-    let prepared = mutate_service::prepare_move(&store, &message_ref, destination)?;
+    let identity = resolved.identity();
+    // 先做本地校验（消息身份 / 目标文件夹 / 请求编码），再解析凭据。
+    let prepared = mutate_service::prepare_move(&store, &identity, destination)?;
     let (_source, password) = keychain::resolve_password(&account.email)?;
     let transport = Transport::new(TransportConfig::from_account(account, &password));
     let outcome = mutate_service::execute_move(&transport, &store, prepared)?;
@@ -1256,9 +1294,9 @@ fn run_delete(
     let account = config.require_account()?;
     let store = open_store()?;
     let resolved = resolve_cli_target(&store, account, folder, target, by_id)?;
-    let message_ref = resolved.message.id.to_string();
-    // 先做本地校验（消息解析 / 本地 SyncKey / 请求编码），再解析凭据。
-    let prepared = mutate_service::prepare_delete(&store, &message_ref, permanent)?;
+    let identity = resolved.identity();
+    // 先做本地校验（消息身份 / 本地 SyncKey / 请求编码），再解析凭据。
+    let prepared = mutate_service::prepare_delete(&store, &identity, permanent)?;
     let (_source, password) = keychain::resolve_password(&account.email)?;
     let transport = Transport::new(TransportConfig::from_account(account, &password));
     let outcome = mutate_service::execute_delete(&transport, &store, prepared)?;
@@ -1366,7 +1404,6 @@ fn relocate_local_update_detail(
         crate::store::RelocateOutcome::Merged { target_message_id } => {
             ("merged", Some(*target_message_id))
         }
-        crate::store::RelocateOutcome::NotFound => ("not_found", None),
     }
 }
 
@@ -1381,7 +1418,6 @@ fn delete_local_update_detail(
             ("merged", Some(*kept_message_id))
         }
         mutate_service::DeleteLocalUpdate::Deleted => ("deleted", None),
-        mutate_service::DeleteLocalUpdate::NotFound => ("not_found", None),
     }
 }
 
@@ -1894,6 +1930,12 @@ fn fetch_for_read_mode(
     html: bool,
     resolve_credentials: &dyn Fn(&str) -> Result<String>,
 ) -> Result<read_service::ReadFetchOutcome> {
+    let account_id = store
+        .account_by_email(&account.email)?
+        .ok_or_else(|| Error::Config(format!("account {} is not configured", account.email)))?
+        .id;
+    let expected = MessageIdentity::new(account_id, message);
+    read_service::require_message_exact(store, &expected)?;
     let body_empty = message
         .body_text
         .as_deref()
@@ -1929,7 +1971,7 @@ fn fetch_for_read_mode(
             && !read_service::needs_html_fetch(message, false)
         {
             // 纯文本为空但已有完整 HTML 缓存：本地转换，不联网、不取凭据。
-            let html_fallback_used = read_service::apply_html_fallback(store, message)?;
+            let html_fallback_used = read_service::apply_html_fallback(store, &expected, message)?;
             return Ok(read_service::ReadFetchOutcome {
                 html_fallback_used,
                 ..read_service::ReadFetchOutcome::default()
@@ -1958,16 +2000,16 @@ fn fetch_for_read_mode(
         Ok(password) => {
             let transport = Transport::new(TransportConfig::from_account(account, &password));
             if html {
-                read_service::ensure_html_read(store, &transport, message, force_fetch)
+                read_service::ensure_html_read(store, &expected, &transport, message, force_fetch)
             } else {
-                read_service::ensure_read_body(store, &transport, message, force_fetch)
+                read_service::ensure_read_body(store, &expected, &transport, message, force_fetch)
             }
         }
         Err(err) if matches!(err, Error::Auth(_)) && local_content_available => {
             let html_fallback_used = if html {
                 false
             } else {
-                read_service::apply_html_fallback(store, message)?
+                read_service::apply_html_fallback(store, &expected, message)?
             };
             let warning = if html && !html_cached && !body_empty {
                 format!(
@@ -3462,6 +3504,83 @@ mod tests {
         }
     }
 
+    fn persist_stored_message(store: &Store, message: StoredMessage) -> StoredMessage {
+        let account_id = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-12345678",
+                "eascli",
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        let local_paths: Vec<Option<String>> = message
+            .attachments
+            .iter()
+            .map(|attachment| attachment.local_path.clone())
+            .collect();
+        let id = store
+            .upsert_message(
+                folders[0].id,
+                &NewMessage {
+                    server_id: message.server_id,
+                    subject: message.subject,
+                    from_addr: message.from_addr,
+                    to_addrs: message.to_addrs,
+                    cc_addrs: message.cc_addrs,
+                    received_at: message.received_at,
+                    read: message.read,
+                    importance: message.importance,
+                    message_class: message.message_class,
+                    body_text: message.body_text,
+                    body_state: message.body_state,
+                    has_attachments: !message.attachments.is_empty(),
+                    smime: message.smime,
+                    attachments: message
+                        .attachments
+                        .iter()
+                        .map(|attachment| crate::store::NewAttachment {
+                            display_name: attachment.display_name.clone(),
+                            file_reference: attachment.file_reference.clone(),
+                            size: attachment.size,
+                            is_inline: attachment.is_inline,
+                            content_id: attachment.content_id.clone(),
+                        })
+                        .collect(),
+                    present: crate::eas::models::PresentFields::all(),
+                },
+            )
+            .unwrap();
+        let mut stored = store.get_message(id).unwrap().unwrap();
+        if local_paths.iter().any(Option::is_some) {
+            let identity = MessageIdentity::new(account_id, &stored);
+            for (attachment, local_path) in stored.attachments.iter().zip(local_paths) {
+                if let Some(local_path) = local_path {
+                    assert!(store
+                        .update_attachment_local_path(
+                            &identity,
+                            attachment.id,
+                            &attachment.file_reference,
+                            &local_path,
+                        )
+                        .unwrap());
+                }
+            }
+            stored = store.get_message(id).unwrap().unwrap();
+        }
+        stored
+    }
+
     #[test]
     fn truncation_and_width_helpers_handle_cjk() {
         assert_eq!(display_width("abc"), 3);
@@ -3998,9 +4117,10 @@ mod tests {
             device_type: "eascli".to_string(),
         };
 
-        let mut message = sample_stored_message(1);
-        message.body_state = "partial".to_string();
-        message.body_text = Some("locally cached body".to_string());
+        let mut sample = sample_stored_message(1);
+        sample.body_state = "partial".to_string();
+        sample.body_text = Some("locally cached body".to_string());
+        let mut message = persist_stored_message(&store, sample);
         let calls = Cell::new(0);
         let outcome = fetch_for_read(&store, &account, &mut message, false, &|_email| {
             calls.set(calls.get() + 1);
@@ -4017,9 +4137,10 @@ mod tests {
         assert_eq!(calls.get(), 1);
 
         // 本地没有正文时 Auth 错误仍然返回错误。
-        let mut empty = sample_stored_message(2);
-        empty.body_state = "missing".to_string();
-        empty.body_text = None;
+        let mut empty_sample = sample_stored_message(2);
+        empty_sample.body_state = "missing".to_string();
+        empty_sample.body_text = None;
+        let mut empty = persist_stored_message(&store, empty_sample);
         let err = fetch_for_read(&store, &account, &mut empty, false, &|_email| {
             Err(Error::Auth("no password stored".to_string()))
         })
@@ -4032,6 +4153,124 @@ mod tests {
         })
         .expect_err("non-auth error should propagate");
         assert!(matches!(err, Error::Config(_)), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_for_read_rejects_stale_and_cross_account_identity_before_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-stale-identity",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account_id = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-12345678",
+                "eascli",
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        let folder_id = folders[0].id;
+        let id_a = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "1:abc".to_string(),
+                    subject: Some("A".to_string()),
+                    body_text: Some("part A".to_string()),
+                    body_state: "partial".to_string(),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        let mut message_a = store.get_message(id_a).unwrap().unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+
+        store
+            .apply_sync_page(
+                folder_id,
+                None,
+                &[],
+                &[],
+                &["1:abc".to_string()],
+                "2026-12-20T10:01:00.000Z",
+            )
+            .unwrap();
+        let account2 = store
+            .upsert_account(
+                "bob@example.com",
+                "mail.example.com",
+                "eascli-87654321",
+                "eascli",
+            )
+            .unwrap();
+        let folders2 = store
+            .upsert_folders(
+                account2,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        let id_b = store
+            .upsert_message(
+                folders2[0].id,
+                &NewMessage {
+                    server_id: "1:abc".to_string(),
+                    subject: Some("Sensitive B".to_string()),
+                    body_text: Some("Sensitive B body".to_string()),
+                    body_state: "missing".to_string(),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(id_b, id_a, "SQLite should reuse the deleted message id");
+
+        let calls = Cell::new(0);
+        let err = fetch_for_read(&store, &account, &mut message_a, false, &|_email| {
+            calls.set(calls.get() + 1);
+            Ok("should-not-be-used".to_string())
+        })
+        .expect_err("stale identity must fail");
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(!err.to_string().contains("Sensitive B"), "{err}");
+        assert!(!err.to_string().contains("bob@example.com"), "{err}");
+        assert_eq!(calls.get(), 0);
+
+        // 即使把另一账号的当前消息快照交给当前账号的读取入口，也必须在取凭据前拒绝。
+        let mut message_b = store.get_message(id_b).unwrap().unwrap();
+        let err = fetch_for_read(&store, &account, &mut message_b, false, &|_email| {
+            calls.set(calls.get() + 1);
+            Ok("should-not-be-used".to_string())
+        })
+        .expect_err("cross-account snapshot must fail");
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert_eq!(calls.get(), 0);
+        let b = store.get_message(id_b).unwrap().unwrap();
+        assert_eq!(b.subject.as_deref(), Some("Sensitive B"));
+        assert_eq!(b.body_text.as_deref(), Some("Sensitive B body"));
+        assert_eq!(b.body_state, "missing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4074,8 +4313,11 @@ mod tests {
                 },
             )
             .unwrap();
+        let account_id = store.folder_by_id(folder_id).unwrap().unwrap().account_id;
+        let identity =
+            MessageIdentity::new(account_id, &store.get_message(message_id).unwrap().unwrap());
         store
-            .update_message_html(message_id, "<p>Cached <b>HTML</b></p>", "full")
+            .update_message_html(&identity, "<p>Cached <b>HTML</b></p>", "full")
             .unwrap();
         let account = AccountConfig {
             email: "alice@example.com".to_string(),
@@ -4135,8 +4377,10 @@ mod tests {
                 },
             )
             .unwrap();
+        let partial_identity =
+            MessageIdentity::new(account_id, &store.get_message(partial_id).unwrap().unwrap());
         store
-            .update_message_html(partial_id, "<p>partial</p>", "partial")
+            .update_message_html(&partial_identity, "<p>partial</p>", "partial")
             .unwrap();
         let mut message = store.get_message(partial_id).unwrap().unwrap();
         assert_eq!(message.html_state, "partial");
@@ -4220,8 +4464,8 @@ mod tests {
             device_id: "eascli-12345678".to_string(),
             device_type: "eascli".to_string(),
         };
-        let mut message = sample_stored_message(3);
-        message.attachments = vec![StoredAttachment {
+        let mut sample = sample_stored_message(3);
+        sample.attachments = vec![StoredAttachment {
             id: 1,
             display_name: Some("smime.p7m".to_string()),
             file_reference: "ref-p7m".to_string(),
@@ -4230,8 +4474,9 @@ mod tests {
             content_id: None,
             local_path: None,
         }];
-        message.body_state = "missing".to_string();
-        message.body_text = None;
+        sample.body_state = "missing".to_string();
+        sample.body_text = None;
+        let mut message = persist_stored_message(&store, sample);
         let calls = Cell::new(0);
         let outcome = fetch_for_read(&store, &account, &mut message, false, &|_email| {
             calls.set(calls.get() + 1);
@@ -4277,8 +4522,8 @@ mod tests {
             device_id: "eascli-12345678".to_string(),
             device_type: "eascli".to_string(),
         };
-        let mut message = sample_stored_message(4);
-        message.attachments = vec![StoredAttachment {
+        let mut sample = sample_stored_message(4);
+        sample.attachments = vec![StoredAttachment {
             id: 1,
             display_name: Some("smime.p7s".to_string()),
             file_reference: "ref-p7s".to_string(),
@@ -4287,8 +4532,9 @@ mod tests {
             content_id: None,
             local_path: Some(p7s.to_string_lossy().into_owned()),
         }];
-        message.body_state = "missing".to_string();
-        message.body_text = None;
+        sample.body_state = "missing".to_string();
+        sample.body_text = None;
+        let mut message = persist_stored_message(&store, sample);
         assert!(smime_service::has_local_smime_attachment(&message));
         let outcome = fetch_for_read(&store, &account, &mut message, false, &|_email| {
             Err(Error::Auth("no password stored".to_string()))
@@ -4323,11 +4569,19 @@ mod tests {
             content_id: None,
             local_path: None,
         }];
+        let message = persist_stored_message(&store, message);
+        let account_id = store
+            .account_by_email(&account.email)
+            .unwrap()
+            .expect("account")
+            .id;
+        let identity = MessageIdentity::new(account_id, &message);
         let config = config::AppConfig::default();
-        let outcome = process_smime_for_message(&config, &store, &account, &message, &|_email| {
-            Err(Error::Auth("no password stored".to_string()))
-        })
-        .expect("should degrade to error outcome");
+        let outcome =
+            process_smime_for_message(&config, &store, &account, &identity, &message, &|_email| {
+                Err(Error::Auth("no password stored".to_string()))
+            })
+            .expect("should degrade to error outcome");
         assert_eq!(outcome.result.kind, SmimeKind::Encrypted);
         assert_eq!(outcome.result.status, SmimeStatus::Unverified);
         let error = outcome.result.error.expect("error");

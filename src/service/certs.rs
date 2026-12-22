@@ -966,6 +966,14 @@ mod tests {
         );
         let err = validate_certificate(&wrong_email, "alice@example.com", now).unwrap_err();
         assert!(err.contains("do not match"), "err={err}");
+        assert!(
+            err.contains(
+                "certificate email addresses [bob@example.com] do not match alice@example.com"
+            ),
+            "err={err}"
+        );
+        assert!(err.contains("bob@example.com"), "err={err}");
+        assert!(err.contains("alice@example.com"), "err={err}");
 
         let ecdh = sample_info(
             "alice@example.com",

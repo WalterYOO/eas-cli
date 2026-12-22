@@ -124,6 +124,27 @@ pub struct SeqMessage {
     pub message: StoredMessage,
 }
 
+/// 已解析消息的完整本地身份：状态变更与正文/附件写入必须同时匹配全部字段，
+/// 避免 SQLite 复用 `INTEGER PRIMARY KEY` 后误改另一账号的新行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageIdentity {
+    pub account_id: i64,
+    pub folder_id: i64,
+    pub message_id: i64,
+    pub server_id: String,
+}
+
+impl MessageIdentity {
+    pub fn new(account_id: i64, message: &StoredMessage) -> Self {
+        Self {
+            account_id,
+            folder_id: message.folder_id,
+            message_id: message.id,
+            server_id: message.server_id.clone(),
+        }
+    }
+}
+
 /// [`Store::get_message_by_ref`] 的查找结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageLookup {
@@ -141,8 +162,23 @@ pub enum RelocateOutcome {
     /// 目标文件夹已存在相同 `(folder_id, new_server_id)` 的消息行：
     /// 保留目标行、删除源行（目标行及其附件/`local_path` 优先）。
     Merged { target_message_id: i64 },
-    /// 找不到源消息行（未做任何修改）。
-    NotFound,
+}
+
+/// [`Store::apply_delete_local_update`] 的结果（与 SyncKey 保存同事务提交）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteLocalOutcome {
+    /// 软删除后本地行已移动到已删除文件夹（保留附件/正文/`local_path`）。
+    Relocated {
+        folder_id: i64,
+        new_server_id: String,
+    },
+    /// 已删除文件夹中已存在同 ServerId 行：保留目标行，删除源行。
+    Merged {
+        kept_message_id: i64,
+        new_server_id: String,
+    },
+    /// 已从本地删除源行（永久删除，或无法推导/缺少已删除文件夹时的软删除）。
+    Deleted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,6 +363,7 @@ impl Store {
         Ok(folder)
     }
 
+    #[cfg(test)]
     pub fn folder_by_server_id(
         &self,
         account_id: i64,
@@ -444,6 +481,7 @@ impl Store {
         Ok(key)
     }
 
+    #[cfg(test)]
     pub fn save_sync_key(&self, folder_id: i64, sync_key: &str) -> Result<()> {
         save_sync_key_on(&self.conn, folder_id, sync_key, &now_utc_iso())
     }
@@ -504,29 +542,48 @@ impl Store {
     }
 
     /// 更新消息正文并标记 `body_state='full'`。返回是否找到该消息。
-    pub fn update_message_body(&self, message_id: i64, body_text: &str) -> Result<bool> {
-        self.update_message_body_with_state(message_id, body_text, BODY_STATE_FULL)
+    pub fn update_message_body(&self, expected: &MessageIdentity, body_text: &str) -> Result<bool> {
+        self.update_message_body_with_state(expected, body_text, BODY_STATE_FULL)
     }
 
     /// 更新消息正文与状态（例如 Fetch 截断时保存部分正文，不标记 full）。
+    /// 仅当消息仍匹配完整身份时更新。
     pub fn update_message_body_with_state(
         &self,
-        message_id: i64,
+        expected: &MessageIdentity,
         body_text: &str,
         body_state: &str,
     ) -> Result<bool> {
         let updated = self.conn.execute(
-            "UPDATE message SET body_text = ?1, body_state = ?2 WHERE id = ?3",
-            params![body_text, body_state, message_id],
+            "UPDATE message SET body_text = ?1, body_state = ?2
+             WHERE id = ?3 AND folder_id = ?4 AND server_id = ?5
+               AND folder_id IN (SELECT id FROM folder WHERE account_id = ?6 AND id = ?4)",
+            params![
+                body_text,
+                body_state,
+                expected.message_id,
+                expected.folder_id,
+                expected.server_id,
+                expected.account_id
+            ],
         )?;
-        Ok(updated > 0)
+        if updated == 1 {
+            Ok(true)
+        } else if updated == 0 {
+            Ok(false)
+        } else {
+            Err(Error::Db(format!(
+                "updating message {} affected {updated} rows",
+                expected.message_id
+            )))
+        }
     }
 
     /// 更新 HTML 正文与 `html_state`（不降级：已有 `full` 不会被 partial/missing 覆盖；
-    /// 空 HTML 不覆盖已有内容）。返回是否找到并更新该消息。
+    /// 空 HTML 不覆盖已有内容）。返回是否找到并更新该消息；仅匹配完整身份。
     pub fn update_message_html(
         &self,
-        message_id: i64,
+        expected: &MessageIdentity,
         body_html: &str,
         html_state: &str,
     ) -> Result<bool> {
@@ -536,8 +593,15 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let Some((old_html, old_state)) = tx
             .query_row(
-                "SELECT body_html, html_state FROM message WHERE id = ?1",
-                params![message_id],
+                "SELECT m.body_html, m.html_state FROM message m
+                 JOIN folder f ON f.id = m.folder_id
+                 WHERE m.id = ?1 AND m.folder_id = ?2 AND m.server_id = ?3 AND f.account_id = ?4",
+                params![
+                    expected.message_id,
+                    expected.folder_id,
+                    expected.server_id,
+                    expected.account_id
+                ],
                 |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()?
@@ -546,10 +610,25 @@ impl Store {
         };
         let (new_html, new_state) =
             merge_html(old_html.as_deref(), &old_state, body_html, html_state);
-        tx.execute(
-            "UPDATE message SET body_html = ?1, html_state = ?2 WHERE id = ?3",
-            params![new_html, new_state, message_id],
+        let updated = tx.execute(
+            "UPDATE message SET body_html = ?1, html_state = ?2
+             WHERE id = ?3 AND folder_id = ?4 AND server_id = ?5
+               AND folder_id IN (SELECT id FROM folder WHERE account_id = ?6 AND id = ?4)",
+            params![
+                new_html,
+                new_state,
+                expected.message_id,
+                expected.folder_id,
+                expected.server_id,
+                expected.account_id
+            ],
         )?;
+        if updated != 1 {
+            return Err(Error::Db(format!(
+                "updating HTML for message {} affected {updated} rows",
+                expected.message_id
+            )));
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -558,10 +637,10 @@ impl Store {
     ///
     /// 合并语义与 [`Store::update_message_html`] / [`Store::update_message_body_with_state`]
     /// 一致：`html_state='full'` 不降级；已有非空 `body_text` 时遵循 `full` 不降级。
-    /// 空 HTML 不更新任何列，返回 `false`。
+    /// 空 HTML 不更新任何列，返回 `false`；仅匹配完整身份。
     pub fn update_message_html_and_body(
         &self,
-        message_id: i64,
+        expected: &MessageIdentity,
         body_html: &str,
         html_state: &str,
         body_text: &str,
@@ -573,8 +652,15 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let Some((old_html, old_html_state, old_body, old_body_state)) = tx
             .query_row(
-                "SELECT body_html, html_state, body_text, body_state FROM message WHERE id = ?1",
-                params![message_id],
+                "SELECT m.body_html, m.html_state, m.body_text, m.body_state FROM message m
+                 JOIN folder f ON f.id = m.folder_id
+                 WHERE m.id = ?1 AND m.folder_id = ?2 AND m.server_id = ?3 AND f.account_id = ?4",
+                params![
+                    expected.message_id,
+                    expected.folder_id,
+                    expected.server_id,
+                    expected.account_id
+                ],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
@@ -607,37 +693,78 @@ impl Store {
                 Some(body_text),
             )
         };
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE message SET body_html = ?1, html_state = ?2, body_text = ?3, body_state = ?4
-             WHERE id = ?5",
+             WHERE id = ?5 AND folder_id = ?6 AND server_id = ?7
+               AND folder_id IN (SELECT id FROM folder WHERE account_id = ?8 AND id = ?6)",
             params![
                 new_html,
                 new_html_state,
                 new_body,
                 new_body_state,
-                message_id
+                expected.message_id,
+                expected.folder_id,
+                expected.server_id,
+                expected.account_id
             ],
         )?;
+        if updated != 1 {
+            return Err(Error::Db(format!(
+                "updating HTML/body for message {} affected {updated} rows",
+                expected.message_id
+            )));
+        }
         tx.commit()?;
         Ok(true)
     }
 
     /// 记录附件已下载到本地的路径。
     ///
-    /// 返回 `true` 表示更新成功；`false` 表示找不到该附件行，调用方应视为失败
-    /// （不得静默忽略，需报错并清理/报告已写文件）。
+    /// 必须同时匹配 `attachment.id`、`message_id`、`file_reference` 以及消息的完整
+    /// 账号/文件夹/ServerId 身份；影响行数不为 1（附件或宿主消息已变化/不存在）时
+    /// 返回错误，调用方必须按失败处理并清理/还原已写文件。
     pub fn update_attachment_local_path(
         &self,
+        expected: &MessageIdentity,
         attachment_id: i64,
+        file_reference: &str,
         local_path: &str,
     ) -> Result<bool> {
         let updated = self.conn.execute(
-            "UPDATE attachment SET local_path = ?1 WHERE id = ?2",
-            params![local_path, attachment_id],
+            "UPDATE attachment
+             SET local_path = ?1
+             WHERE id = ?2 AND message_id = ?3 AND file_reference = ?4
+               AND EXISTS (
+                   SELECT 1 FROM message m JOIN folder f ON f.id = m.folder_id
+                   WHERE m.id = ?3 AND m.folder_id = ?5 AND m.server_id = ?6
+                     AND f.account_id = ?7
+               )",
+            params![
+                local_path,
+                attachment_id,
+                expected.message_id,
+                file_reference,
+                expected.folder_id,
+                expected.server_id,
+                expected.account_id
+            ],
         )?;
-        Ok(updated > 0)
+        if updated == 1 {
+            Ok(true)
+        } else if updated == 0 {
+            Err(Error::Config(format!(
+                "attachment row not found or message identity changed for attachment {attachment_id} \
+                 in message {}; run `eas-cli sync` and retry",
+                expected.message_id
+            )))
+        } else {
+            Err(Error::Db(format!(
+                "updating attachment {attachment_id} affected {updated} rows"
+            )))
+        }
     }
 
+    #[cfg(test)]
     pub fn get_message(&self, message_id: i64) -> Result<Option<StoredMessage>> {
         let mut base = self
             .conn
@@ -654,6 +781,7 @@ impl Store {
     }
 
     /// 按 `<id>` 查找消息：纯数字先按本地 message id（若存在），否则按 ServerId 唯一前缀。
+    #[cfg(test)]
     pub fn get_message_by_ref(&self, id_or_server_id_prefix: &str) -> Result<MessageLookup> {
         let query = id_or_server_id_prefix.trim();
         if query.is_empty() {
@@ -674,6 +802,112 @@ impl Store {
             ))),
             _ => Ok(MessageLookup::Ambiguous(matches)),
         }
+    }
+
+    /// 按 `<id>` 查找**当前账号**的消息：纯数字先按本地 message id（若存在，且属于该账号），
+    /// 否则按该账号文件夹内 ServerId 唯一前缀。其他账号的消息视为不存在。
+    pub fn get_message_by_ref_for_account(
+        &self,
+        account_id: i64,
+        id_or_server_id_prefix: &str,
+    ) -> Result<MessageLookup> {
+        let query = id_or_server_id_prefix.trim();
+        if query.is_empty() {
+            return Ok(MessageLookup::NotFound);
+        }
+        if query.chars().all(|ch| ch.is_ascii_digit()) {
+            if let Ok(id) = query.parse::<i64>() {
+                if let Some(message) = self.get_message_for_account(account_id, id)? {
+                    return Ok(MessageLookup::Found(Box::new(message)));
+                }
+            }
+        }
+        let matches = self.find_messages_by_server_id_prefix_for_account(account_id, query)?;
+        match matches.len() {
+            0 => Ok(MessageLookup::NotFound),
+            1 => Ok(MessageLookup::Found(Box::new(
+                matches.into_iter().next().expect("one match"),
+            ))),
+            _ => Ok(MessageLookup::Ambiguous(matches)),
+        }
+    }
+
+    /// 按本地 message id 查找消息，但仅当它属于 `account_id` 的文件夹。
+    pub fn get_message_for_account(
+        &self,
+        account_id: i64,
+        message_id: i64,
+    ) -> Result<Option<StoredMessage>> {
+        let mut message = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM message \
+                     WHERE id = ?1 AND folder_id IN (SELECT id FROM folder WHERE account_id = ?2)"
+                ),
+                params![message_id, account_id],
+                map_message_base,
+            )
+            .optional()?;
+        if let Some(message) = &mut message {
+            message.attachments = attachments_for(&self.conn, message.id)?;
+        }
+        Ok(message)
+    }
+
+    /// 按完整身份精确查找消息（id + folder_id + server_id + account_id）。
+    ///
+    /// 任一字段不匹配（包括 id 被复用）都返回 `None`；供状态变更/正文/附件写入前
+    /// 复查已解析的消息身份。
+    pub fn get_message_exact(&self, expected: &MessageIdentity) -> Result<Option<StoredMessage>> {
+        let mut message = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {SEARCH_MESSAGE_COLUMNS} FROM message m \
+                     JOIN folder f ON f.id = m.folder_id \
+                     WHERE m.id = ?1 AND m.folder_id = ?2 AND m.server_id = ?3 \
+                       AND f.account_id = ?4"
+                ),
+                params![
+                    expected.message_id,
+                    expected.folder_id,
+                    expected.server_id,
+                    expected.account_id
+                ],
+                map_message_base,
+            )
+            .optional()?;
+        if let Some(message) = &mut message {
+            message.attachments = attachments_for(&self.conn, message.id)?;
+        }
+        Ok(message)
+    }
+
+    /// ServerId 唯一前缀匹配，限定 `account_id` 自己的文件夹。精确、区分大小写。
+    pub fn find_messages_by_server_id_prefix_for_account(
+        &self,
+        account_id: i64,
+        prefix: &str,
+    ) -> Result<Vec<StoredMessage>> {
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM message
+             WHERE folder_id IN (SELECT id FROM folder WHERE account_id = ?2)
+               AND substr(server_id, 1, length(?1)) = ?1
+             ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(params![prefix, account_id], map_message_base)?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row?);
+        }
+        for message in &mut messages {
+            message.attachments = attachments_for(&self.conn, message.id)?;
+        }
+        Ok(messages)
     }
 
     #[cfg(test)]
@@ -699,6 +933,7 @@ impl Store {
     }
 
     /// ServerId 唯一前缀匹配（可选限定 folder）。精确、区分大小写。
+    #[cfg(test)]
     pub fn find_messages_by_server_id_prefix(
         &self,
         prefix: &str,
@@ -967,91 +1202,159 @@ impl Store {
 
     // ---- 状态变更 ----
 
-    /// 更新消息已读状态。返回是否找到并更新该消息（0 行视为未找到）。
-    pub fn update_message_read(&self, message_id: i64, read: bool) -> Result<bool> {
-        let updated = self.conn.execute(
-            "UPDATE message SET read = ?1 WHERE id = ?2",
-            params![read, message_id],
-        )?;
-        Ok(updated > 0)
+    /// 更新消息已读状态（仅匹配完整身份）。返回是否找到并更新该消息。
+    #[cfg(test)]
+    pub fn update_message_read(&self, expected: &MessageIdentity, read: bool) -> Result<bool> {
+        update_message_read_on(&self.conn, expected, read)
+    }
+
+    /// 原子提交 mark 的本地更新：保存响应 SyncKey 与更新 `message.read`。
+    ///
+    /// 消息已消失或身份变化（id 被另一账号/文件夹复用）时返回错误且**不修改**
+    /// SyncKey/消息（事务回滚）；任一步失败同样整体回滚。
+    pub fn apply_mark_local_update(
+        &self,
+        expected: &MessageIdentity,
+        sync_key: &str,
+        read: bool,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let updated = update_message_read_on(&tx, expected, read)?;
+        if !updated {
+            return Err(message_identity_changed_error(expected));
+        }
+        save_sync_key_on(&tx, expected.folder_id, sync_key, &now_utc_iso())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 原子提交 delete 的本地更新：保存响应 SyncKey 与删除/relocate 本地消息。
+    ///
+    /// 消息已消失或身份变化时返回错误且不修改 SyncKey（事务回滚）；
+    /// 任一步失败同样整体回滚。
+    pub fn apply_delete_local_update(
+        &self,
+        expected: &MessageIdentity,
+        sync_key: &str,
+        permanent: bool,
+    ) -> Result<DeleteLocalOutcome> {
+        let tx = self.conn.unchecked_transaction()?;
+        let message_row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT m.folder_id, m.server_id FROM message m
+                 JOIN folder f ON f.id = m.folder_id
+                 WHERE m.id = ?1 AND m.folder_id = ?2 AND m.server_id = ?3
+                   AND f.account_id = ?4",
+                params![
+                    expected.message_id,
+                    expected.folder_id,
+                    expected.server_id,
+                    expected.account_id
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((source_folder_id, message_server_id)) = message_row else {
+            return Err(message_identity_changed_error(expected));
+        };
+
+        let outcome = if permanent {
+            if delete_message_by_id_on(&tx, expected)? {
+                DeleteLocalOutcome::Deleted
+            } else {
+                return Err(Error::Db(format!(
+                    "deleting message {} affected 0 rows",
+                    expected.message_id
+                )));
+            }
+        } else {
+            let source_folder: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT account_id, server_id FROM folder WHERE id = ?1",
+                    params![source_folder_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((account_id, source_folder_server_id)) = source_folder else {
+                return Err(Error::Db(format!(
+                    "message {} references missing folder {}",
+                    expected.message_id, source_folder_id
+                )));
+            };
+            let deleted_folder = deleted_folder_for_account_on(&tx, account_id)?;
+            let relocated = match deleted_folder {
+                Some((deleted_folder_id, deleted_folder_server_id)) => derive_deleted_server_id(
+                    &source_folder_server_id,
+                    &message_server_id,
+                    &deleted_folder_server_id,
+                )
+                .and_then(|new_server_id| {
+                    // 源已在已删除文件夹里（或推导出的新 ServerId 与原 ServerId 相同）：
+                    // 不能做 no-op relocate，按本地删除处理。
+                    if source_folder_id == deleted_folder_id
+                        || source_folder_server_id == deleted_folder_server_id
+                        || new_server_id == message_server_id
+                    {
+                        return None;
+                    }
+                    Some((deleted_folder_id, new_server_id))
+                }),
+                None => None,
+            };
+            if let Some((deleted_folder_id, new_server_id)) = relocated {
+                match relocate_message_on(&tx, expected, deleted_folder_id, &new_server_id)? {
+                    RelocateOutcome::Moved => DeleteLocalOutcome::Relocated {
+                        folder_id: deleted_folder_id,
+                        new_server_id,
+                    },
+                    RelocateOutcome::Merged { target_message_id } => DeleteLocalOutcome::Merged {
+                        kept_message_id: target_message_id,
+                        new_server_id,
+                    },
+                }
+            } else if delete_message_by_id_on(&tx, expected)? {
+                DeleteLocalOutcome::Deleted
+            } else {
+                return Err(Error::Db(format!(
+                    "deleting message {} affected 0 rows",
+                    expected.message_id
+                )));
+            }
+        };
+
+        save_sync_key_on(&tx, source_folder_id, sync_key, &now_utc_iso())?;
+        tx.commit()?;
+        Ok(outcome)
     }
 
     /// 把消息行移动到目标文件夹并更新 ServerId。
     ///
     /// 直接更新 `message.folder_id`/`server_id`（不删重建），因此本地 message id、
     /// 正文、元数据与附件（含 `attachment.local_path`）都保持不变。
+    /// 源消息必须仍匹配 `expected` 的完整身份，目标文件夹必须属于同一账号。
     ///
     /// - `new_server_id` 为空 → [`Error::InvalidInput`]；
-    /// - 目标 folder 不存在 → [`Error::InvalidInput`]；
-    /// - 源消息不存在 → [`RelocateOutcome::NotFound`]；
+    /// - 目标 folder 不存在或属于其它账号 → [`Error::InvalidInput`]；
+    /// - 源消息不存在/身份已变化 → 错误；
     /// - 目标文件夹已存在相同 `(folder_id, new_server_id)` 的消息行 →
     ///   保留目标行、删除源行（源行附件随外键级联删除），返回
     ///   [`RelocateOutcome::Merged`]，不会触发 UNIQUE 冲突。
     pub fn relocate_message(
         &self,
-        message_id: i64,
+        expected: &MessageIdentity,
         dest_folder_id: i64,
         new_server_id: &str,
     ) -> Result<RelocateOutcome> {
-        let new_server_id = new_server_id.trim();
-        if new_server_id.is_empty() {
-            return Err(Error::InvalidInput(
-                "destination server_id must not be empty".to_string(),
-            ));
-        }
         let tx = self.conn.unchecked_transaction()?;
-        let folder_exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM folder WHERE id = ?1)",
-            params![dest_folder_id],
-            |row| row.get(0),
-        )?;
-        if !folder_exists {
-            return Err(Error::InvalidInput(format!(
-                "destination folder not found: id {dest_folder_id}"
-            )));
-        }
-        let source_folder_id: Option<i64> = tx
-            .query_row(
-                "SELECT folder_id FROM message WHERE id = ?1",
-                params![message_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(_source_folder_id) = source_folder_id else {
-            return Ok(RelocateOutcome::NotFound);
-        };
-        let existing_target: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM message WHERE folder_id = ?1 AND server_id = ?2",
-                params![dest_folder_id, new_server_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let outcome = match existing_target {
-            Some(target_id) if target_id != message_id => {
-                tx.execute("DELETE FROM message WHERE id = ?1", params![message_id])?;
-                RelocateOutcome::Merged {
-                    target_message_id: target_id,
-                }
-            }
-            _ => {
-                tx.execute(
-                    "UPDATE message SET folder_id = ?1, server_id = ?2 WHERE id = ?3",
-                    params![dest_folder_id, new_server_id, message_id],
-                )?;
-                RelocateOutcome::Moved
-            }
-        };
+        let outcome = relocate_message_on(&tx, expected, dest_folder_id, new_server_id)?;
         tx.commit()?;
         Ok(outcome)
     }
 
-    /// 按本地 message id 删除消息（附件级联删除）。返回是否找到并删除。
-    pub fn delete_message_by_id(&self, message_id: i64) -> Result<bool> {
-        let deleted = self
-            .conn
-            .execute("DELETE FROM message WHERE id = ?1", params![message_id])?;
-        Ok(deleted > 0)
+    /// 按完整身份删除消息（附件级联删除）。返回是否找到并删除。
+    #[cfg(test)]
+    pub fn delete_message_by_id(&self, expected: &MessageIdentity) -> Result<bool> {
+        delete_message_by_id_on(&self.conn, expected)
     }
 }
 
@@ -1131,13 +1434,20 @@ fn decode_addr_list(raw: Option<String>) -> Vec<String> {
     }
 }
 
+fn message_identity_changed_error(expected: &MessageIdentity) -> Error {
+    Error::Config(format!(
+        "message {} no longer exists or has changed locally; run `eas-cli sync` and retry",
+        expected.message_id
+    ))
+}
+
 fn save_sync_key_on(
     conn: &Connection,
     folder_id: i64,
     sync_key: &str,
     updated_at: &str,
 ) -> Result<()> {
-    conn.execute(
+    let affected = conn.execute(
         "INSERT INTO sync_state (folder_id, sync_key, updated_at)
          VALUES (?1, ?2, ?3)
          ON CONFLICT(folder_id) DO UPDATE SET
@@ -1145,7 +1455,200 @@ fn save_sync_key_on(
              updated_at = excluded.updated_at",
         params![folder_id, sync_key, updated_at],
     )?;
+    if affected != 1 {
+        return Err(Error::Db(format!(
+            "saving SyncKey for folder {folder_id} affected {affected} rows"
+        )));
+    }
     Ok(())
+}
+
+fn update_message_read_on(
+    conn: &Connection,
+    expected: &MessageIdentity,
+    read: bool,
+) -> Result<bool> {
+    let updated = conn.execute(
+        "UPDATE message SET read = ?1
+         WHERE id = ?2 AND folder_id = ?3 AND server_id = ?4
+           AND folder_id IN (SELECT id FROM folder WHERE account_id = ?5 AND id = ?3)",
+        params![
+            read,
+            expected.message_id,
+            expected.folder_id,
+            expected.server_id,
+            expected.account_id
+        ],
+    )?;
+    if updated > 1 {
+        return Err(Error::Db(format!(
+            "updating read state for message {} affected {updated} rows",
+            expected.message_id
+        )));
+    }
+    Ok(updated == 1)
+}
+
+fn deleted_folder_for_account_on(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<Option<(i64, String)>> {
+    let by_type: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, server_id FROM folder
+             WHERE account_id = ?1 AND type = 4 ORDER BY id ASC LIMIT 1",
+            params![account_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if by_type.is_some() {
+        return Ok(by_type);
+    }
+    let by_server_id = conn
+        .query_row(
+            "SELECT id, server_id FROM folder WHERE account_id = ?1 AND server_id = '4'",
+            params![account_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(by_server_id)
+}
+
+pub(crate) fn derive_deleted_server_id(
+    src_folder_server_id: &str,
+    src_server_id: &str,
+    deleted_folder_server_id: &str,
+) -> Option<String> {
+    if src_folder_server_id.is_empty() || deleted_folder_server_id.is_empty() {
+        return None;
+    }
+    let prefix = format!("{src_folder_server_id}:");
+    let suffix = src_server_id.strip_prefix(&prefix)?;
+    if suffix.is_empty() {
+        return None;
+    }
+    Some(format!("{deleted_folder_server_id}:{suffix}"))
+}
+
+fn relocate_message_on(
+    conn: &Connection,
+    expected: &MessageIdentity,
+    dest_folder_id: i64,
+    new_server_id: &str,
+) -> Result<RelocateOutcome> {
+    let new_server_id = new_server_id.trim();
+    if new_server_id.is_empty() {
+        return Err(Error::InvalidInput(
+            "destination server_id must not be empty".to_string(),
+        ));
+    }
+    let dest_account: Option<i64> = conn
+        .query_row(
+            "SELECT account_id FROM folder WHERE id = ?1",
+            params![dest_folder_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(dest_account) = dest_account else {
+        return Err(Error::InvalidInput(format!(
+            "destination folder not found: id {dest_folder_id}"
+        )));
+    };
+    if dest_account != expected.account_id {
+        return Err(Error::InvalidInput(format!(
+            "destination folder {dest_folder_id} does not belong to the current account"
+        )));
+    }
+    let source_exists: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM message m JOIN folder f ON f.id = m.folder_id
+             WHERE m.id = ?1 AND m.folder_id = ?2 AND m.server_id = ?3 AND f.account_id = ?4
+         )",
+        params![
+            expected.message_id,
+            expected.folder_id,
+            expected.server_id,
+            expected.account_id
+        ],
+        |row| row.get(0),
+    )?;
+    if !source_exists {
+        return Err(message_identity_changed_error(expected));
+    }
+    let existing_target: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM message WHERE folder_id = ?1 AND server_id = ?2",
+            params![dest_folder_id, new_server_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match existing_target {
+        Some(target_id) if target_id != expected.message_id => {
+            let deleted = conn.execute(
+                "DELETE FROM message
+                 WHERE id = ?1 AND folder_id = ?2 AND server_id = ?3
+                   AND folder_id IN (SELECT id FROM folder WHERE account_id = ?4 AND id = ?2)",
+                params![
+                    expected.message_id,
+                    expected.folder_id,
+                    expected.server_id,
+                    expected.account_id
+                ],
+            )?;
+            if deleted != 1 {
+                return Err(Error::Db(format!(
+                    "merging message {} affected {deleted} rows",
+                    expected.message_id
+                )));
+            }
+            Ok(RelocateOutcome::Merged {
+                target_message_id: target_id,
+            })
+        }
+        _ => {
+            let updated = conn.execute(
+                "UPDATE message SET folder_id = ?1, server_id = ?2
+                 WHERE id = ?3 AND folder_id = ?4 AND server_id = ?5
+                   AND folder_id IN (SELECT id FROM folder WHERE account_id = ?6 AND id = ?4)",
+                params![
+                    dest_folder_id,
+                    new_server_id,
+                    expected.message_id,
+                    expected.folder_id,
+                    expected.server_id,
+                    expected.account_id
+                ],
+            )?;
+            if updated != 1 {
+                return Err(Error::Db(format!(
+                    "relocating message {} affected {updated} rows",
+                    expected.message_id
+                )));
+            }
+            Ok(RelocateOutcome::Moved)
+        }
+    }
+}
+
+fn delete_message_by_id_on(conn: &Connection, expected: &MessageIdentity) -> Result<bool> {
+    let deleted = conn.execute(
+        "DELETE FROM message
+         WHERE id = ?1 AND folder_id = ?2 AND server_id = ?3
+           AND folder_id IN (SELECT id FROM folder WHERE account_id = ?4 AND id = ?2)",
+        params![
+            expected.message_id,
+            expected.folder_id,
+            expected.server_id,
+            expected.account_id
+        ],
+    )?;
+    if deleted > 1 {
+        return Err(Error::Db(format!(
+            "deleting message {} affected {deleted} rows",
+            expected.message_id
+        )));
+    }
+    Ok(deleted == 1)
 }
 
 fn upsert_message_on(conn: &Connection, folder_id: i64, message: &NewMessage) -> Result<i64> {
@@ -1545,6 +2048,21 @@ mod tests {
         (db, store, account_id, folder_id)
     }
 
+    fn identity_for(store: &Store, message_id: i64) -> MessageIdentity {
+        let message = store.get_message(message_id).unwrap().unwrap();
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        MessageIdentity::new(folder.account_id, &message)
+    }
+
+    fn missing_identity(account_id: i64, folder_id: i64) -> MessageIdentity {
+        MessageIdentity {
+            account_id,
+            folder_id,
+            message_id: 999_999,
+            server_id: "1:missing".to_string(),
+        }
+    }
+
     #[test]
     fn open_creates_schema_and_reopen_is_idempotent() {
         let db = TempDb::new("schema");
@@ -1908,16 +2426,20 @@ mod tests {
 
     #[test]
     fn update_message_body_marks_full() {
-        let (_db, store, _aid, folder_id) = setup();
+        let (_db, store, aid, folder_id) = setup();
         let mut message = sample_message("server-body");
         message.body_text = Some("part".to_string());
         message.body_state = BODY_STATE_PARTIAL.to_string();
         let id = store.upsert_message(folder_id, &message).unwrap();
-        assert!(store.update_message_body(id, "full body").unwrap());
+        assert!(store
+            .update_message_body(&identity_for(&store, id), "full body")
+            .unwrap());
         let stored = store.get_message(id).unwrap().unwrap();
         assert_eq!(stored.body_text.as_deref(), Some("full body"));
         assert_eq!(stored.body_state, BODY_STATE_FULL);
-        assert!(!store.update_message_body(999_999, "x").unwrap());
+        assert!(!store
+            .update_message_body(&missing_identity(aid, folder_id), "x")
+            .unwrap());
     }
 
     #[test]
@@ -2870,7 +3392,7 @@ PRAGMA user_version = 1;
 
     #[test]
     fn html_update_methods_merge_without_downgrade_and_sync_preserves_html() {
-        let (db, store, _aid, folder_id) = setup();
+        let (db, store, aid, folder_id) = setup();
         let id = store
             .upsert_message(folder_id, &sample_message("html-1"))
             .unwrap();
@@ -2883,13 +3405,13 @@ PRAGMA user_version = 1;
 
         // partial 可升级到 full。
         assert!(store
-            .update_message_html(id, "<p>part</p>", BODY_STATE_PARTIAL)
+            .update_message_html(&identity_for(&store, id), "<p>part</p>", BODY_STATE_PARTIAL)
             .unwrap());
         let stored = store.get_message(id).unwrap().unwrap();
         assert_eq!(stored.body_html.as_deref(), Some("<p>part</p>"));
         assert_eq!(stored.html_state, BODY_STATE_PARTIAL);
         assert!(store
-            .update_message_html(id, "<p>full</p>", BODY_STATE_FULL)
+            .update_message_html(&identity_for(&store, id), "<p>full</p>", BODY_STATE_FULL)
             .unwrap());
         let stored = store.get_message(id).unwrap().unwrap();
         assert_eq!(stored.body_html.as_deref(), Some("<p>full</p>"));
@@ -2903,27 +3425,39 @@ PRAGMA user_version = 1;
 
         // full 不被 partial/missing/空 HTML 降级或覆盖。
         assert!(store
-            .update_message_html(id, "<p>short</p>", BODY_STATE_PARTIAL)
+            .update_message_html(
+                &identity_for(&store, id),
+                "<p>short</p>",
+                BODY_STATE_PARTIAL
+            )
             .unwrap());
         let stored = store.get_message(id).unwrap().unwrap();
         assert_eq!(stored.body_html.as_deref(), Some("<p>full</p>"));
         assert_eq!(stored.html_state, BODY_STATE_FULL);
         assert!(store
-            .update_message_html(id, "<p>missing</p>", BODY_STATE_MISSING)
+            .update_message_html(
+                &identity_for(&store, id),
+                "<p>missing</p>",
+                BODY_STATE_MISSING
+            )
             .unwrap());
         assert_eq!(
             store.get_message(id).unwrap().unwrap().body_html.as_deref(),
             Some("<p>full</p>")
         );
         assert!(!store
-            .update_message_html(id, "", BODY_STATE_PARTIAL)
+            .update_message_html(&identity_for(&store, id), "", BODY_STATE_PARTIAL)
             .unwrap());
         assert_eq!(
             store.get_message(id).unwrap().unwrap().body_html.as_deref(),
             Some("<p>full</p>")
         );
         assert!(!store
-            .update_message_html(999_999, "<p>x</p>", BODY_STATE_FULL)
+            .update_message_html(
+                &missing_identity(aid, folder_id),
+                "<p>x</p>",
+                BODY_STATE_FULL
+            )
             .unwrap());
 
         // Sync/upsert（含 body present）不覆盖已缓存 HTML。
@@ -2954,7 +3488,7 @@ PRAGMA user_version = 1;
             .unwrap();
         assert!(store
             .update_message_html_and_body(
-                id2,
+                &identity_for(&store, id2),
                 "<p>Hello</p>",
                 BODY_STATE_FULL,
                 "Hello",
@@ -2968,7 +3502,7 @@ PRAGMA user_version = 1;
         assert_eq!(stored.body_state, BODY_STATE_FULL);
         assert!(store
             .update_message_html_and_body(
-                id2,
+                &identity_for(&store, id2),
                 "<p>cut</p>",
                 BODY_STATE_PARTIAL,
                 "cut",
@@ -2981,7 +3515,13 @@ PRAGMA user_version = 1;
         assert_eq!(stored.body_text.as_deref(), Some("Hello"));
         assert_eq!(stored.body_state, BODY_STATE_FULL);
         assert!(!store
-            .update_message_html_and_body(id2, "", BODY_STATE_FULL, "x", BODY_STATE_FULL)
+            .update_message_html_and_body(
+                &identity_for(&store, id2),
+                "",
+                BODY_STATE_FULL,
+                "x",
+                BODY_STATE_FULL
+            )
             .unwrap());
 
         // merge_html 与 merge_body 一致：missing 不覆盖已有 partial（非空 HTML 也不行）。
@@ -2997,10 +3537,18 @@ PRAGMA user_version = 1;
             )
             .unwrap();
         assert!(store
-            .update_message_html(id3, "<p>partial kept</p>", BODY_STATE_PARTIAL)
+            .update_message_html(
+                &identity_for(&store, id3),
+                "<p>partial kept</p>",
+                BODY_STATE_PARTIAL
+            )
             .unwrap());
         assert!(store
-            .update_message_html(id3, "<p>missing must not replace</p>", BODY_STATE_MISSING)
+            .update_message_html(
+                &identity_for(&store, id3),
+                "<p>missing must not replace</p>",
+                BODY_STATE_MISSING
+            )
             .unwrap());
         let stored = store.get_message(id3).unwrap().unwrap();
         assert_eq!(stored.body_html.as_deref(), Some("<p>partial kept</p>"));
@@ -3018,7 +3566,11 @@ PRAGMA user_version = 1;
             )
             .unwrap();
         assert!(store
-            .update_message_html(id4, "<p>ghost</p>", BODY_STATE_MISSING)
+            .update_message_html(
+                &identity_for(&store, id4),
+                "<p>ghost</p>",
+                BODY_STATE_MISSING
+            )
             .unwrap());
         let stored = store.get_message(id4).unwrap().unwrap();
         assert_eq!(stored.body_html, None);
@@ -3067,6 +3619,7 @@ mod mutation_tests {
     struct Folders {
         inbox: StoredFolder,
         junk: StoredFolder,
+        deleted: StoredFolder,
     }
 
     fn setup(name: &str) -> (TempDb, Store, Folders) {
@@ -3115,8 +3668,47 @@ mod mutation_tests {
         let folders = Folders {
             inbox: by_server("1"),
             junk: by_server("5"),
+            deleted: by_server("4"),
         };
         (db, store, folders)
+    }
+
+    fn setup_second_account(store: &Store) -> (i64, StoredFolder) {
+        let account_id = store
+            .upsert_account(
+                "bob@example.com",
+                "mail.example.com",
+                "eascli-87654321",
+                "eascli",
+            )
+            .expect("upsert second account");
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .expect("upsert second account folders");
+        (account_id, folders.into_iter().next().expect("inbox"))
+    }
+
+    fn identity_for(store: &Store, message_id: i64) -> MessageIdentity {
+        let message = store.get_message(message_id).unwrap().unwrap();
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        MessageIdentity::new(folder.account_id, &message)
+    }
+
+    fn missing_identity(account_id: i64, folder_id: i64) -> MessageIdentity {
+        MessageIdentity {
+            account_id,
+            folder_id,
+            message_id: 999_999,
+            server_id: "1:missing".to_string(),
+        }
     }
 
     fn message_with_attachment(server_id: &str) -> NewMessage {
@@ -3153,12 +3745,18 @@ mod mutation_tests {
             .unwrap();
         assert!(!store.get_message(id).unwrap().unwrap().read);
 
-        assert!(store.update_message_read(id, true).unwrap());
+        let expected = identity_for(&store, id);
+        assert!(store.update_message_read(&expected, true).unwrap());
         assert!(store.get_message(id).unwrap().unwrap().read);
-        assert!(store.update_message_read(id, false).unwrap());
+        assert!(store.update_message_read(&expected, false).unwrap());
         assert!(!store.get_message(id).unwrap().unwrap().read);
 
-        assert!(!store.update_message_read(999_999, true).unwrap());
+        assert!(!store
+            .update_message_read(
+                &missing_identity(folders.inbox.account_id, folders.inbox.id),
+                true
+            )
+            .unwrap());
     }
 
     #[test]
@@ -3170,12 +3768,18 @@ mod mutation_tests {
         let original = store.get_message(id).unwrap().unwrap();
         assert_eq!(original.attachments.len(), 1);
         let att_id = original.attachments[0].id;
+        let expected = MessageIdentity::new(folders.inbox.account_id, &original);
         assert!(store
-            .update_attachment_local_path(att_id, "/tmp/attachments/report.pdf")
+            .update_attachment_local_path(
+                &expected,
+                att_id,
+                &original.attachments[0].file_reference,
+                "/tmp/attachments/report.pdf"
+            )
             .unwrap());
 
         let outcome = store
-            .relocate_message(id, folders.junk.id, "5:abc")
+            .relocate_message(&expected, folders.junk.id, "5:abc")
             .unwrap();
         assert_eq!(outcome, RelocateOutcome::Moved);
 
@@ -3224,8 +3828,9 @@ mod mutation_tests {
             .unwrap();
         assert_ne!(target_id, source_id);
 
+        let source_identity = identity_for(&store, source_id);
         let outcome = store
-            .relocate_message(source_id, folders.junk.id, "5:abc")
+            .relocate_message(&source_identity, folders.junk.id, "5:abc")
             .unwrap();
         assert_eq!(
             outcome,
@@ -3249,7 +3854,7 @@ mod mutation_tests {
 
         // 同一行重复 relocate 到相同 folder/server_id 是 no-op Moved。
         let outcome = store
-            .relocate_message(target_id, folders.junk.id, "5:abc")
+            .relocate_message(&identity_for(&store, target_id), folders.junk.id, "5:abc")
             .unwrap();
         assert_eq!(outcome, RelocateOutcome::Moved);
     }
@@ -3261,21 +3866,28 @@ mod mutation_tests {
             .upsert_message(folders.inbox.id, &message_with_attachment("1:abc"))
             .unwrap();
 
-        let err = store.relocate_message(id, folders.junk.id, "").unwrap_err();
-        assert!(matches!(err, Error::InvalidInput(_)));
+        let expected = identity_for(&store, id);
         let err = store
-            .relocate_message(id, folders.junk.id, "   ")
+            .relocate_message(&expected, folders.junk.id, "")
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
-        let err = store.relocate_message(id, 999_999, "5:abc").unwrap_err();
+        let err = store
+            .relocate_message(&expected, folders.junk.id, "   ")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = store
+            .relocate_message(&expected, 999_999, "5:abc")
+            .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
 
-        assert_eq!(
-            store
-                .relocate_message(999_999, folders.junk.id, "5:abc")
-                .unwrap(),
-            RelocateOutcome::NotFound
-        );
+        let err = store
+            .relocate_message(
+                &missing_identity(folders.inbox.account_id, folders.inbox.id),
+                folders.junk.id,
+                "5:abc",
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
         let still = store.get_message(id).unwrap().unwrap();
         assert_eq!(still.folder_id, folders.inbox.id);
         assert_eq!(still.server_id, "1:abc");
@@ -3288,7 +3900,8 @@ mod mutation_tests {
             .upsert_message(folders.inbox.id, &message_with_attachment("1:abc"))
             .unwrap();
 
-        assert!(store.delete_message_by_id(id).unwrap());
+        let expected = identity_for(&store, id);
+        assert!(store.delete_message_by_id(&expected).unwrap());
         assert!(store.get_message(id).unwrap().is_none());
         let remaining: i64 = store
             .conn
@@ -3299,6 +3912,486 @@ mod mutation_tests {
             )
             .unwrap();
         assert_eq!(remaining, 0);
-        assert!(!store.delete_message_by_id(id).unwrap());
+        assert!(!store.delete_message_by_id(&expected).unwrap());
+        assert!(!store
+            .delete_message_by_id(&missing_identity(
+                folders.inbox.account_id,
+                folders.inbox.id
+            ))
+            .unwrap());
+    }
+
+    #[test]
+    fn apply_mark_local_update_is_atomic_on_missing_and_failure() {
+        let (_db, store, folders) = setup("apply_mark_atomic");
+        let id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:abc"))
+            .unwrap();
+        store.save_sync_key(folders.inbox.id, "K1").unwrap();
+
+        // 消息不存在/身份不匹配：报错，SyncKey 与消息均不变。
+        let err = store
+            .apply_mark_local_update(
+                &missing_identity(folders.inbox.account_id, folders.inbox.id),
+                "K2",
+                true,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K1")
+        );
+        assert!(!store.get_message(id).unwrap().unwrap().read);
+
+        let expected = identity_for(&store, id);
+        // 成功：SyncKey 与 read 同一事务提交。
+        store
+            .apply_mark_local_update(&expected, "K2", true)
+            .unwrap();
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K2")
+        );
+        assert!(store.get_message(id).unwrap().unwrap().read);
+
+        // 写 SyncKey 失败：已执行的消息更新随事务回滚，SyncKey 保持 K2。
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_sync_update BEFORE UPDATE ON sync_state
+                 BEGIN SELECT RAISE(ABORT, 'forced sync key failure'); END;",
+            )
+            .unwrap();
+        let err = store
+            .apply_mark_local_update(&expected, "K3", false)
+            .unwrap_err();
+        assert!(matches!(err, Error::Db(_)), "{err:?}");
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K2")
+        );
+        assert!(store.get_message(id).unwrap().unwrap().read);
+    }
+
+    #[test]
+    fn apply_delete_local_update_missing_message_leaves_sync_key_unchanged() {
+        let (_db, store, folders) = setup("apply_delete_missing");
+        store.save_sync_key(folders.inbox.id, "K1").unwrap();
+
+        for permanent in [false, true] {
+            let err = store
+                .apply_delete_local_update(
+                    &missing_identity(folders.inbox.account_id, folders.inbox.id),
+                    "K2",
+                    permanent,
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{err:?}");
+            assert_eq!(
+                store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+                Some("K1")
+            );
+        }
+    }
+
+    #[test]
+    fn apply_delete_local_update_rolls_back_on_failure() {
+        let (_db, store, folders) = setup("apply_delete_atomic");
+        let id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:abc"))
+            .unwrap();
+        store.save_sync_key(folders.inbox.id, "K1").unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_message_update BEFORE UPDATE ON message
+                 BEGIN SELECT RAISE(ABORT, 'forced message failure'); END;",
+            )
+            .unwrap();
+        let expected = identity_for(&store, id);
+        let err = store
+            .apply_delete_local_update(&expected, "K2", false)
+            .unwrap_err();
+        assert!(matches!(err, Error::Db(_)), "{err:?}");
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K1")
+        );
+        let unchanged = store.get_message(id).unwrap().unwrap();
+        assert_eq!(unchanged.folder_id, folders.inbox.id);
+        assert_eq!(unchanged.server_id, "1:abc");
+    }
+
+    #[test]
+    fn sqlite_id_reuse_rejects_stale_message_and_attachment_identity() {
+        let (_db, store, folders) = setup("reuse_stale");
+        let id_a = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:a"))
+            .unwrap();
+        let original_a = store.get_message(id_a).unwrap().unwrap();
+        let att_a_id = original_a.attachments[0].id;
+        let expected_a = identity_for(&store, id_a);
+
+        // 同步删除 A 后再插入 B；SQLite 会复用 message.id / attachment.id。
+        store
+            .apply_sync_page(
+                folders.inbox.id,
+                None,
+                &[],
+                &[],
+                &["1:a".to_string()],
+                "2026-12-20T10:01:00.000Z",
+            )
+            .unwrap();
+        let mut b = message_with_attachment("1:b");
+        b.subject = Some("B replacement".to_string());
+        b.body_text = Some("B body".to_string());
+        b.attachments[0].file_reference = "1:b:1".to_string();
+        store
+            .apply_sync_page(
+                folders.inbox.id,
+                Some("K-b"),
+                &[b],
+                &[],
+                &[],
+                "2026-12-20T10:02:00.000Z",
+            )
+            .unwrap();
+        let MessageLookup::Found(b) = store.get_message_by_ref("1:b").unwrap() else {
+            panic!("replacement message B should exist");
+        };
+        assert_eq!(b.id, id_a, "SQLite should reuse the deleted message id");
+        assert_eq!(b.attachments.len(), 1);
+        let att_b_id = b.attachments[0].id;
+        let att_b_ref = b.attachments[0].file_reference.clone();
+        assert_eq!(att_b_id, att_a_id, "attachment id should be reused too");
+
+        // 所有使用旧 A 身份的写路径都必须失败/返回 false，不能改到 B。
+        assert!(!store
+            .update_message_body(&expected_a, "stale body")
+            .unwrap());
+        assert!(!store
+            .update_message_body_with_state(&expected_a, "stale body", BODY_STATE_PARTIAL)
+            .unwrap());
+        assert!(!store
+            .update_message_html(&expected_a, "<p>stale</p>", BODY_STATE_FULL)
+            .unwrap());
+        assert!(!store
+            .update_message_html_and_body(
+                &expected_a,
+                "<p>stale</p>",
+                BODY_STATE_FULL,
+                "stale body",
+                BODY_STATE_FULL,
+            )
+            .unwrap());
+        assert!(!store.update_message_read(&expected_a, true).unwrap());
+        assert!(matches!(
+            store
+                .update_attachment_local_path(
+                    &expected_a,
+                    att_a_id,
+                    &original_a.attachments[0].file_reference,
+                    "/tmp/stale.pdf",
+                )
+                .unwrap_err(),
+            Error::Config(_)
+        ));
+        assert!(matches!(
+            store
+                .update_attachment_local_path(&expected_a, att_b_id, &att_b_ref, "/tmp/stale.pdf")
+                .unwrap_err(),
+            Error::Config(_)
+        ));
+        assert!(matches!(
+            store
+                .apply_mark_local_update(&expected_a, "K-stale-mark", true)
+                .unwrap_err(),
+            Error::Config(_)
+        ));
+        for permanent in [false, true] {
+            assert!(matches!(
+                store
+                    .apply_delete_local_update(&expected_a, "K-stale-delete", permanent)
+                    .unwrap_err(),
+                Error::Config(_)
+            ));
+        }
+        assert!(matches!(
+            store
+                .relocate_message(&expected_a, folders.junk.id, "5:b")
+                .unwrap_err(),
+            Error::Config(_)
+        ));
+
+        let reloaded = store.get_message(id_a).unwrap().unwrap();
+        assert_eq!(reloaded.subject.as_deref(), Some("B replacement"));
+        assert_eq!(reloaded.body_text.as_deref(), Some("B body"));
+        assert_eq!(reloaded.body_state, BODY_STATE_FULL);
+        assert_eq!(reloaded.html_state, BODY_STATE_MISSING);
+        assert!(reloaded.body_html.is_none());
+        assert!(!reloaded.read);
+        assert_eq!(reloaded.folder_id, folders.inbox.id);
+        assert_eq!(reloaded.server_id, "1:b");
+        assert_eq!(reloaded.attachments.len(), 1);
+        assert_eq!(reloaded.attachments[0].local_path, None);
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K-b")
+        );
+
+        // B 的完整身份仍可正常操作。
+        let expected_b = identity_for(&store, id_a);
+        assert!(store.update_message_body(&expected_b, "B updated").unwrap());
+        assert!(store
+            .update_attachment_local_path(&expected_b, att_b_id, &att_b_ref, "/tmp/b.pdf")
+            .unwrap());
+        store
+            .apply_mark_local_update(&expected_b, "K-b2", true)
+            .unwrap();
+        let updated_b = store.get_message_exact(&expected_b).unwrap().unwrap();
+        assert_eq!(updated_b.body_text.as_deref(), Some("B updated"));
+        assert!(updated_b.read);
+        assert_eq!(
+            updated_b.attachments[0].local_path.as_deref(),
+            Some("/tmp/b.pdf")
+        );
+    }
+
+    #[test]
+    fn cross_account_identity_is_rejected_even_when_ids_and_server_ids_match() {
+        let (_db, store, folders) = setup("cross_account");
+        let (account2, inbox2) = setup_second_account(&store);
+        let id_a = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:a"))
+            .unwrap();
+        let original_a = store.get_message(id_a).unwrap().unwrap();
+        let att_a_id = original_a.attachments[0].id;
+
+        // 删除账号 1 的 A 后，在账号 2 插入相同 ServerId 的消息，复用 message/attachment id。
+        store
+            .apply_sync_page(
+                folders.inbox.id,
+                None,
+                &[],
+                &[],
+                &["1:a".to_string()],
+                "2026-12-20T10:01:00.000Z",
+            )
+            .unwrap();
+        store
+            .apply_sync_page(
+                inbox2.id,
+                Some("K-account2"),
+                &[message_with_attachment("1:a")],
+                &[],
+                &[],
+                "2026-12-20T10:02:00.000Z",
+            )
+            .unwrap();
+        let MessageLookup::Found(b) = store
+            .get_message_by_ref_for_account(account2, "1:a")
+            .unwrap()
+        else {
+            panic!("account 2 message should exist");
+        };
+        assert_eq!(b.id, id_a);
+        assert_eq!(b.folder_id, inbox2.id);
+        assert_eq!(b.attachments[0].id, att_a_id);
+        let ref_b = b.attachments[0].file_reference.clone();
+        let expected_b = identity_for(&store, b.id);
+
+        // 构造“folder_id/message_id/server_id 与 B 一致，但 account_id 仍为账号 1”的伪造身份。
+        let forged = MessageIdentity {
+            account_id: folders.inbox.account_id,
+            ..expected_b.clone()
+        };
+        assert_ne!(folders.inbox.account_id, account2);
+        assert!(store.get_message_exact(&forged).unwrap().is_none());
+        assert!(matches!(
+            store
+                .update_attachment_local_path(&forged, att_a_id, &ref_b, "/tmp/forged.pdf")
+                .unwrap_err(),
+            Error::Config(_)
+        ));
+        assert!(!store.update_message_read(&forged, true).unwrap());
+        assert!(!store.update_message_body(&forged, "forged body").unwrap());
+        assert!(matches!(
+            store
+                .apply_mark_local_update(&forged, "K-forged", true)
+                .unwrap_err(),
+            Error::Config(_)
+        ));
+        for permanent in [false, true] {
+            assert!(matches!(
+                store
+                    .apply_delete_local_update(&forged, "K-forged", permanent)
+                    .unwrap_err(),
+                Error::Config(_)
+            ));
+        }
+        assert!(matches!(
+            store
+                .relocate_message(&forged, folders.junk.id, "5:a")
+                .unwrap_err(),
+            Error::Config(_)
+        ));
+
+        let untouched = store.get_message_exact(&expected_b).unwrap().unwrap();
+        assert_eq!(untouched.body_text.as_deref(), Some("body text"));
+        assert!(!untouched.read);
+        assert_eq!(untouched.attachments[0].local_path, None);
+        assert_eq!(
+            store.get_sync_key(inbox2.id).unwrap().as_deref(),
+            Some("K-account2")
+        );
+        assert_eq!(store.get_sync_key(folders.inbox.id).unwrap(), None);
+
+        // 正确账号身份可更新。
+        assert!(store
+            .update_attachment_local_path(&expected_b, att_a_id, &ref_b, "/tmp/b.pdf")
+            .unwrap());
+        assert_eq!(
+            store
+                .get_message_exact(&expected_b)
+                .unwrap()
+                .unwrap()
+                .attachments[0]
+                .local_path
+                .as_deref(),
+            Some("/tmp/b.pdf")
+        );
+    }
+
+    #[test]
+    fn apply_mark_rolls_back_when_update_is_ignored_by_trigger() {
+        let (_db, store, folders) = setup("mark_ignore");
+        let id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:ignored"))
+            .unwrap();
+        store.save_sync_key(folders.inbox.id, "K1").unwrap();
+        let expected = identity_for(&store, id);
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER ignore_read_update BEFORE UPDATE OF read ON message
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        let err = store
+            .apply_mark_local_update(&expected, "K2", true)
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_) | Error::Db(_)), "{err:?}");
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K1")
+        );
+        assert!(!store.get_message(id).unwrap().unwrap().read);
+    }
+
+    #[test]
+    fn apply_mark_rolls_back_when_sync_key_write_is_ignored_by_trigger() {
+        let (_db, store, folders) = setup("sync_key_ignore");
+        let id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:ignored"))
+            .unwrap();
+        store.save_sync_key(folders.inbox.id, "K1").unwrap();
+        let expected = identity_for(&store, id);
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER ignore_sync_update BEFORE UPDATE ON sync_state
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        let err = store
+            .apply_mark_local_update(&expected, "K2", true)
+            .unwrap_err();
+        assert!(matches!(err, Error::Db(_)), "{err:?}");
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K1")
+        );
+        assert!(!store.get_message(id).unwrap().unwrap().read);
+    }
+
+    #[test]
+    fn apply_delete_and_relocate_reject_ignored_sql_writes() {
+        let (_db, store, folders) = setup("delete_ignore");
+        let id = store
+            .upsert_message(folders.inbox.id, &message_with_attachment("1:ignored"))
+            .unwrap();
+        store.save_sync_key(folders.inbox.id, "K1").unwrap();
+        let expected = identity_for(&store, id);
+
+        // 永久删除被 TRIGGER RAISE(IGNORE) 跳过：必须报错并回滚 SyncKey。
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER ignore_message_delete BEFORE DELETE ON message
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        let err = store
+            .apply_delete_local_update(&expected, "K2", true)
+            .unwrap_err();
+        assert!(matches!(err, Error::Db(_)), "{err:?}");
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K1")
+        );
+        assert!(store.get_message(id).unwrap().is_some());
+
+        // 软删除走 merge 分支时 DELETE 同样被跳过：报错且源/目标/SyncKey 不变。
+        let target_id = store
+            .upsert_message(folders.deleted.id, &message_with_attachment("4:ignored"))
+            .unwrap();
+        let err = store
+            .apply_delete_local_update(&expected, "K3", false)
+            .unwrap_err();
+        assert!(matches!(err, Error::Db(_)), "{err:?}");
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K1")
+        );
+        assert!(store.get_message(id).unwrap().is_some());
+        assert!(store.get_message(target_id).unwrap().is_some());
+
+        // 软删除走 relocate 分支时 UPDATE 被跳过：报错并回滚。
+        store
+            .conn
+            .execute_batch("DROP TRIGGER ignore_message_delete;")
+            .unwrap();
+        // 删除冲突目标，使软删除走 UPDATE relocate 分支。
+        let target_identity = identity_for(&store, target_id);
+        assert!(store.delete_message_by_id(&target_identity).unwrap());
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER ignore_message_update BEFORE UPDATE ON message
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        let err = store
+            .apply_delete_local_update(&expected, "K4", false)
+            .unwrap_err();
+        assert!(matches!(err, Error::Db(_)), "{err:?}");
+        assert_eq!(
+            store.get_sync_key(folders.inbox.id).unwrap().as_deref(),
+            Some("K1")
+        );
+        let unchanged = store.get_message(id).unwrap().unwrap();
+        assert_eq!(unchanged.folder_id, folders.inbox.id);
+        assert_eq!(unchanged.server_id, "1:ignored");
+
+        // 直接 relocate 同样验证 UPDATE 行数。
+        let err = store
+            .relocate_message(&expected, folders.junk.id, "5:ignored")
+            .unwrap_err();
+        assert!(matches!(err, Error::Db(_)), "{err:?}");
+        let unchanged = store.get_message(id).unwrap().unwrap();
+        assert_eq!(unchanged.folder_id, folders.inbox.id);
+        assert_eq!(unchanged.server_id, "1:ignored");
     }
 }
