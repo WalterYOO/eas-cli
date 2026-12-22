@@ -31,7 +31,11 @@
 | 4 | 网络错误 | 连接失败、超时重试耗尽（幂等命令最多 4 次尝试） | 检查网络后重试；`send`/状态变更非幂等不会自动重试；`watch` 循环对 Ping 网络错误会退避重试 |
 | 5 | 协议/服务器错误 | HTTP 4xx 非 401/403、5xx、3xx 重定向、WBXML/Status 错误、响应校验失败、Ping 5xx/非法心跳 | 读具体 Status；不要立即重试非幂等命令 |
 | 130/143 | 信号中断（Unix） | SIGINT（130）/SIGTERM（143）：`watch`、交互登录等 | 视为被用户中断 |
-| 130 | 信号中断（Windows） | Ctrl-C / Ctrl-Break；Windows 无 SIGTERM | 视为被用户中断；交互登录会先恢复终端回显 |
+| 130 | 信号中断（Windows，仅交互式登录密码读取） | 交互式 `login` 读取密码期间 Ctrl-C / Ctrl-Break 恢复回显并退出 130（无 SIGTERM） | 视为被用户中断；`watch` 等其他命令见下 |
+
+- Windows 信号例外：只有交互式 `login` 的密码读取（`read_secret_interactive`）注册了
+  `SetConsoleCtrlHandler`；`watch` 等其他命令未安装全局控制台处理器，Ctrl-C 等中断采用平台默认
+  控制台终止状态（不保证 130），且 Windows 无 SIGTERM。
 
 - 退出码 3 的例外：`read`/`smime show` 正文/HTML Fetch 期间的 HTTP 401/403 被 Fetch 捕获并降级为
   warning + 退出 0（`fetch_warning`/`html_fetch_warning`）；S/MIME 附件阶段的凭据解析/Fetch 失败
@@ -236,12 +240,14 @@
 - `schema` v1 旧库打开时自动迁移到 v2（新增 `body_html` / `html_state`），旧数据保留；空 `HOME`
   下打开本地命令会先创建/初始化 SQLite 后再因无账号数据失败（见上）。
 - 默认路径：配置见“配置与账号”；数据目录 macOS 为 `~/Library/Application Support/eas-cli`
-  （其他 Unix，含 Linux 等仅有限支持平台，为 `dirs::data_dir()/eas-cli`），Windows 为 `%LOCALAPPDATA%\eas-cli`
+  （其他 Unix，含 Linux 等仅有限支持平台，为 `dirs::data_dir()/eas-cli`；Linux 下 `dirs` 可能读取
+  继承的 `XDG_DATA_HOME`，未设置时随 `HOME` 到 `~/.local/share`），Windows 为 `%LOCALAPPDATA%\eas-cli`
   （缺失时回退平台本地数据目录）；`eas.db` 与 `attachments/` 位于其下。Windows 可能需要
   `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`。
 - `configuration error: cannot determine data directory (HOME unset?)` /
   `cannot determine attachments directory (HOME unset?)`
-  - 非 Windows 需设置 `HOME`（测试/演练用隔离 `HOME`）；Windows 检查 `LOCALAPPDATA`/用户目录环境变量。
+  - 非 Windows 需设置 `HOME`（测试/演练用隔离 `HOME`；Linux 同时把 `XDG_DATA_HOME` 指向临时目录或
+    显式 unset，避免打开/创建/迁移宿主机真实 `eas.db`）；Windows 检查 `LOCALAPPDATA`/用户目录环境变量。
 
 ## 已知限制（agent 需要知道）
 
@@ -287,7 +293,7 @@
 - **`send --dry-run`**：不联网、不取密码、不读 pfx/证书，但仍需有效配置与账号（否则退出 1）；
   也会读取正文文件与附件（文件错误会先失败）。不需要 pfx 密码/环境变量。
 - **seq 漂移**：同步/标记/移动/删除后同一 seq 可能指向不同邮件；脚本请用 `--id` 或在操作前立刻
-  解析。`--id` 按当前账号范围解析（不会跨账号），但同一 `HOME` 共享 DB、`--config` 不隔离 DB；
+  解析。`--id` 按当前账号范围解析（不会跨账号），但同一数据目录共享 DB、`--config` 不隔离 DB；
   切换账号后本地数字 id 的语义要结合当前账号确认。
 - **`read` 离线条件**：默认读信仅在无需 Fetch（已有非空纯文本或可本地 HTML 回退等）时不联网；
   正文阶段通过后 S/MIME 附件仍可能解析凭据并 Fetch（失败降级 `unverified`、退出 0）。严格离线用
@@ -308,5 +314,7 @@
 - **输出通道例外**：clap 退出 2 是 `error:` 格式（`Usage:` 可能缺省）；`watch --json` 可能先输出
   `started` 再失败；human `sync` 摘要/`max_pages` 警告在 stdout 且被 `--quiet` 抑制。
 - **认证与退出码**：`EAS_PASSWORD` 若为空串视为未设置（回退系统凭据库）；不要把它当长期存储。
-- **跨平台终端/信号**：Unix SIGINT/SIGTERM 为 130/143；Windows Ctrl-C/Ctrl-Break 为 130，无
-  SIGTERM。交互式 `login` 收到信号会恢复终端回显后退出。
+- **跨平台终端/信号**：Unix SIGINT/SIGTERM 为 130/143（交互式 `login` 收到信号会恢复终端回显后
+  退出）。Windows 只有交互式 `login` 的密码读取注册了控制台处理器，Ctrl-C/Ctrl-Break 恢复回显并
+  以 130 退出（无 SIGTERM）；`watch` 等其他命令未安装全局处理器，Ctrl-C 等中断采用平台默认控制台
+  终止状态（不保证 130）。

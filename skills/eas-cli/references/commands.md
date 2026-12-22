@@ -32,11 +32,13 @@
   cert_thumbprint = "AA:BB:CC:..."  # 可选；Windows 原生证书库身份消歧（SHA-1）
   ```
 - 数据目录：macOS `~/Library/Application Support/eas-cli`；Windows `%LOCALAPPDATA%\eas-cli`（其他 Unix，
-  含 Linux 等仅有限支持平台，为 `dirs::data_dir()/eas-cli`）。`eas.db`（表：`account`、`folder`、
+  含 Linux 等仅有限支持平台，为 `dirs::data_dir()/eas-cli`；Linux 下 `dirs` 可能读取继承的
+  `XDG_DATA_HOME`，未设置时随 `HOME` 到 `~/.local/share`）。`eas.db`（表：`account`、`folder`、
   `sync_state`、`message`、`attachment`、`cert_cache`）与 `attachments` 均在该目录下。Windows 可能需要
-  `LOCALAPPDATA`（数据目录）以及 `APPDATA`/`USERPROFILE`（配置路径）；非 Windows 配置目录依赖
-  `HOME`（隔离演练用临时 `HOME`/`--config`）。本地命令打开 DB 时可能创建父目录/数据库并初始化
-  或迁移 schema；schema v1→v2 自动迁移（新增 `body_html` / `html_state`，旧数据保留）。
+  `LOCALAPPDATA`（数据目录）以及 `APPDATA`/`USERPROFILE`（配置路径）；非 Windows 配置目录只依赖
+  `HOME`（`~/.config/...`，无需 `XDG_CONFIG_HOME`）；隔离演练用临时 `HOME`/`--config`，Linux 还需把
+  `XDG_DATA_HOME` 指向临时目录或显式 unset，避免打开宿主机真实 `eas.db`。本地命令打开 DB 时可能
+  创建父目录/数据库并初始化或迁移 schema；schema v1→v2 自动迁移（新增 `body_html` / `html_state`，旧数据保留）。
 - 密码来源：环境变量 `EAS_PASSWORD` 非空时优先；否则读平台凭据库：
   - macOS：原生 Security framework 通用密码项（service `eas-cli`，account 邮箱），密码不进入
     argv/外部 `security` CLI，支持长 UTF-8、换行与更新语义；
@@ -67,9 +69,9 @@
   （Unix 0600；Windows 用户 ACL）。验证或凭据库写入失败不修改配置。
 - 安全提示：macOS 使用原生 Security framework（不调用系统 `security`，密码不出现在命令行参数）；
   Windows 使用 Credential Manager API。用户输入仍应走 stdin/交互/凭据库，不要自行在命令行拼接密码。
-- 密码来源：`--password-stdin` 读 stdin 第一行；否则要求 TTY 交互输入（不回显；Unix
-  Ctrl-C/SIGTERM 恢复回显并以 130/143 退出；Windows Ctrl-C/Ctrl-Break 以 130 退出，无 SIGTERM）。
-  非 TTY 又未用 `--password-stdin` 会报配置错误。
+- 密码来源：`--password-stdin` 读 stdin 第一行；否则要求 TTY 交互输入（不回显；交互
+  读取期间 Unix Ctrl-C/SIGTERM 恢复回显并以 130/143 退出；Windows Ctrl-C/Ctrl-Break 恢复回显并以
+  130 退出，无 SIGTERM）。非 TTY 又未用 `--password-stdin` 会报配置错误。
 - 校验：email 必须是 `local@domain`（归一化为小写）；server 必须是裸主机名（拒绝 `https://`、端口、
   路径、查询串/userinfo、空白/控制字符）；密码不能为空/纯空白/含控制字符。
 - 同一账号重复 login 保留合法 `device_id`；换成不同邮箱替换配置并生成新 `device_id`，旧凭据库条目
@@ -416,8 +418,9 @@
     - `{"event":"sync","folder_server_id":"42","summary":{FolderSyncSummary 字段}}`
     - `{"event":"no_changes"}`（仅 `--once` 且本轮无变化或 `synced == 0` 时）
     `--json` 下不输出进度；warning 仍写 stderr。
-- 运行建议：tmux/后台进程；Unix Ctrl-C/SIGINT 退出码 130（SIGTERM 143）；Windows Ctrl-C/Ctrl-Break
-  退出码 130（无 SIGTERM）。
+- 运行建议：tmux/后台进程；Unix Ctrl-C/SIGINT 退出码 130（SIGTERM 143）；Windows 上 `watch` 未
+  安装全局控制台处理器，Ctrl-C/Ctrl-Break 采用平台默认控制台终止状态（不保证 130；Windows 无
+  SIGTERM）。
 
 ## certs
 

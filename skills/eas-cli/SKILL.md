@@ -39,11 +39,15 @@ description: >-
    - `--config PATH` 始终优先；Windows 两处配置并存时用 canonical 并在 stderr 警告。Unix 权限 0600；
      Windows 依赖当前用户 profile ACL。
 3. 默认数据目录：macOS `~/Library/Application Support/eas-cli`；Windows `%LOCALAPPDATA%\eas-cli`；
-   其他 Unix（Linux 等，仅有限支持）为 `dirs::data_dir()/eas-cli`。`eas.db` 与 `attachments/` 均在其下
-   （不是所有路径都只跟随 `HOME`；Windows 可能需要 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`，非 Windows
-   配置依赖 `HOME`）。
+   其他 Unix（Linux 等，仅有限支持）为 `dirs::data_dir()/eas-cli`（Linux 下取 `XDG_DATA_HOME` 或
+   `$HOME/.local/share`）。`eas.db` 与 `attachments/` 均在其下（不是所有路径都只跟随 `HOME`；
+   Windows 可能需要 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`，Linux 数据目录还可能继承
+   `XDG_DATA_HOME`，非 Windows 配置依赖 `HOME`）。
 4. 演练隔离：Unix 用 `HOME=/tmp/eas-cli-sandbox eas-cli --config /tmp/eas-cli-sandbox/config.toml ...`；
-   Windows 同时把 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA` 指向临时目录。不要在隔离演练中访问真实
+   Linux 必须同时把 `XDG_DATA_HOME` 指向临时目录（如 `XDG_DATA_HOME=/tmp/eas-cli-sandbox/data`）
+   或显式 unset（`env -u XDG_DATA_HOME`），否则可能继承宿主机值打开/创建/迁移真实 `eas.db`；
+   macOS 数据目录随 `HOME`（`~/Library/Application Support`），无需额外变量；Windows 同时把
+   `USERPROFILE`/`APPDATA`/`LOCALAPPDATA` 指向临时目录。不要在隔离演练中访问真实
    Keychain / Windows Credential Manager 或真实邮箱。全局选项：`--config PATH`、`--json`、
    `-q/--quiet`（只影响 `sync`/`watch` 的 human 输出；`--json` 仍输出，错误/警告仍写 stderr；
    human `sync` 写在 stdout 的 `max_pages` 警告也会被 `--quiet` 抑制）。
@@ -249,8 +253,9 @@ eas-cli watch --once --json                    # 只跑一轮，NDJSON
   （`started` / `sync` / `no_changes`），立即 flush；警告与进度写 stderr。`started` 在首次 Ping
   之前输出，因此首次 Ping 失败（如网络错误退出 4）时 stdout 可能已有 `started`；脚本必须同时检查
   退出码和已输出事件。
-- 建议在 tmux / 后台 / 独立终端运行；Unix Ctrl-C/SIGINT 退出 130、SIGTERM 143；Windows
-  Ctrl-C/Ctrl-Break 退出 130（无 SIGTERM）。
+- 建议在 tmux / 后台 / 独立终端运行；Unix Ctrl-C/SIGINT 退出 130、SIGTERM 143；Windows 上
+  `watch` 未安装全局控制台处理器，Ctrl-C/Ctrl-Break 采用平台默认控制台终止状态（不保证 130；
+  Windows 无 SIGTERM）。
 - 限制：Ping 使用非幂等请求，HTTP 5xx 直接失败（退出码 5，不无限重试）；仅 `Error::Network`
   指数退避（2s→30s，`--once` 不重试）；本轮**实际同步文件夹数为 0**（`synced == 0`，含 Status=2
   但只有未监听/重复 folder id）时循环模式短退避 1s，`--once` 输出 `no_changes` 并退出 0。`Status=5`
@@ -289,7 +294,9 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
   - `3` 认证失败（Keychain / Windows Credential Manager 无凭据或读取失败、HTTP 401/403；Linux/其他非 Windows 非 macOS 无可用系统凭据库，未设 `EAS_PASSWORD` 也归此类）。**例外**：`read`/`smime show` 正文/HTML Fetch 期间的 HTTP 401/403 被降级为 warning + 退出 0（`fetch_warning`/`html_fetch_warning`）；S/MIME 附件阶段的凭据/Fetch 失败（含 Fetch 期间 401/403）在正文阶段通过后降级为 `unverified` + `error`、退出 0；凭据解析阶段 Auth 失败在本地无可展示内容时仍退出 3。
   - `4` 网络错误（连接失败/超时耗尽）。
   - `5` 协议/服务器 Status/WBXML 错误（含 HTTP 5xx、3xx 重定向、Sync/ItemOperations Status 非成功）。
-  - `130`/`143` 被 SIGINT/SIGTERM 中断（Unix）；Windows 为 Ctrl-C/Ctrl-Break 的 `130`（无 SIGTERM）。
+  - `130`/`143` 被 SIGINT/SIGTERM 中断（Unix）；Windows 仅交互式 `login` 密码读取注册了控制台
+    处理器，Ctrl-C/Ctrl-Break 会恢复回显并以 `130` 退出（无 SIGTERM）；`watch` 等其他命令未安装
+    全局处理器，中断采用平台默认控制台终止状态（不保证 `130`）。
 - JSON 形状速查（字段细节见 `references/commands.md`）：`list` = `[{seq, ...message}]`；
   `search` = `[{...message, folder_server_id, folder_name}]`；`show` = 对象；`read` = message 字段 +
   额外 HTML/fetch/smime 字段；`attachments` = `[attachment]`；`download` = 对象；`sync` =
@@ -317,8 +324,9 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
   不可恢复。
 - **输入校验**：`--server` 必须是裸主机名（不带 `https://`、端口或路径）；`--email` 必须为
   `local@domain`；非法输入在联网前报错（退出码 1）。
-- **隐私**：不要把真实邮箱内容、地址、凭据写进仓库或临时文件；演练用隔离 `HOME`（Windows 为
-  `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`）/`--config` 和合成数据。不要把解密后的私密邮件内容或
+- **隐私**：不要把真实邮箱内容、地址、凭据写进仓库或临时文件；演练用隔离 `HOME`（Linux 同时隔离
+  `XDG_DATA_HOME`；Windows 为 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`）/`--config` 和合成数据。
+  不要把解密后的私密邮件内容或
   凭据写入日志、提交或共享位置（除非用户明确要求并知情）。
 - **失败 stderr 脱敏**：`send` 证书查找/校验相关错误中的隐藏 Bcc 地址（不在 To/Cc/From 中）会替换
   为 `[redacted]`；可见收件人地址/原因仍可能出现在 stderr 中。向用户汇报时按需最小化地址，不要
@@ -358,7 +366,7 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
   显式 `[smime] pfx_path` + OpenSSL，无可用系统凭据库，未配置 pfx 不能用 macOS 登录钥匙串/`security cms`）。
   配置 macOS/Linux `~/.config/eas-cli/config.toml`、Windows `%APPDATA%\eas-cli\config.toml`（兼容 legacy）；
   数据 macOS `~/Library/Application Support/eas-cli`、Windows `%LOCALAPPDATA%\eas-cli`（其他 Unix 用
-  `dirs::data_dir()/eas-cli`）；`--config` 只切配置不切 DB。
+  `dirs::data_dir()/eas-cli`，Linux 下取 `XDG_DATA_HOME` 或 `$HOME/.local/share`）；`--config` 只切配置不切 DB。
 - **状态变更不确定**：网络/超时/响应异常/响应校验失败不要凭本地 `list`/`show` 判断未执行或直接
   重试；先 `sync` 相关文件夹，必要时用其他可信客户端核实。
 - 常见错误：未登录/配置缺失（退出 1，先 `login`）；认证失败（退出 3）；本地无缓存（先 `sync`）；
