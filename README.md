@@ -9,7 +9,7 @@
 ## 功能概览
 
 - 账号与凭据：`login` 验证凭据（FolderSync）并把密码存入 macOS Keychain（service `eas-cli`）；`whoami` 查看当前配置。
-- 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch）。
+- 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch）、`show`（按序号查看 id/server_id 等元信息，不输出正文、不联网）。`list`/`read` 及邮件命令默认按文件夹内由新到旧的动态**顺序序号**定位（1 = 最新）；`--id` 仍可按本地 message id / ServerId 前缀定位。
 - 附件：`attachments`、`download`（安全文件名、重名去重、原子写入）。
 - 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`）。
 - 状态变更：`mark`（已读/未读）、`move`、`delete`（默认移入已删除，`--permanent` 永久删除）。
@@ -61,7 +61,7 @@ eas-cli send --to bob@example.com --subject "测试主题" --body "hello from ea
 
 ## 命令行示例
 
-`<id>` 可以是本地数字 id（`list`/`search` 输出的 id 列）或 ServerId 的唯一前缀；默认文件夹为收件箱（server_id `1`），`-f/--folder` 接受显示名（如 `收件箱`）或 server_id。
+**顺序序号（seq）**：在指定文件夹内按收件时间 `received_at DESC, id DESC` 排名，1 = 最新，随同步/删除/移动动态变化。`list`、`read`、`show`、`attachments`、`download`、`mark`、`move`、`delete`、`smime show` 的位置参数默认按 seq 解析；默认文件夹为收件箱（server_id `1`），`-f/--folder` 接受显示名（如 `收件箱`）或 server_id。需要按本地数字 id 或 ServerId 唯一前缀定位时加 `--id`（兼容旧用法；`search` 输出仍显示本地 id）。`list --reverse` 仅把展示顺序改为旧→新，每行的 seq 仍按由新到旧计算。
 
 ```bash
 # 同步
@@ -75,12 +75,19 @@ eas-cli sync --quiet --json          # 静默 + JSON
 # 查看与搜索
 eas-cli folders --json
 eas-cli list -f 收件箱 --unread -n 20
+eas-cli list --reverse              # 旧→新展示，seq 列仍为原排名
+eas-cli list --id                   # 同时显示本地 message id 列
 eas-cli search "关键字" -f 收件箱 --unread -n 10 --json
-eas-cli read 1 --json
+eas-cli read 1 --json               # 收件箱最新一封
+eas-cli read --latest               # 同上；--latest --reverse 读最旧一封
+eas-cli read --id 1                 # 按本地 id（或 ServerId 前缀）读取
+eas-cli show 1                      # 查看最新一封的 id/server_id 等元信息（不输出正文）
+eas-cli show 2 -f 已发送 --json
 
 # 附件
-eas-cli attachments 1
-eas-cli download 1 1                # 写入默认 attachments 目录
+eas-cli attachments 1               # 收件箱最新一封的附件
+eas-cli attachments --id 62         # 按本地 id
+eas-cli download 1 1                # 第一参数邮件 seq，第二参数附件 id/file_reference 前缀
 eas-cli download 1 1 -o /tmp/file.bin
 
 # 发信
@@ -120,8 +127,8 @@ default_mode = "plain"                 # 可选：plain | sign | encrypt | sign_
 
 ```bash
 eas-cli sync
-eas-cli read <id>            # 检测 S/MIME 后自动尝试解密/验签并展示正文
-eas-cli smime show <id> --json
+eas-cli read 1               # 默认序号；检测 S/MIME 后自动尝试解密/验签并展示正文
+eas-cli smime show 1 --json  # 同样按 seq，--id 可改用本地 id / ServerId 前缀
 ```
 
 - 加密邮件（`smime.p7m`）：配置了 `pfx_path` 时用 `openssl pkcs12` + `openssl cms -decrypt`；否则用 `security cms -D`（使用登录钥匙串中的 S/MIME 身份，首次可能弹钥匙串授权框，锁屏/无人值守会等待）。

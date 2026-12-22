@@ -520,14 +520,19 @@ eas-cli [--config PATH] [--json] <command> [args]
   folders [--json]           列出文件夹（server_id / 名称 / 类型 / 本地总数与未读数）
   sync [-f|--folder NAME] [--all] [--json] [-q|--quiet]
                              同步指定文件夹（默认收件箱）；--all 同步全部邮件文件夹；增量
-  list [-f inbox] [--unread] [-n 20] [--search TEXT] [--json]
-                             列出本地缓存的邮件（默认按时间倒序；不联网）
-  read <id> [--fetch] [--json]
-                             读邮件正文；正文不全时自动 ItemOperations 取全文；S/MIME 自动尝试解密/验签
+  list [-f inbox] [--unread] [-n 20] [--search TEXT] [--reverse] [--id] [--json]
+                             列出本地缓存的邮件（默认按时间倒序；默认显示顺序序号 `#`，--id 额外显示本地 id，
+                             --reverse 旧→新展示但不改序号；不联网）
+  read [TARGET] [-f FOLDER] [--id] [--latest [--reverse]] [--fetch] [--json]
+                             读邮件正文；TARGET 默认文件夹内顺序序号（1=最新），--latest 取最新（配 --reverse 取最旧），
+                             --id 按本地 id / ServerId 唯一前缀；正文不全时自动 ItemOperations 取全文；S/MIME 自动尝试解密/验签
+  show [TARGET] [-f FOLDER] [--id] [--latest [--reverse]] [--json]
+                             查看邮件元信息（seq/id/server_id/文件夹/地址/主题/状态/附件元信息；不输出正文、不联网）
   search <query> [-f FOLDER] [--unread] [-n 20] [--json]
-                             本地搜索（subject/from/body，大小写不敏感，默认跨全部本地文件夹）
-  attachments <id> [--json]  列附件（display_name / size / file_reference）
-  download <id> <attach-id> [-o PATH] [--json]
+                             本地搜索（subject/from/body，大小写不敏感，默认跨全部本地文件夹；仍输出本地 id）
+  attachments <TARGET> [-f FOLDER] [--id] [--json]
+                             列附件（display_name / size / file_reference）
+  download <TARGET> <attach-id> [-f FOLDER] [--id] [-o PATH] [--json]
                              下载附件（默认存到 attachments 目录）
 
 发信
@@ -540,16 +545,17 @@ eas-cli [--config PATH] [--json] <command> [args]
                              查询收件人证书（缓存优先，未命中查 GAL 并写 cert_cache）
 
 状态变更（P6）
-  mark <id> --read|--unread [--json]
-  move <id> <folder> [--json]
-  delete <id> [--permanent] [--json]
+  mark <TARGET> --read|--unread [-f FOLDER] [--id] [--json]
+  move <TARGET> <folder> [-f FOLDER] [--id] [--json]
+  delete <TARGET> [--permanent] [-f FOLDER] [--id] [--json]
 
 S/MIME（P8）
-  smime show <id> [--json]   解密/验签后显示（钥匙串身份或 [smime] pfx_path + 环境变量密码）
+  smime show <TARGET> [-f FOLDER] [--id] [--json]
+                             解密/验签后显示（钥匙串身份或 [smime] pfx_path + 环境变量密码）
 ```
 
 设计约定：
-- `<id>` 用 `ServerId`（允许唯一前缀匹配）或本地自增 id？——**用 ServerId 前缀**；`list` 输出带序号仅作展示。简化：`list` 每行显示 local id（短数字）更方便输入，命令接受 `ServerId` 或本地 id。最终以 `ServerId` 为准，本地 id 作为别名。
+- **顺序序号（seq）是默认定位方式**：文件夹内按 `received_at DESC, id DESC` 的 1-based 排名（最新 = 1），随本地同步/状态变化动态重排；默认文件夹为收件箱。`list` 默认显示 `#` 列，`show` 可查 seq ↔ 本地 id 等元信息。`--id` 走原有解析：纯数字优先本地 `message.id`，否则 `ServerId` 唯一前缀（不唯一时报错并列出候选）；`search` 仍输出本地 id。
 - 默认 `human` 输出（对齐表格），`--json` 输出结构化字段
 - 退出码：0 成功；1 一般/配置/数据库/输入错误；2 用法错误（clap）；3 认证失败；4 网络错误；5 协议/WBXML/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断
 - 全局选项：`--config PATH`、`--json`（错误写 stderr，不污染 stdout）、`-q/--quiet`（当前作用于 `sync`）；`send --html` 表示正文按 text/html 发送（不是渲染选项）
