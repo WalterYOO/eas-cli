@@ -164,7 +164,8 @@ impl KeychainBackend for MacKeychain {
             })?;
         if !output.status.success() {
             return Err(Error::Config(format!(
-                "failed to store password in Keychain (`security` exited with code {:?})",
+                "failed to store password in Keychain (`security` exited with code {:?}); \
+                 check Keychain access and try again",
                 output.status.code()
             )));
         }

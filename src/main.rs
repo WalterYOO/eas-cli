@@ -1,7 +1,4 @@
-// DESIGN.md §3.2 规划的 anyhow 目前仅用 `as _` 占位引用保留依赖，避免触发
-// Cargo 1.100 的 `cargo::unused_dependencies` lint；错误类型统一走 error.rs（thiserror）。
-// chrono / rusqlite / mail-builder 已分别由 P3 / P5 实际使用。
-use anyhow as _;
+//! `eas-cli` 入口（DESIGN.md §6）：解析 CLI，分发子命令，统一错误输出与退出码。
 
 mod cli;
 mod config;
@@ -160,11 +157,41 @@ impl<'a> AccountOutput<'a> {
     }
 }
 
+/// 校验登录密码：非空、非纯空白、不含控制字符；不打印密码，保留首尾空格原样。
+fn validate_login_password(password: &str) -> Result<()> {
+    if password.is_empty() {
+        return Err(Error::Config(
+            "password must not be empty; provide a non-empty password (use --password-stdin for scripts)"
+                .to_string(),
+        ));
+    }
+    if password.chars().all(char::is_whitespace) {
+        return Err(Error::Config(
+            "password must not be whitespace-only".to_string(),
+        ));
+    }
+    if password.chars().any(char::is_control) {
+        return Err(Error::Config(
+            "password must not contain control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// 登录流程结果（供 UI 提示与单测检查）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoginOutcome {
+    account: AccountConfig,
+    /// 已有配置属于其它账号时的替换提示（旧 Keychain 条目保留）。
+    replacement_notice: Option<String>,
+}
+
 /// 可测试的登录流程（传输与 Keychain 写入均可注入）。
 ///
-/// 顺序：读取已有配置 → 生成/保留 device_id → FolderSync 验证 → 写 Keychain → 原子保存 config。
-/// 验证或 Keychain 写入失败时不修改 config；已有合法 device_id/device_type 会被保留
-/// （包括已有配置属于其它账号的情况，语义由 `AppConfig::prepare_account` 决定）。
+/// 顺序：校验密码/账号输入 → 读取已有配置 → 生成/保留 device_id → FolderSync 验证
+/// → 写 Keychain → 原子保存 config（0600）。
+/// 验证或 Keychain 写入失败时不修改 config。同账号保留已有合法 `device_id`；
+/// 不同账号生成新 `device_id` 并在结果中带 `replaced_account` 供 stderr 提示。
 fn login_with(
     config_path: &Path,
     email: &str,
@@ -172,12 +199,13 @@ fn login_with(
     password: &str,
     transport_factory: &dyn Fn(&AccountConfig, &str) -> Transport,
     keychain_store: &dyn Fn(&str, &str) -> Result<()>,
-) -> Result<AccountConfig> {
-    if password.is_empty() {
-        return Err(Error::Config("password must not be empty".to_string()));
-    }
+) -> Result<LoginOutcome> {
+    validate_login_password(password)?;
+    let email = config::normalize_email(email)?;
+    let server = config::normalize_server(server)?;
     let mut config = config::load_optional(config_path)?.unwrap_or_default();
-    let account = config.prepare_account(email, server)?;
+    let replacement_notice = config.account_replacement_notice(&email);
+    let account = config.prepare_account(&email, &server)?;
 
     // 用给定凭据做一次 FolderSync 验证；失败时报对应错误且不写入 config/Keychain。
     let transport = transport_factory(&account, password);
@@ -189,7 +217,10 @@ fn login_with(
     keychain_store(&account.email, password)?;
     config.account = Some(account.clone());
     config::save(&config, config_path)?;
-    Ok(account)
+    Ok(LoginOutcome {
+        account,
+        replacement_notice,
+    })
 }
 
 fn run_login(
@@ -199,22 +230,30 @@ fn run_login(
     password_stdin: bool,
     json: bool,
 ) -> Result<()> {
+    // 先校验账号输入，避免交互输入密码后才发现 --email/--server 非法。
+    let email = config::normalize_email(email)?;
+    let server = config::normalize_server(server)?;
     let password = if password_stdin {
         read_password_stdin()?
     } else {
         read_password_interactive()?
     };
-    let account = login_with(
+    validate_login_password(&password)?;
+    let outcome = login_with(
         config_path,
-        email,
-        server,
+        &email,
+        &server,
         &password,
         &|account, pw| Transport::new(TransportConfig::from_account(account, pw)),
         &|email, pw| keychain::store_password(email, pw),
     )?;
 
+    if let Some(notice) = &outcome.replacement_notice {
+        eprintln!("eas-cli: note: {notice}");
+    }
+    let account = &outcome.account;
     if json {
-        println!("{}", to_json(&AccountOutput::from_account(&account))?);
+        println!("{}", to_json(&AccountOutput::from_account(account))?);
     } else {
         println!(
             "Logged in as {} on {} (device_id: {}, device_type: {})",
@@ -1978,13 +2017,23 @@ fn strip_line_ending(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-fn read_password_stdin() -> Result<String> {
+/// 从 reader 读取第一行（去掉一个行尾 LF/CRLF/CR）；EOF 返回带提示的错误。
+/// 空行返回空串（由调用方按场景校验并给出错误，不打印密码内容）。
+fn read_password_line<R: BufRead>(reader: &mut R) -> Result<String> {
     let mut line = String::new();
-    let bytes = std::io::stdin().lock().read_line(&mut line)?;
+    let bytes = reader.read_line(&mut line)?;
     if bytes == 0 {
-        return Err(Error::Config("no password provided on stdin".to_string()));
+        return Err(Error::Config(
+            "no password provided on stdin; pipe the password as the first line when using --password-stdin"
+                .to_string(),
+        ));
     }
     Ok(strip_line_ending(&line).to_string())
+}
+
+fn read_password_stdin() -> Result<String> {
+    let mut stdin = std::io::stdin().lock();
+    read_password_line(&mut stdin)
 }
 
 /// 幂等 RAII 清理器：显式 `restore()` 与 `Drop` 都只会执行 action 一次。
@@ -2138,6 +2187,11 @@ fn poll_stdin_or_interrupt(pipe_read: libc::c_int, stdin_fd: libc::c_int) -> Res
     }
 }
 
+/// 信号退出码约定：128 + signal（SIGINT=130，SIGTERM=143）。
+fn signal_exit_code(signal: i32) -> i32 {
+    128 + signal
+}
+
 fn read_password_interactive() -> Result<String> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
@@ -2177,7 +2231,7 @@ fn read_password_interactive() -> Result<String> {
     match interrupted_signal {
         Some(signal) => {
             PENDING_SIGNAL.store(0, Ordering::SeqCst);
-            std::process::exit(128 + signal);
+            std::process::exit(signal_exit_code(signal));
         }
         None => Ok(strip_line_ending(&line).to_string()),
     }
@@ -2450,7 +2504,7 @@ mod tests {
         let err = login_with(
             &path,
             "alice@example.com",
-            &server.host(),
+            "mail.example.com",
             "fake-pass-123",
             &factory,
             &store,
@@ -2489,7 +2543,7 @@ mod tests {
         let err = login_with(
             &path,
             "alice@example.com",
-            &server.host(),
+            "mail.example.com",
             "fake-pass-123",
             &factory,
             &store,
@@ -2507,7 +2561,7 @@ mod tests {
         let err = login_with(
             &path,
             "alice@example.com",
-            &addr.to_string(),
+            "mail.example.com",
             "fake-pass-123",
             &factory,
             &store,
@@ -2526,17 +2580,18 @@ mod tests {
         let (calls, store) = fake_keychain_store();
         let factory = http_factory(&server.host());
 
-        let account = login_with(
+        let outcome = login_with(
             &path,
             "alice@example.com",
-            &server.host(),
+            "mail.example.com",
             "fake-pass-123",
             &factory,
             &store,
         )
         .expect("login should succeed");
+        let account = outcome.account.clone();
         assert_eq!(account.email, "alice@example.com");
-        assert_eq!(account.server, server.host());
+        assert_eq!(account.server, "mail.example.com");
         assert_eq!(account.device_type, "eascli");
         assert!(account.device_id.starts_with("eascli-"));
         assert_eq!(account.device_id.len(), "eascli-".len() + 8);
@@ -2545,10 +2600,19 @@ mod tests {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
         assert!(config::is_valid_device_id(&account.device_id));
         assert!(!format!("{account:?}").contains("fake-pass-123"));
+        assert!(outcome.replacement_notice.is_none());
 
         let saved = config::load(&path).expect("saved config");
         assert_eq!(saved.account.as_ref(), Some(&account));
         assert_eq!(saved.sync, SyncConfig::default());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert_eq!(
             calls.borrow().as_slice(),
             &[("alice@example.com".to_string(), "fake-pass-123".to_string())]
@@ -2586,18 +2650,20 @@ mod tests {
         let server = MockServer::start(vec![MockResponse::ok(foldersync_response("1"))]);
         let (calls, store) = fake_keychain_store();
         let factory = http_factory(&server.host());
-        let account = login_with(
+        let outcome = login_with(
             &path,
             "alice@example.com",
-            &server.host(),
+            "mail.example.com",
             "fake-pass-123",
             &factory,
             &store,
         )
         .expect("login should succeed");
+        let account = outcome.account.clone();
         assert_eq!(account.device_id, "eascli-3f9a2c1d");
         assert_eq!(account.device_type, "customcli");
-        assert_eq!(account.server, server.host());
+        assert_eq!(account.server, "mail.example.com");
+        assert!(outcome.replacement_notice.is_none());
 
         let saved = config::load(&path).unwrap();
         assert_eq!(saved.account.as_ref(), Some(&account));
@@ -2610,7 +2676,7 @@ mod tests {
     }
 
     #[test]
-    fn login_with_other_account_keeps_device_id_and_updates_account() {
+    fn login_with_other_account_replaces_account_with_new_device_id_and_notice() {
         let path = temp_config_path("login_other_account");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let existing = config::AppConfig {
@@ -2628,26 +2694,36 @@ mod tests {
         let server = MockServer::start(vec![MockResponse::ok(foldersync_response("1"))]);
         let (calls, store) = fake_keychain_store();
         let factory = http_factory(&server.host());
-        let account = login_with(
+        let outcome = login_with(
             &path,
-            "alice@example.com",
-            &server.host(),
+            "  ALICE@Example.com ",
+            " Mail.Example.COM ",
             "fake-pass-123",
             &factory,
             &store,
         )
         .expect("login should succeed");
-        // 锁定现有 prepare_account 语义：保留其它账号遗留的合法 device_id/device_type，更新 email/server。
-        assert_eq!(account.email, "alice@example.com");
-        assert_eq!(account.server, server.host());
-        assert_eq!(account.device_id, "eascli-3f9a2c1d");
-        assert_eq!(account.device_type, "othercli");
+        // 不同账号：替换配置中的账号，生成新 device_id（保留设备级 device_type），并给出替换提示。
+        assert_eq!(outcome.account.email, "alice@example.com");
+        assert_eq!(outcome.account.server, "mail.example.com");
+        assert_ne!(outcome.account.device_id, "eascli-3f9a2c1d");
+        assert!(config::is_valid_device_id(&outcome.account.device_id));
+        assert_eq!(outcome.account.device_type, "othercli");
+        assert!(outcome
+            .replacement_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("bob@example.com")));
         assert_eq!(
             calls.borrow().as_slice(),
             &[("alice@example.com".to_string(), "fake-pass-123".to_string())]
         );
         let saved = config::load(&path).unwrap();
-        assert_eq!(saved.account.as_ref(), Some(&account));
+        assert_eq!(saved.account.as_ref(), Some(&outcome.account));
+        let notice = existing
+            .account_replacement_notice(&outcome.account.email)
+            .expect("notice");
+        assert!(notice.contains("bob@example.com"));
+        assert!(notice.contains("alice@example.com"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -2662,7 +2738,7 @@ mod tests {
         let err = login_with(
             &path,
             "alice@example.com",
-            &server.host(),
+            "mail.example.com",
             "fake-pass-123",
             &factory,
             &store,
@@ -2700,6 +2776,141 @@ mod tests {
         assert!(matches!(err, Error::Config(_)));
         assert!(!path.exists());
         assert!(calls.borrow().is_empty());
+        assert!(err.to_string().contains("must not be empty"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn login_with_rejects_bad_password_values_without_network() {
+        let path = temp_config_path("login_bad_pw");
+        let calls = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        let calls_clone = Rc::clone(&calls);
+        let store = move |email: &str, pw: &str| -> Result<()> {
+            calls_clone
+                .borrow_mut()
+                .push((email.to_string(), pw.to_string()));
+            Ok(())
+        };
+        let factory = |_account: &AccountConfig, _pw: &str| -> Transport {
+            panic!("transport must not be constructed for invalid password");
+        };
+        for bad in ["   ", "\t", "line\rbreak", "bad\u{0}pass"] {
+            let err = login_with(
+                &path,
+                "alice@example.com",
+                "mail.example.com",
+                bad,
+                &factory,
+                &store,
+            )
+            .expect_err("bad password should fail");
+            assert!(matches!(err, Error::Config(_)), "got {err:?}");
+            assert!(
+                !format!("{err} | {err:?}").contains(bad),
+                "error leaked password value"
+            );
+            assert!(!path.exists());
+            assert!(calls.borrow().is_empty());
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn login_with_rejects_bad_inputs_before_network_or_writes() {
+        let path = temp_config_path("login_bad_inputs");
+        let factory = |_account: &AccountConfig, _pw: &str| -> Transport {
+            panic!("transport must not be constructed for invalid login input");
+        };
+        let calls = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        let calls_clone = Rc::clone(&calls);
+        let store = move |email: &str, pw: &str| -> Result<()> {
+            calls_clone
+                .borrow_mut()
+                .push((email.to_string(), pw.to_string()));
+            Ok(())
+        };
+
+        let bad_cases = [
+            ("not-an-email", "mail.example.com", "invalid email address"),
+            (
+                "alice@example.com",
+                "https://mail.example.com",
+                "URL scheme",
+            ),
+            ("alice@example.com", "mail.example.com:443", "port"),
+            ("alice@example.com", "mail.example.com/path", "path"),
+            ("alice@example.com", "bad server", "whitespace"),
+        ];
+        for (email, server, needle) in bad_cases {
+            let err = login_with(&path, email, server, "fake-secret-value", &factory, &store)
+                .expect_err("invalid login input should fail");
+            assert!(matches!(err, Error::Config(_)), "got {err:?}");
+            let message = err.to_string();
+            assert!(
+                message.contains(needle),
+                "case {email}/{server}: message={message}"
+            );
+            assert!(!message.contains("fake-secret-value"));
+            assert!(!path.exists());
+            assert!(calls.borrow().is_empty());
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn read_password_line_reads_first_line_only_and_handles_eof() {
+        let mut input = std::io::Cursor::new(b"first-line\nsecond-line\n".to_vec());
+        assert_eq!(read_password_line(&mut input).unwrap(), "first-line");
+
+        let mut crlf = std::io::Cursor::new(b"with-crlf\r\nignored".to_vec());
+        assert_eq!(read_password_line(&mut crlf).unwrap(), "with-crlf");
+
+        let mut no_newline = std::io::Cursor::new(b"only-line".to_vec());
+        assert_eq!(read_password_line(&mut no_newline).unwrap(), "only-line");
+
+        let mut empty_line = std::io::Cursor::new(b"\nsecond".to_vec());
+        assert_eq!(read_password_line(&mut empty_line).unwrap(), "");
+
+        let mut eof = std::io::Cursor::new(Vec::new());
+        let err = read_password_line(&mut eof).expect_err("EOF should fail");
+        assert!(matches!(err, Error::Config(_)), "got {err:?}");
+        assert!(err.to_string().contains("--password-stdin"));
+    }
+
+    #[test]
+    fn login_with_keychain_failure_keeps_existing_config_unchanged() {
+        let path = temp_config_path("login_store_fail_existing");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let existing = config::AppConfig {
+            account: Some(AccountConfig {
+                email: "alice@example.com".to_string(),
+                server: "old.example.com".to_string(),
+                device_id: "eascli-3f9a2c1d".to_string(),
+                device_type: "customcli".to_string(),
+            }),
+            sync: SyncConfig::default(),
+            smime: config::SmimeConfig::default(),
+        };
+        config::save(&existing, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let server = MockServer::start(vec![MockResponse::ok(foldersync_response("1"))]);
+        let factory = http_factory(&server.host());
+        let store = |_email: &str, _pw: &str| -> Result<()> {
+            Err(Error::Config("fake keychain store failed".to_string()))
+        };
+        let err = login_with(
+            &path,
+            "alice@example.com",
+            "mail.example.com",
+            "fake-pass-123",
+            &factory,
+            &store,
+        )
+        .expect_err("store failure should propagate");
+        assert!(matches!(err, Error::Config(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!err.to_string().contains("fake-pass-123"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -4209,7 +4420,7 @@ mod tests {
         let err = login_with(
             &path,
             "alice@example.com",
-            &server.host(),
+            "mail.example.com",
             marker,
             &factory,
             &store,

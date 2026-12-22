@@ -2,7 +2,6 @@
 //!
 //! 纯函数：`decode(&[u8]) -> Result<Vec<WbxmlNode>, WbxmlError>` 与
 //! `encode(&WbxmlNode) -> Result<Vec<u8>, WbxmlError>`；无 IO、无全局状态。
-#![allow(dead_code)] // P1 脚手架：codec API 由 P2+ 与测试使用。
 
 pub mod reader;
 pub mod tokens;
@@ -11,10 +10,10 @@ pub mod writer;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)] // P1 脚手架：对外 codec API，P2+ 与测试使用
 pub use reader::decode;
-#[allow(unused_imports)]
-pub use writer::{encode, encode_nodes, mb_uint, WbxmlWriter, WBXML_HEADER};
+pub use writer::encode;
+#[cfg(test)]
+pub use writer::{mb_uint, WbxmlWriter, WBXML_HEADER};
 
 use thiserror::Error;
 
@@ -93,6 +92,7 @@ impl WbxmlNode {
     }
 
     /// 按数字 token 构造空节点（`name` 查表，未知则为 `None`）。
+    #[cfg(test)]
     pub fn from_token(page: u8, token: u8) -> Self {
         let token = token & TOKEN_MASK;
         Self {
@@ -113,6 +113,7 @@ impl WbxmlNode {
     }
 
     /// 带 OPAQUE 二进制内容的元素。
+    #[cfg(test)]
     pub fn opaque(page: u8, name: &'static str, data: impl Into<Vec<u8>>) -> Self {
         Self {
             value: WbxmlValue::Opaque(data.into()),
@@ -128,17 +129,6 @@ impl WbxmlNode {
         }
     }
 
-    /// 追加一个子元素（builder 风格）。
-    pub fn child(mut self, child: WbxmlNode) -> Self {
-        self.children.push(child);
-        self
-    }
-
-    /// 追加一个子元素。
-    pub fn push(&mut self, child: WbxmlNode) {
-        self.children.push(child);
-    }
-
     pub fn has_content(&self) -> bool {
         !matches!(self.value, WbxmlValue::None) || !self.children.is_empty()
     }
@@ -150,6 +140,7 @@ impl WbxmlNode {
         }
     }
 
+    #[cfg(test)]
     pub fn opaque_value(&self) -> Option<&[u8]> {
         match &self.value {
             WbxmlValue::Opaque(data) => Some(data),
@@ -158,6 +149,7 @@ impl WbxmlNode {
     }
 
     /// 深度优先查找第一个匹配 `page + name` 的节点（包含自身）。
+    #[cfg(test)]
     pub fn find(&self, page: u8, name: &str) -> Option<&WbxmlNode> {
         if self.page == page && self.name == Some(name) {
             return Some(self);
@@ -168,12 +160,14 @@ impl WbxmlNode {
     }
 
     /// 深度优查找所有匹配 `page + name` 的节点（包含自身）。
+    #[cfg(test)]
     pub fn find_all(&self, page: u8, name: &str) -> Vec<&WbxmlNode> {
         let mut out = Vec::new();
         self.collect_all(page, name, &mut out);
         out
     }
 
+    #[cfg(test)]
     fn collect_all<'a>(&'a self, page: u8, name: &str, out: &mut Vec<&'a WbxmlNode>) {
         if self.page == page && self.name == Some(name) {
             out.push(self);
@@ -188,11 +182,5 @@ impl WbxmlNode {
         self.children
             .iter()
             .find(|child| child.page == page && child.name == Some(name))
-    }
-
-    /// 按 `"Page.Name"` 点分路径深度优先查找，例如 `"AirSync.SyncKey"`。
-    pub fn find_path(&self, path: &str) -> Option<&WbxmlNode> {
-        let (page_name, name) = path.split_once('.')?;
-        self.find(tokens::page_number(page_name)?, name)
     }
 }

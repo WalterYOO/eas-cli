@@ -10,7 +10,6 @@ name = "eas-cli"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }

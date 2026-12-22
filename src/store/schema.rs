@@ -1,5 +1,4 @@
 //! 建表与最小迁移（DESIGN.md §5.1）。
-#![allow(dead_code)]
 //!
 //! 所有建表语句使用 `IF NOT EXISTS`；当前 schema 版本记录在 `PRAGMA user_version`。
 //! 打开连接时必须启用 `PRAGMA foreign_keys = ON`（SQLite 的外键开关是连接级的）。
@@ -43,7 +42,7 @@ pub fn default_db_path() -> Option<PathBuf> {
     default_data_dir().map(|dir| dir.join(DB_FILE_NAME))
 }
 
-/// 附件本地存储目录：`~/Library/Application Support/eas-cli/attachments`（P4 下载用）。
+/// 附件本地存储目录：`~/Library/Application Support/eas-cli/attachments`（`download` 默认落盘位置）。
 pub fn default_attachments_dir() -> Option<PathBuf> {
     default_data_dir().map(|dir| dir.join(ATTACHMENTS_DIR_NAME))
 }

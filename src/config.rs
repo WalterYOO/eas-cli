@@ -123,6 +123,118 @@ pub fn resolve_config_path(cli_override: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+/// 校验并归一化邮箱地址：去首尾空白、转 ASCII 小写。
+///
+/// 基本格式要求：单个 `@`、非空本地部分与域名、无空白/控制字符、域名标签合法
+/// （ASCII 字母数字/连字符，不以连字符开头或结尾）。错误信息不回显敏感内容。
+pub fn normalize_email(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let invalid = |detail: &str| {
+        Error::Config(format!(
+            "invalid email address {:?}: {detail} (expected a single address like alice@example.com)",
+            raw
+        ))
+    };
+    if trimmed.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("must not contain whitespace or control characters"));
+    }
+    let mut parts = trimmed.split('@');
+    let local = parts.next().unwrap_or("");
+    let domain = parts.next().unwrap_or("");
+    if local.is_empty() || domain.is_empty() || parts.next().is_some() {
+        return Err(invalid("must be in local@domain form with exactly one `@`"));
+    }
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return Err(invalid(
+            "local part must not start/end with a dot or contain `..`",
+        ));
+    }
+    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+        return Err(invalid(
+            "domain must not start/end with a dot or contain `..`",
+        ));
+    }
+    if !domain
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    {
+        return Err(invalid(
+            "domain may contain only ASCII letters, digits, hyphens and dots",
+        ));
+    }
+    if domain
+        .split('.')
+        .any(|label| label.len() > 63 || label.starts_with('-') || label.ends_with('-'))
+    {
+        return Err(invalid(
+            "domain labels must be 1..=63 characters and not start/end with a hyphen",
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// 校验并归一化 EAS 服务器主机名：去首尾空白、转 ASCII 小写。
+///
+/// 只接受裸主机名（如 `mail.example.com`）；拒绝 scheme（`https://`）、端口、路径、
+/// 查询串/片段/userinfo、空白/控制字符以及非法主机名字符。
+pub fn normalize_server(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let invalid = |detail: &str| {
+        Error::Config(format!(
+            "invalid server {:?}: {detail} (enter only the hostname, e.g. mail.example.com)",
+            raw
+        ))
+    };
+    if trimmed.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("must not contain whitespace or control characters"));
+    }
+    if trimmed.contains("://") {
+        return Err(invalid("must not include a URL scheme such as https://"));
+    }
+    if trimmed.contains(':') {
+        return Err(invalid("must not include a port number"));
+    }
+    if trimmed.contains('/') {
+        return Err(invalid("must not include a path"));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('@') {
+        return Err(invalid(
+            "must be a bare hostname without query, fragment or userinfo",
+        ));
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
+        return Err(invalid(
+            "hostname must not start/end with a dot or contain `..`",
+        ));
+    }
+    if trimmed.len() > 253 {
+        return Err(invalid("hostname is longer than 253 characters"));
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    for label in lowered.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(invalid("each hostname label must be 1..=63 characters"));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(invalid(
+                "hostname labels must not start or end with a hyphen",
+            ));
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(invalid(
+                "hostname may contain only ASCII letters, digits, hyphens and dots",
+            ));
+        }
+    }
+    Ok(lowered)
+}
+
 /// 读取配置文件；文件不存在时给出「先 login」的清晰错误。
 pub fn load(path: &Path) -> Result<AppConfig> {
     match load_optional(path)? {
@@ -217,6 +329,28 @@ pub fn save(config: &AppConfig, path: &Path) -> Result<()> {
             path.display()
         )));
     }
+    // 保存后确认最终文件权限确为 0600（内容可能包含账号/服务器配置）。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)
+            .map_err(|err| {
+                Error::Config(format!(
+                    "failed to verify config permissions {}: {err}",
+                    path.display()
+                ))
+            })?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o600 {
+            return Err(Error::Config(format!(
+                "config file {} has permissions {:o}, expected 0600",
+                path.display(),
+                mode
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -235,18 +369,38 @@ impl AppConfig {
         }
     }
 
-    /// 为 `login` 准备账号配置：已有合法 `device_id` 时保留，否则新生成。
+    /// 现有配置指向其它账号时返回替换提示（供 `login` 向用户说明；同账号或未配置时 `None`）。
+    pub fn account_replacement_notice(&self, email: &str) -> Option<String> {
+        let existing = self.account.as_ref()?;
+        let old_email = existing.email.trim();
+        let new_email = email.trim();
+        if old_email.is_empty() || old_email.eq_ignore_ascii_case(new_email) {
+            return None;
+        }
+        Some(format!(
+            "replacing existing account {old_email} with {new_email} in config; \
+             the old Keychain entry (if any) is left untouched"
+        ))
+    }
+
+    /// 为 `login` 准备账号配置：归一化 email/server；**同一账号**保留已有合法
+    /// `device_id`/`device_type`，**不同账号**生成新的 `device_id`（保留设备级 `device_type`）。
     pub fn prepare_account(&self, email: &str, server: &str) -> Result<AccountConfig> {
-        let email = email.trim();
-        let server = server.trim();
+        let email = normalize_email(email)?;
+        let server = normalize_server(server)?;
 
         let existing = self.account.as_ref();
-        let device_id = match existing
-            .map(|account| account.device_id.trim())
-            .filter(|device_id| is_valid_device_id(device_id))
-        {
-            Some(device_id) => device_id.to_string(),
-            None => generate_device_id(),
+        let same_account = existing
+            .map(|account| account.email.trim().eq_ignore_ascii_case(&email))
+            .unwrap_or(false);
+        let device_id = if same_account {
+            existing
+                .map(|account| account.device_id.trim())
+                .filter(|device_id| is_valid_device_id(device_id))
+                .map(str::to_string)
+                .unwrap_or_else(generate_device_id)
+        } else {
+            generate_device_id()
         };
         let device_type = existing
             .map(|account| account.device_type.trim())
@@ -255,8 +409,8 @@ impl AppConfig {
             .to_string();
 
         let account = AccountConfig {
-            email: email.to_string(),
-            server: server.to_string(),
+            email,
+            server,
             device_id,
             device_type,
         };
@@ -266,25 +420,10 @@ impl AppConfig {
 }
 
 impl AccountConfig {
-    /// 校验账号字段是否可用于发起请求。
+    /// 校验账号字段是否可用于发起请求（email/server 使用与 `login` 相同的归一化规则）。
     pub fn validate(&self) -> Result<()> {
-        let email = self.email.trim();
-        if email.is_empty() || !email.contains('@') {
-            return Err(Error::Config(format!(
-                "invalid email address: {:?}",
-                self.email
-            )));
-        }
-        if self.server.trim().is_empty()
-            || self.server.chars().any(char::is_whitespace)
-            || self.server.contains("://")
-            || self.server.contains('/')
-        {
-            return Err(Error::Config(format!(
-                "invalid server (expected a hostname like mail.example.com): {:?}",
-                self.server
-            )));
-        }
+        normalize_email(&self.email)?;
+        normalize_server(&self.server)?;
         if !is_valid_device_id(self.device_id.trim()) {
             return Err(Error::Config(format!(
                 "invalid device_id (must be 1..={MAX_DEVICE_ID_LEN} ASCII alphanumeric/hyphen characters)"
@@ -392,6 +531,14 @@ mod tests {
 
         let loaded = load(&path).expect("load config");
         assert_eq!(loaded, config);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
@@ -499,15 +646,43 @@ window_size = 10
     }
 
     #[test]
-    fn prepare_account_preserves_existing_device_id_and_type() {
+    fn prepare_account_preserves_existing_device_id_and_type_for_same_account() {
         let existing = sample_config();
         let account = existing
-            .prepare_account("  bob@example.com ", " mail.example.com ")
+            .prepare_account("  ALICE@Example.COM ", " Mail.Example.Com ")
             .expect("prepare account");
-        assert_eq!(account.email, "bob@example.com");
+        assert_eq!(account.email, "alice@example.com");
         assert_eq!(account.server, "mail.example.com");
         assert_eq!(account.device_id, "eascli-3f9a2c1d");
         assert_eq!(account.device_type, DEFAULT_DEVICE_TYPE);
+        assert!(existing
+            .account_replacement_notice(&account.email)
+            .is_none());
+    }
+
+    #[test]
+    fn prepare_account_regenerates_device_id_for_different_account() {
+        let existing = sample_config();
+        let account = existing
+            .prepare_account("bob@example.com", "mail.example.com")
+            .expect("prepare account");
+        assert_eq!(account.email, "bob@example.com");
+        assert_ne!(account.device_id, "eascli-3f9a2c1d");
+        assert!(is_valid_device_id(&account.device_id));
+        assert_eq!(account.device_type, DEFAULT_DEVICE_TYPE);
+
+        let notice = existing
+            .account_replacement_notice("bob@example.com")
+            .expect("replacement notice");
+        assert!(notice.contains("alice@example.com"));
+        assert!(notice.contains("bob@example.com"));
+        assert!(notice.contains("Keychain"));
+        assert!(existing
+            .account_replacement_notice("alice@example.com")
+            .is_none());
+        assert!(AppConfig::default()
+            .account_replacement_notice("bob@example.com")
+            .is_none());
     }
 
     #[test]
@@ -546,6 +721,53 @@ window_size = 10
         assert!(config
             .prepare_account("alice@example.com", "mail.example.com/path")
             .is_err());
+        assert!(config
+            .prepare_account("alice@example.com", "mail.example.com:443")
+            .is_err());
+        assert!(config
+            .prepare_account("alice@example.com", "mail.example.com?x=1")
+            .is_err());
+        assert!(config
+            .prepare_account("alice@example.com", "-mail.example.com")
+            .is_err());
+        assert!(config
+            .prepare_account("alice@example.com", "mail..example.com")
+            .is_err());
+        assert!(config
+            .prepare_account("a b@example.com", "mail.example.com")
+            .is_err());
+        assert!(config
+            .prepare_account("a@@example.com", "mail.example.com")
+            .is_err());
+        assert!(config
+            .prepare_account("alice@", "mail.example.com")
+            .is_err());
+        assert!(config
+            .prepare_account("@example.com", "mail.example.com")
+            .is_err());
+        assert!(config
+            .prepare_account("alice@exa mple.com", "mail.example.com")
+            .is_err());
+        assert!(config
+            .prepare_account("ali\nce@example.com", "mail.example.com")
+            .is_err());
+    }
+
+    #[test]
+    fn normalize_server_and_email_accept_and_lowercase_valid_inputs() {
+        assert_eq!(
+            normalize_server("  NewMail.Example.COM ").unwrap(),
+            "newmail.example.com"
+        );
+        assert_eq!(normalize_server("127.0.0.1").unwrap(), "127.0.0.1");
+        assert_eq!(
+            normalize_email("  Alice.Smith+tag@Example.COM ").unwrap(),
+            "alice.smith+tag@example.com"
+        );
+        assert_eq!(
+            normalize_email("user@sub.example.com").unwrap(),
+            "user@sub.example.com"
+        );
     }
 
     #[test]

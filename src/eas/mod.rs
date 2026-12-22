@@ -1,5 +1,4 @@
-//! EAS 协议层：WBXML 命令编解码与模型（P2+ 实现）。
-#![allow(dead_code)]
+//! EAS 协议层：WBXML 命令编解码与模型（DESIGN.md §4）。
 
 pub mod folder_sync;
 pub mod item_ops;

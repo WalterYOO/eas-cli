@@ -1,5 +1,4 @@
 //! 本地 SQLite 存储层（DESIGN.md §5.1）。
-#![allow(dead_code)]
 //!
 //! - 默认数据库 `~/Library/Application Support/eas-cli/eas.db`（[`default_db_path`]）；
 //!   测试必须显式传临时路径给 [`Store::open`]，不触碰真实 DB。
@@ -12,8 +11,7 @@
 pub mod cert_cache;
 pub mod schema;
 
-#[allow(unused_imports)]
-pub use cert_cache::{CachedCert, CertCacheMeta};
+pub use cert_cache::CertCacheMeta;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -26,11 +24,7 @@ use serde::Serialize;
 use crate::eas::models::{folder_type_name, Folder, PresentFields};
 use crate::error::{Error, Result};
 
-#[allow(unused_imports)]
-pub use schema::{
-    default_attachments_dir, default_data_dir, default_db_path, ATTACHMENTS_DIR_NAME,
-    DATA_DIR_NAME, DB_FILE_NAME, SCHEMA_VERSION,
-};
+pub use schema::{default_attachments_dir, default_db_path};
 
 /// `message.body_state` 取值。
 pub const BODY_STATE_MISSING: &str = "missing";
@@ -206,8 +200,13 @@ impl Store {
                 ))
             })?;
         }
-        let conn = Connection::open(path)?;
-        schema::init(&conn)?;
+        let conn = Connection::open(path).map_err(|err| {
+            Error::Db(format!("failed to open database {}: {err}", path.display()))
+        })?;
+        schema::init(&conn).map_err(|err| match err {
+            Error::Db(message) => Error::Db(format!("database {}: {message}", path.display())),
+            other => other,
+        })?;
         Ok(Self { conn })
     }
 
@@ -446,6 +445,7 @@ impl Store {
     // ---- message ----
 
     /// 按 `(folder_id, server_id)` upsert 消息（幂等），并替换附件集合。返回本地 message id。
+    #[cfg(test)]
     pub fn upsert_message(&self, folder_id: i64, message: &NewMessage) -> Result<i64> {
         let tx = self.conn.unchecked_transaction()?;
         let id = upsert_message_on(&tx, folder_id, message)?;
@@ -484,6 +484,7 @@ impl Store {
     }
 
     /// 按 `(folder_id, server_id)` 删除消息（附件级联删除）。返回删除行数。
+    #[cfg(test)]
     pub fn delete_message(&self, folder_id: i64, server_id: &str) -> Result<usize> {
         delete_message_on(&self.conn, folder_id, server_id)
     }
@@ -561,6 +562,7 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub fn get_message_by_server_id(
         &self,
         folder_id: i64,
@@ -731,7 +733,7 @@ impl Store {
         Ok(results)
     }
 
-    // ---- 状态变更（P6） ----
+    // ---- 状态变更 ----
 
     /// 更新消息已读状态。返回是否找到并更新该消息（0 行视为未找到）。
     pub fn update_message_read(&self, message_id: i64, read: bool) -> Result<bool> {
@@ -1287,7 +1289,7 @@ mod tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, SCHEMA_VERSION);
+            assert_eq!(version, schema::SCHEMA_VERSION);
             let fk: i64 = store
                 .conn
                 .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
@@ -2357,7 +2359,6 @@ mod mutation_tests {
     struct Folders {
         inbox: StoredFolder,
         junk: StoredFolder,
-        deleted: StoredFolder,
     }
 
     fn setup(name: &str) -> (TempDb, Store, Folders) {
@@ -2406,7 +2407,6 @@ mod mutation_tests {
         let folders = Folders {
             inbox: by_server("1"),
             junk: by_server("5"),
-            deleted: by_server("4"),
         };
         (db, store, folders)
     }

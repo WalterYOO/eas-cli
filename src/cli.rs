@@ -1,8 +1,8 @@
 //! CLI 定义（clap derive）。
 //!
-//! 子命令：`login` / `whoami` / `folders`（P2）、`sync` / `list` / `read`（P3）、
-//! `attachments` / `download`（P4）、`send`（P5）、`mark` / `move` / `delete`（P6）、
-//! `search`（P7）；全局 `--config PATH`、`--json`、`--quiet`。
+//! 子命令：`login` / `whoami` / `folders` / `sync` / `list` / `search` / `read` /
+//! `attachments` / `download` / `send` / `certs` / `mark` / `move` / `delete` /
+//! `smime show`；全局 `--config PATH`、`--json`、`--quiet`。
 
 use std::path::PathBuf;
 
@@ -12,14 +12,30 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "eas-cli",
     version,
-    about = "macOS CLI email client for EAS 12.0"
+    about = "macOS CLI email client for EAS 12.0 (Exchange ActiveSync)",
+    long_about = "macOS 命令行邮件客户端：通过 EAS 12.0（Exchange ActiveSync）访问公司邮箱。\n\n\
+常用流程：\n  \
+  eas-cli login --email you@example.com --server mail.example.com\n  \
+  eas-cli folders\n  \
+  eas-cli sync\n  \
+  eas-cli list\n  \
+  eas-cli read <id>\n  \
+  eas-cli send --to bob@example.com --subject \"hi\" --body \"hello\"\n\n\
+约定：\n  \
+  - <id> 可为本地数字 id（list/search 的 id 列）或 ServerId 的唯一前缀。\n  \
+  - 密码只存 macOS Keychain（service=\"eas-cli\"，account=邮箱）；EAS_PASSWORD 可临时覆盖（不安全，仅供脚本/测试）。\n  \
+  - 配置文件默认 ~/.config/eas-cli/config.toml，可用 --config PATH 覆盖；--json 输出结构化 JSON（错误始终写 stderr）。\n  \
+  - 默认文件夹为收件箱（server_id 1）；-f/--folder 接受显示名或 server_id。\n  \
+  - S/MIME 收信：默认用 macOS 钥匙串身份（security cms），也可在 [smime] 配置 pfx_path + 环境变量密码（默认 EAS_PFX_PASSWORD，仅传子进程环境，不入配置/日志）。\n  \
+  - S/MIME 发信：--sign/--encrypt 使用 [smime] pfx_path 或 --pfx PATH，密码来自 pfx_pass_env 指定环境变量或 --pfx-pass-stdin。\n  \
+  - 退出码：0 成功；1 一般/配置/数据库错误；2 用法错误；3 认证失败；4 网络错误；5 协议/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断。"
 )]
 pub struct Cli {
     /// 配置文件路径（默认 ~/.config/eas-cli/config.toml）
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
-    /// 以 JSON 输出
+    /// 以 JSON 输出（错误信息仍写 stderr，不污染 stdout）
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -33,30 +49,38 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
-    /// 配置账号并把密码存入 Keychain
+    /// 配置账号、验证凭据（FolderSync）并把密码存入 Keychain
+    ///
+    /// --email 与 --server 会先校验/归一化（server 只接受裸主机名：
+    /// 不带 scheme、端口、路径或空白）。同一账号重复 login 会更新密码/服务器配置
+    /// 并保留 device_id；换成不同邮箱会替换配置中的账号、生成新的 device_id，
+    /// 旧 Keychain 条目保留不动。
     Login {
-        /// 邮箱地址
+        /// 邮箱地址（如 you@example.com）
         #[arg(long, value_name = "EMAIL")]
         email: String,
 
-        /// EAS 服务器主机名（如 newmail.example.com）
-        #[arg(long, value_name = "SERVER")]
+        /// EAS 服务器主机名（只填主机名，如 mail.example.com；不含 https://、端口或路径）
+        #[arg(long, value_name = "HOSTNAME")]
         server: String,
 
-        /// 从标准输入读取密码（第一行），用于自动化；省略时交互式不回显输入
+        /// 从标准输入读取密码（仅第一行），用于自动化；省略时交互式不回显输入（需 TTY）
         #[arg(long)]
         password_stdin: bool,
     },
 
-    /// 显示当前账号 / 服务器 / device_id（不联网）
+    /// 显示当前账号 / 服务器 / device_id（读取本地配置，不联网）
     Whoami,
 
-    /// 列出文件夹（server_id / 名称 / 类型 / 未读数）
+    /// 列出服务器文件夹（server_id / 名称 / 类型 / 本地总数与未读数）
     Folders,
 
-    /// 同步邮件到本地 SQLite（默认收件箱）
+    /// 同步邮件到本地 SQLite（默认收件箱；支持增量）
+    ///
+    /// 进度写 stderr，结果摘要写 stdout；--json 输出结构化结果（elapsed_ms 为数值）。
+    /// --quiet 抑制 stderr 进度与 stdout 摘要（与 --json 同用时仍输出 JSON）。
     Sync {
-        /// 指定文件夹（server_id 或显示名）；默认收件箱
+        /// 指定文件夹（显示名如 收件箱，或 server_id 如 1）；默认收件箱
         #[arg(
             short = 'f',
             long = "folder",
@@ -70,9 +94,11 @@ pub enum Command {
         all: bool,
     },
 
-    /// 列出本地缓存的邮件（默认按时间倒序）
+    /// 列出本地缓存的邮件（默认收件箱，按时间倒序；不联网）
+    ///
+    /// 需要先 `eas-cli sync` 建立本地库。
     List {
-        /// 指定文件夹（server_id 或显示名）；默认收件箱
+        /// 指定文件夹（显示名或 server_id）；默认收件箱
         #[arg(short = 'f', long = "folder", value_name = "NAME")]
         folder: Option<String>,
 
@@ -95,7 +121,7 @@ pub enum Command {
         #[arg(value_name = "QUERY", value_parser = parse_non_empty_query)]
         query: String,
 
-        /// 限定单个文件夹（server_id 或显示名）；省略时搜索全部本地文件夹
+        /// 限定单个文件夹（显示名或 server_id）；省略时搜索全部本地文件夹
         #[arg(short = 'f', long = "folder", value_name = "NAME")]
         folder: Option<String>,
 
@@ -108,7 +134,10 @@ pub enum Command {
         limit: u32,
     },
 
-    /// 读取邮件（本地 id 或 ServerId 唯一前缀）；正文不全时自动 Fetch 全文
+    /// 读取邮件（本地 id 或 ServerId 唯一前缀）；正文不全时自动 ItemOperations Fetch 全文
+    ///
+    /// <id> 解析规则：纯数字优先按本地 message id 查找；否则按 ServerId 唯一前缀匹配，
+    /// 不唯一时报错并列出候选（需更长前缀或改用本地 id）。
     Read {
         /// 本地 message id 或 ServerId（唯一前缀）
         id: String,
@@ -118,13 +147,13 @@ pub enum Command {
         fetch: bool,
     },
 
-    /// 列出邮件附件（本地 message id 或 ServerId 唯一前缀）
+    /// 列出邮件附件（本地 message id 或 ServerId 唯一前缀；不联网）
     Attachments {
         /// 本地 message id 或 ServerId（唯一前缀）
         id: String,
     },
 
-    /// 下载邮件附件（ItemOperations Fetch，写入 attachments 目录或 -o PATH）
+    /// 下载邮件附件（ItemOperations Fetch；默认写入 attachments 目录，或用 -o PATH）
     Download {
         /// 本地 message id 或 ServerId（唯一前缀）
         id: String,
@@ -137,7 +166,12 @@ pub enum Command {
         output: Option<PathBuf>,
     },
 
-    /// 通过 EAS 12.0 SendMail 发送邮件（raw MIME）
+    /// 通过 EAS 12.0 SendMail 发送邮件（raw MIME；可选 S/MIME 签名/加密）
+    ///
+    /// 默认发送 text/plain（--html 为 text/html）；Bcc 地址写入提交给服务器的 raw MIME
+    /// 供路由，但 dry-run/JSON/human 输出只显示数量不展示地址。--dry-run 不联网、不取密码、
+    /// 不读 pfx/证书。S/MIME 模式：--sign 仅签名、--encrypt 仅加密、两者同用为先签名后加密；
+    /// 收件人证书优先读本地缓存，缺失时查询 GAL（certs 命令可预热/查看）。
     #[command(group(
         clap::ArgGroup::new("body_source")
             .required(true)
@@ -176,23 +210,23 @@ pub enum Command {
         #[arg(long = "attach", value_name = "PATH")]
         attach: Vec<PathBuf>,
 
-        /// 只构造并打印 MIME 头/摘要，不联网、不取密码
+        /// 只构造并打印 MIME 头/摘要，不联网、不取密码、不读 pfx/证书
         #[arg(long = "dry-run")]
         dry_run: bool,
 
-        /// 不要求服务器保存已发送副本（默认 SaveInSentItems=1）
+        /// 不要求服务器保存已发送副本（默认 SaveInSentItems=1；本服务器实测不生效）
         #[arg(long = "no-save-sent")]
         no_save_sent: bool,
 
-        /// 对邮件做 S/MIME 签名（opaque signed-data）
+        /// 对邮件做 S/MIME 签名（opaque signed-data；需要 pfx 身份）
         #[arg(long = "sign")]
         sign: bool,
 
-        /// 对邮件做 S/MIME 加密（收件人证书从 cache/GAL 获取）
+        /// 对邮件做 S/MIME 加密（收件人证书从本地缓存/GAL 获取；缺证书时失败不发送）
         #[arg(long = "encrypt")]
         encrypt: bool,
 
-        /// 覆盖配置中的 PKCS#12 身份文件路径
+        /// 覆盖 [smime] pfx_path 的 PKCS#12 身份文件路径
         #[arg(long = "pfx", value_name = "PATH")]
         pfx: Option<PathBuf>,
 
@@ -201,7 +235,7 @@ pub enum Command {
         pfx_password_stdin: bool,
     },
 
-    /// 查询收件人 S/MIME 证书（缓存优先，缺失时查询 GAL）
+    /// 查询收件人 S/MIME 证书（缓存优先，缺失时查询 GAL 并写缓存）
     Certs {
         /// 收件人邮箱地址（可重复，或用逗号分隔多个）
         #[arg(value_name = "EMAIL", required = true, value_delimiter = ',')]
@@ -212,7 +246,7 @@ pub enum Command {
         refresh: bool,
     },
 
-    /// 标记邮件已读/未读（Sync Commands.Change）
+    /// 标记邮件已读/未读（Sync Commands.Change；需要本地 SyncKey）
     #[command(group(
         clap::ArgGroup::new("mark_state")
             .required(true)
@@ -250,7 +284,7 @@ pub enum Command {
         permanent: bool,
     },
 
-    /// S/MIME：解密 / 验签后显示邮件
+    /// S/MIME：解密 / 验签后显示邮件（或查看签名状态）
     Smime {
         #[command(subcommand)]
         action: SmimeAction,
@@ -259,7 +293,7 @@ pub enum Command {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum SmimeAction {
-    /// 解密/验签并显示指定邮件（钥匙串身份或 [smime] pfx）
+    /// 解密/验签并显示指定邮件（钥匙串身份或 [smime] pfx_path + 环境变量密码）
     Show {
         /// 本地 message id 或 ServerId（唯一前缀）
         id: String,
@@ -938,6 +972,145 @@ mod tests {
         match cli.command {
             Command::List { limit, .. } => assert_eq!(limit, 3),
             other => panic!("unexpected command {other:?}"),
+        }
+    }
+
+    #[test]
+    fn top_level_help_lists_every_subcommand_and_conventions() {
+        let err = parse(&["eas-cli", "--help"]).expect_err("help exits");
+        assert_eq!(err.exit_code(), 0);
+        let help = err.to_string();
+        for command in [
+            "login",
+            "whoami",
+            "folders",
+            "sync",
+            "list",
+            "search",
+            "read",
+            "attachments",
+            "download",
+            "send",
+            "certs",
+            "mark",
+            "move",
+            "delete",
+            "smime",
+        ] {
+            assert!(help.contains(command), "help missing {command}: {help}");
+        }
+        for needle in [
+            "--config",
+            "--json",
+            "--quiet",
+            "ServerId",
+            "Keychain",
+            "EAS_PASSWORD",
+            "EAS_PFX_PASSWORD",
+            "退出码",
+            "130",
+            "143",
+        ] {
+            assert!(help.contains(needle), "help missing {needle}: {help}");
+        }
+        assert!(
+            !help.contains("青"),
+            "unexpected stale P-stage marker: {help}"
+        );
+        assert!(!help.contains("P5"), "help must not mention P5: {help}");
+        assert!(!help.contains("not implemented"), "{help}");
+    }
+
+    #[test]
+    fn version_flag_reports_package_version() {
+        let err = parse(&["eas-cli", "--version"]).expect_err("version exits");
+        assert_eq!(err.exit_code(), 0);
+        let text = err.to_string();
+        assert!(text.contains("eas-cli"), "version output={text}");
+        assert!(
+            text.contains(env!("CARGO_PKG_VERSION")),
+            "version output={text}"
+        );
+    }
+
+    #[test]
+    fn every_subcommand_has_working_help() {
+        for args in [
+            vec!["eas-cli", "login", "--help"],
+            vec!["eas-cli", "whoami", "--help"],
+            vec!["eas-cli", "folders", "--help"],
+            vec!["eas-cli", "sync", "--help"],
+            vec!["eas-cli", "list", "--help"],
+            vec!["eas-cli", "search", "--help"],
+            vec!["eas-cli", "read", "--help"],
+            vec!["eas-cli", "attachments", "--help"],
+            vec!["eas-cli", "download", "--help"],
+            vec!["eas-cli", "send", "--help"],
+            vec!["eas-cli", "certs", "--help"],
+            vec!["eas-cli", "mark", "--help"],
+            vec!["eas-cli", "move", "--help"],
+            vec!["eas-cli", "delete", "--help"],
+            vec!["eas-cli", "smime", "--help"],
+            vec!["eas-cli", "smime", "show", "--help"],
+        ] {
+            let err = parse(&args).expect_err("help exits");
+            assert_eq!(err.exit_code(), 0, "args={args:?}");
+            let help = err.to_string();
+            assert!(
+                !help.contains("not implemented")
+                    && !help.contains("P5 实现")
+                    && !help.contains("P8 实现"),
+                "stale help for {args:?}: {help}"
+            );
+        }
+    }
+
+    #[test]
+    fn login_help_mentions_hostname_only_and_device_id_policy() {
+        let help = parse(&["eas-cli", "login", "--help"])
+            .expect_err("help exits")
+            .to_string();
+        for needle in ["HOSTNAME", "主机名", "device_id", "Keychain", "stdin"] {
+            assert!(help.contains(needle), "login help missing {needle}: {help}");
+        }
+    }
+
+    #[test]
+    fn read_and_certs_help_document_id_and_cert_rules() {
+        let read_help = parse(&["eas-cli", "read", "--help"])
+            .expect_err("help exits")
+            .to_string();
+        assert!(read_help.contains("ServerId"), "{read_help}");
+        assert!(read_help.contains("message id"), "{read_help}");
+
+        let certs_help = parse(&["eas-cli", "certs", "--help"])
+            .expect_err("help exits")
+            .to_string();
+        assert!(certs_help.contains("GAL"), "{certs_help}");
+        assert!(certs_help.contains("--refresh"), "{certs_help}");
+
+        let send_help = parse(&["eas-cli", "send", "--help"])
+            .expect_err("help exits")
+            .to_string();
+        for needle in ["--sign", "--encrypt", "--pfx", "--dry-run", "S/MIME"] {
+            assert!(
+                send_help.contains(needle),
+                "send help missing {needle}: {send_help}"
+            );
+        }
+    }
+
+    #[test]
+    fn clap_usage_errors_exit_2() {
+        for args in [
+            vec!["eas-cli"],
+            vec!["eas-cli", "frobnicate"],
+            vec!["eas-cli", "login", "--email", "alice@example.com"],
+            vec!["eas-cli", "search", "   "],
+            vec!["eas-cli", "send", "--subject", "s"],
+        ] {
+            let err = parse(&args).expect_err("usage error");
+            assert_eq!(err.exit_code(), 2, "args={args:?}: {err}");
         }
     }
 }

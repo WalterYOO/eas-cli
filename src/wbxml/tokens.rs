@@ -377,6 +377,7 @@ const FIND: &[TokenDef] = &[
     t(0x1C, "Picture"),
 ];
 
+#[cfg(test)]
 const PAGES: &[(u8, &str)] = &[
     (PAGE_AIRSYNC, "AirSync"),
     (PAGE_CONTACTS, "Contacts"),
@@ -438,6 +439,7 @@ pub fn name_for(page: u8, token: u8) -> Option<&'static str> {
 }
 
 /// codepage 名 → page 号。
+#[cfg(test)]
 pub fn page_number(name: &str) -> Option<u8> {
     PAGES
         .iter()
@@ -446,6 +448,7 @@ pub fn page_number(name: &str) -> Option<u8> {
 }
 
 /// page 号 → codepage 名。
+#[cfg(test)]
 pub fn page_name(page: u8) -> Option<&'static str> {
     PAGES
         .iter()

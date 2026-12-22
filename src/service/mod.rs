@@ -1,5 +1,4 @@
-//! 业务编排层（P3+ 实现）。
-#![allow(dead_code)]
+//! 业务编排层（DESIGN.md §3.1）。
 
 pub mod attachments;
 pub mod certs;

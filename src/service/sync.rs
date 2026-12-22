@@ -9,8 +9,6 @@
 //! - `MoreAvailable` 持续用新 key 翻页，最多 `max_pages` 页。
 //! - 空 HTTP body（服务器无变化）视为无变化，保留原 SyncKey。
 
-#![allow(dead_code)]
-
 use serde::Serialize;
 use std::time::Instant;
 
@@ -81,6 +79,7 @@ pub struct SyncOutcome {
 }
 
 /// 执行同步：FolderSync 确保本地文件夹，然后同步选中的文件夹。
+#[cfg(test)]
 pub fn sync_folders(
     store: &Store,
     transport: &dyn CommandTransport,
@@ -171,7 +170,7 @@ pub fn resolve_folder(store: &Store, account_id: i64, query: Option<&str>) -> Re
             return Ok(folder.clone());
         }
         return Err(Error::Config(format!(
-            "folder not found: {query}; available folders: {}",
+            "folder not found: {query}; available folders: {} (run `eas-cli sync` to refresh folders)",
             format_available_folders(&folders)
         )));
     }
@@ -439,7 +438,6 @@ fn with_context(err: Error, context: &str) -> Error {
         Error::Db(message) => Error::Db(format!("{context}: {message}")),
         Error::Wbxml(err) => Error::Protocol(format!("{context}: {err}")),
         Error::Io(err) => Error::Io(std::io::Error::new(err.kind(), format!("{context}: {err}"))),
-        Error::NotImplemented(message) => Error::NotImplemented(message),
     }
 }
 

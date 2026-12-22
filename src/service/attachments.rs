@@ -1,6 +1,6 @@
 //! 附件列表与下载（DESIGN.md §4.3 ItemOperations Fetch / §5.1 attachment / §6 CLI）。
 //!
-//! - 列表复用 P3 的 [`resolve_message`] 解析规则；
+//! - 列表复用 [`resolve_message`] 的解析规则；
 //! - 下载按 `FileReference` 发起 ItemOperations Fetch（幂等），base64 解码后落盘；
 //! - 默认落盘目录：`{attachments_dir}/{safe_server_id_dir(message.server_id)}/{safe_display_name}`，
 //!   文件名/目录名经过严格 sanitize，路径不逃逸 attachments 目录；
@@ -167,7 +167,7 @@ pub fn resolve_attachment(message: &StoredMessage, attach_ref: &str) -> Result<S
     }
     if message.attachments.is_empty() {
         return Err(Error::Config(format!(
-            "message {} has no attachments",
+            "message {} has no attachments; run `eas-cli sync` if it was synced before attachments were known",
             message.id
         )));
     }
@@ -202,8 +202,8 @@ pub fn resolve_attachment(message: &StoredMessage, attach_ref: &str) -> Result<S
         .collect();
     match matches.len() {
         0 => Err(Error::Config(format!(
-            "attachment not found in message {}: {query}",
-            message.id
+            "attachment not found in message {}: {query}; run `eas-cli attachments {}` to list available attachments",
+            message.id, message.id
         ))),
         1 => Ok(matches[0].clone()),
         _ => Err(ambiguous_attachment_error(message, query, &matches)),

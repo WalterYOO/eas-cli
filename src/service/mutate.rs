@@ -13,8 +13,6 @@
 //! - delete：软删除优先把本地行 relocate 到已删除文件夹（server_id 前缀换成已删除文件夹
 //!   server_id，保留本地数据），无法推导时删除源行；永久删除直接删除源行。
 
-#![allow(dead_code)]
-
 use crate::eas::r#move as move_proto;
 use crate::eas::status;
 use crate::eas::sync::{self, MutationKind, MutationResponse};
@@ -219,6 +217,7 @@ pub fn execute_mark(
 ///
 /// 需要源文件夹已有本地 SyncKey（否则提示先运行 `eas-cli sync`）。成功后始终保存响应 SyncKey
 /// 并更新本地 `read`；任何失败都不修改本地 DB。
+#[cfg(test)]
 pub fn mark_message(
     transport: &dyn CommandTransport,
     store: &Store,
@@ -330,6 +329,7 @@ pub fn execute_move(
 /// 本地找不到目标文件夹、目标是非邮件类型文件夹、或源与目标相同都会在发请求前拒绝。
 /// 成功后按服务器返回的 `DstMsgId` 立即更新本地 DB（保留附件/正文/`local_path`）；
 /// 网络/协议失败不修改本地 DB。
+#[cfg(test)]
 pub fn move_message(
     transport: &dyn CommandTransport,
     store: &Store,
@@ -495,6 +495,7 @@ pub fn execute_delete(
 /// `permanent=true` 永久删除（`DeletesAsMoves=0`）。
 ///
 /// 成功后始终保存响应 SyncKey 并立即更新本地 DB；任何失败都不修改本地 DB。
+#[cfg(test)]
 pub fn delete_message(
     transport: &dyn CommandTransport,
     store: &Store,
@@ -515,7 +516,6 @@ fn with_context(err: Error, context: &str) -> Error {
         Error::Db(message) => Error::Db(format!("{context}: {message}")),
         Error::Wbxml(err) => Error::Protocol(format!("{context}: {err}")),
         Error::Io(err) => Error::Io(std::io::Error::new(err.kind(), format!("{context}: {err}"))),
-        Error::NotImplemented(message) => Error::NotImplemented(message),
     }
 }
 

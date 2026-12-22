@@ -185,7 +185,8 @@ pub struct FetchBody {
 }
 
 impl FetchBody {
-    /// 只有非空 `Data` 且未截断才算完整正文。
+    /// 只有非空 `Data` 且未截断才算完整正文（测试断言用）。
+    #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         !self.truncated && self.data.as_deref().is_some_and(|text| !text.is_empty())
     }

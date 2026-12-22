@@ -98,6 +98,7 @@ impl Store {
     }
 
     /// 列出全部缓存证书（按 email、id 排序）。
+    #[cfg(test)]
     pub fn list_cert_cache(&self) -> Result<Vec<CachedCert>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, email, cert_der, not_before, not_after, subject, issuer, source, fetched_at
@@ -113,6 +114,7 @@ impl Store {
     }
 
     /// 清除某地址的全部缓存证书，返回删除的行数。
+    #[cfg(test)]
     pub fn clear_cert_cache(&self, email: &str) -> Result<usize> {
         let email = normalize_cache_email(email)?;
         let deleted = self

@@ -6,8 +6,6 @@
 //! - 解密正文只返回给调用方展示，**不写回** `messages.body_text` / `body_state`，也不改变
 //!   `attachment.local_path`；DB 其它字段保持不变。
 
-#![allow(dead_code)]
-
 use std::fs;
 use std::path::Path;
 

@@ -58,6 +58,7 @@ const ERROR_SNIPPET_LIMIT: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheme {
     Https,
+    #[cfg(test)]
     Http,
 }
 
@@ -65,6 +66,7 @@ impl Scheme {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Https => "https",
+            #[cfg(test)]
             Self::Http => "http",
         }
     }
@@ -118,17 +120,20 @@ impl TransportConfig {
         )
     }
 
+    #[cfg(test)]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
+    #[cfg(test)]
     pub fn with_retry(mut self, max_retries: u32, retry_backoff: Duration) -> Self {
         self.max_retries = max_retries;
         self.retry_backoff = retry_backoff;
         self
     }
 
+    #[cfg(test)]
     pub fn with_scheme(mut self, scheme: Scheme) -> Self {
         self.scheme = scheme;
         self
@@ -151,7 +156,8 @@ impl fmt::Debug for TransportConfig {
     }
 }
 
-/// `OPTIONS` 响应头里与本客户端相关的信息。
+/// `OPTIONS` 响应头里与本客户端相关的信息（仅供测试/诊断）。
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerOptions {
     pub status: u16,
@@ -204,12 +210,9 @@ impl Transport {
         }
     }
 
+    #[cfg(test)]
     pub fn base_url(&self) -> &str {
         &self.base_url
-    }
-
-    pub fn config(&self) -> &TransportConfig {
-        &self.config
     }
 
     /// POST 一个 EAS 命令。
@@ -260,6 +263,7 @@ impl Transport {
     }
 
     /// 发送 HTTP `OPTIONS`（无 Authorization、无 body），返回协议版本/命令集信息。
+    #[cfg(test)]
     pub fn options(&self) -> Result<ServerOptions> {
         let attempts = self.config.max_retries.saturating_add(1);
         let mut last_error: Option<Error> = None;
@@ -397,6 +401,7 @@ impl Transport {
         }
     }
 
+    #[cfg(test)]
     fn attempt_options(&self) -> std::result::Result<ServerOptions, AttemptError> {
         let secrets = self.secrets(None);
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -602,6 +607,7 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn split_header_values(values: Vec<&str>) -> Vec<String> {
     values
         .into_iter()
@@ -764,8 +770,11 @@ pub(crate) mod test_support {
         responses: Arc<Mutex<VecDeque<MockResponse>>>,
         requests: Arc<Mutex<Vec<RecordedRequest>>>,
     ) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        // macOS 上 accept 出来的 socket 可能继承 listener 的非阻塞状态；显式切回阻塞，
+        // 避免并行测试负载下 read_line 立即返回 WouldBlock 导致连接被提前关闭。
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let mut writer = match stream.try_clone() {
             Ok(clone) => clone,
             Err(_) => return,

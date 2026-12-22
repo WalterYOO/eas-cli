@@ -11,8 +11,6 @@
 //! 所有子进程调用通过 [`CommandRunner`] 抽象，便于离线单测（mock runner）。
 //! 临时文件均位于 0700 临时目录、文件权限 0600，离开作用域自动清理。
 
-#![allow(dead_code)]
-
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -40,7 +38,7 @@ const DIAGNOSTIC_MAX_CHARS: usize = 400;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignMode {
-    /// 明文（P5 行为）。
+    /// 明文（不签名、不加密）。
     Plain,
     /// 仅签名（opaque `application/pkcs7-mime; smime-type=signed-data`）。
     Sign,
@@ -57,16 +55,6 @@ impl SignMode {
             Self::Sign => "sign",
             Self::Encrypt => "encrypt",
             Self::SignEncrypt => "sign_encrypt",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "plain" => Some(Self::Plain),
-            "sign" => Some(Self::Sign),
-            "encrypt" => Some(Self::Encrypt),
-            "sign_encrypt" | "sign-encrypt" | "signencrypt" => Some(Self::SignEncrypt),
-            _ => None,
         }
     }
 
@@ -140,12 +128,6 @@ pub struct SignerInfo {
     pub issuer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-}
-
-impl SignerInfo {
-    pub fn is_empty(&self) -> bool {
-        self.subject.is_none() && self.issuer.is_none() && self.email.is_none()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -317,6 +299,7 @@ pub struct CommandOutput {
 }
 
 impl CommandOutput {
+    #[cfg(test)]
     pub fn success(stdout: Vec<u8>) -> Self {
         Self {
             status: Some(0),
@@ -326,6 +309,7 @@ impl CommandOutput {
         }
     }
 
+    #[cfg(test)]
     pub fn failure(code: i32, stderr: impl Into<Vec<u8>>) -> Self {
         Self {
             status: Some(code),
@@ -519,10 +503,6 @@ impl TempWorkspace {
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
-    }
-
-    fn path_string(&self, name: &str) -> Result<String> {
-        path_to_string(&self.path(name), "temporary file")
     }
 
     fn write_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
@@ -958,6 +938,7 @@ fn parse_pkcs7_certs(text: &str) -> Vec<SignerInfo> {
         .collect()
 }
 
+#[cfg(test)]
 fn signer_info_from_text(text: &str) -> Option<SignerInfo> {
     parse_pkcs7_certs(text).into_iter().next()
 }
@@ -1404,6 +1385,7 @@ pub fn verify_detached_p7s_candidates(
 }
 
 /// 用单个候选原文验证 detached `smime.p7s`（DER）；`None` 表示没有原文可验证。
+#[cfg(test)]
 pub fn verify_detached_p7s(
     sig_der: &[u8],
     candidate_content: Option<&[u8]>,
@@ -2745,7 +2727,6 @@ mod tests {
         program: String,
         args: Vec<String>,
         env: Vec<(String, String)>,
-        stdin: Option<Vec<u8>>,
     }
 
     type CallHandler<'a> = Box<dyn Fn(&Call) -> Result<CommandOutput> + 'a>;
@@ -2777,11 +2758,11 @@ mod tests {
             stdin: Option<&[u8]>,
             _timeout: Duration,
         ) -> Result<CommandOutput> {
+            let _ = stdin;
             let call = Call {
                 program: program.to_string(),
                 args: args.to_vec(),
                 env: env.to_vec(),
-                stdin: stdin.map(|bytes| bytes.to_vec()),
             };
             self.calls.borrow_mut().push(call.clone());
             (self.handler)(&call)

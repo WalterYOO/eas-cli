@@ -1,5 +1,4 @@
 //! EAS 数据模型：Folder / MailHeader / Body / Attachment（DESIGN.md §3.1）。
-#![allow(dead_code)]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Folder {

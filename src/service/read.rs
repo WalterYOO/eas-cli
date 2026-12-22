@@ -6,8 +6,6 @@
 //!
 //! Fetch 失败时不丢本地已有正文：保留原 `body_text` / `body_state`，在结果里返回可读 warning。
 
-#![allow(dead_code)]
-
 use crate::eas::item_ops;
 use crate::eas::transport::CommandTransport;
 use crate::error::{Error, Result};
@@ -15,6 +13,7 @@ use crate::store::{MessageLookup, Store, StoredMessage, BODY_STATE_FULL, BODY_ST
 
 /// 读信结果。
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub struct ReadOutcome {
     pub message: StoredMessage,
     /// 本次是否成功发起了 ItemOperations Fetch。
@@ -47,7 +46,9 @@ pub fn resolve_message(store: &Store, query: &str) -> Result<StoredMessage> {
 
     match store.get_message_by_ref(query)? {
         MessageLookup::Found(message) => Ok(*message),
-        MessageLookup::NotFound => Err(Error::Config(format!("message not found: {query}"))),
+        MessageLookup::NotFound => Err(Error::Config(format!(
+            "message not found: {query}; run `eas-cli sync` to download messages and `eas-cli list` to see local ids"
+        ))),
         MessageLookup::Ambiguous(matches) => {
             let count = matches.len();
             let mut candidates = Vec::new();
@@ -203,6 +204,7 @@ pub fn ensure_full_body(
 }
 
 /// 便捷组合：解析 `<id>` + Fetch（带 mock transport 的 service 测试与调用方使用）。
+#[cfg(test)]
 pub fn read_message(
     store: &Store,
     transport: &dyn CommandTransport,
@@ -239,7 +241,7 @@ pub fn is_smime_encrypted(message: &StoredMessage) -> bool {
 
 /// S/MIME 提示。
 ///
-/// 依据 `message.smime`（P8 之前为 NULL）或附件名 `smime.p7m` / `smime.p7s` 判断；
+/// 依据 `message.smime`（旧数据库未记录时为 NULL）或附件名 `smime.p7m` / `smime.p7s` 判断；
 /// 只描述已知类型，不承诺具体阶段或处理结果。
 pub fn smime_hint(message: &StoredMessage) -> Option<&'static str> {
     match smime_kind_from_message(message) {
