@@ -1954,7 +1954,15 @@ fn reply_send_request(req: &ReplySendRequest<'_>, json: bool) -> Result<String> 
         Some(transport) => transport,
         None => &never,
     };
+    reply_send_request_with_transport(req, command, raw, json)
+}
 
+fn reply_send_request_with_transport(
+    req: &ReplySendRequest<'_>,
+    command: &dyn CommandTransport,
+    raw: &dyn RawMailTransport,
+    json: bool,
+) -> Result<String> {
     let ctx =
         reply_service::build_context(req.store, command, req.local_id, req.message, req.dry_run)?;
     let recipients = reply_service::derive_recipients(
@@ -4248,6 +4256,7 @@ mod tests {
     use crate::store::NewMessage;
     use crate::wbxml::{self, tokens, WbxmlNode};
     use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -8220,5 +8229,722 @@ mod tests {
         let human = format_draft_new_output(&reply_new);
         assert!(human.contains("warning: readback failed"), "{human}");
         assert!(human.contains("warning: from context"), "{human}");
+    }
+
+    // ---------------- reply_send_request 服务编排（mock transport） ----------------
+
+    struct MockReplyTransport {
+        post_replies: RefCell<VecDeque<std::result::Result<Vec<u8>, Error>>>,
+        limited_replies: RefCell<VecDeque<std::result::Result<Vec<u8>, Error>>>,
+        post_calls: RefCell<Vec<String>>,
+        limited_calls: RefCell<Vec<(String, usize)>>,
+        sent: RefCell<Vec<(Vec<u8>, bool)>>,
+        send_error: RefCell<Option<String>>,
+    }
+
+    impl MockReplyTransport {
+        fn new() -> Self {
+            Self {
+                post_replies: RefCell::new(VecDeque::new()),
+                limited_replies: RefCell::new(VecDeque::new()),
+                post_calls: RefCell::new(Vec::new()),
+                limited_calls: RefCell::new(Vec::new()),
+                sent: RefCell::new(Vec::new()),
+                send_error: RefCell::new(None),
+            }
+        }
+
+        fn with_post_reply(mut self, reply: std::result::Result<Vec<u8>, Error>) -> Self {
+            self.post_replies.get_mut().push_back(reply);
+            self
+        }
+
+        fn with_limited_reply(mut self, reply: std::result::Result<Vec<u8>, Error>) -> Self {
+            self.limited_replies.get_mut().push_back(reply);
+            self
+        }
+
+        fn with_send_error(mut self, message: &str) -> Self {
+            *self.send_error.get_mut() = Some(message.to_string());
+            self
+        }
+
+        fn sent(&self) -> Vec<(Vec<u8>, bool)> {
+            self.sent.borrow().clone()
+        }
+    }
+
+    impl CommandTransport for MockReplyTransport {
+        fn post(&self, cmd: &str, _body: &[u8], _idempotent: bool) -> Result<Vec<u8>> {
+            self.post_calls.borrow_mut().push(cmd.to_string());
+            self.post_replies
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Err(Error::Protocol(format!(
+                        "unexpected post {cmd} in reply send test"
+                    )))
+                })
+        }
+
+        fn post_limited(
+            &self,
+            cmd: &str,
+            _body: &[u8],
+            _idempotent: bool,
+            max_response_bytes: usize,
+        ) -> Result<Vec<u8>> {
+            self.limited_calls
+                .borrow_mut()
+                .push((cmd.to_string(), max_response_bytes));
+            self.limited_replies
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Err(Error::Protocol(format!(
+                        "unexpected post_limited {cmd} in reply send test"
+                    )))
+                })
+        }
+    }
+
+    impl RawMailTransport for MockReplyTransport {
+        fn send_mail(&self, raw_mime: &[u8], save_in_sent_items: bool) -> Result<()> {
+            self.sent
+                .borrow_mut()
+                .push((raw_mime.to_vec(), save_in_sent_items));
+            if let Some(message) = self.send_error.borrow().as_deref() {
+                Err(Error::Protocol(message.to_string()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct ReplySendFixture {
+        dir: PathBuf,
+        store: Store,
+        account: AccountConfig,
+        account_id: i64,
+        message: StoredMessage,
+    }
+
+    impl Drop for ReplySendFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn reply_send_fixture(name: &str, cached_threading: bool) -> ReplySendFixture {
+        let config_path = temp_config_path(name);
+        let dir = config_path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let account_id = store
+            .upsert_account(
+                &account.email,
+                &account.server,
+                &account.device_id,
+                &account.device_type,
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        let id = store
+            .upsert_message(
+                folders[0].id,
+                &NewMessage {
+                    server_id: "1:orig".to_string(),
+                    subject: Some("Original subject".to_string()),
+                    from_addr: Some("Sender <sender@example.com>".to_string()),
+                    to_addrs: vec!["bob@example.com".to_string()],
+                    cc_addrs: vec!["carol@example.com".to_string()],
+                    received_at: Some("2026-12-20T10:00:00Z".to_string()),
+                    read: false,
+                    importance: 1,
+                    message_class: Some("IPM.Note".to_string()),
+                    body_text: Some("original body line".to_string()),
+                    body_state: "full".to_string(),
+                    has_attachments: false,
+                    smime: None,
+                    attachments: Vec::new(),
+                    present: crate::eas::models::PresentFields::all(),
+                },
+            )
+            .unwrap();
+        let message = store.get_message(id).unwrap().unwrap();
+        if cached_threading {
+            let identity = MessageIdentity::new(account_id, &message);
+            assert!(store
+                .update_message_threading_headers(
+                    &identity,
+                    "<orig@example.com>",
+                    Some("<parent@example.com>"),
+                    Some("<root@example.com>"),
+                    None,
+                )
+                .unwrap());
+        }
+        let message = store.get_message(id).unwrap().unwrap();
+        ReplySendFixture {
+            dir,
+            store,
+            account,
+            account_id,
+            message,
+        }
+    }
+
+    fn reply_send_request_for<'a>(
+        fixture: &'a ReplySendFixture,
+        smime_config: &'a crate::config::SmimeConfig,
+    ) -> ReplySendRequest<'a> {
+        ReplySendRequest {
+            store: &fixture.store,
+            account: &fixture.account,
+            local_id: fixture.account_id,
+            message: &fixture.message,
+            dry_run: false,
+            no_save_sent: false,
+            mode: SignMode::Plain,
+            smime_config,
+            pfx_pass_stdin: false,
+            html: false,
+            attach: &[],
+            all: true,
+            no_quote: false,
+            user_body: Some("my reply".to_string()),
+            subject_override: None,
+            to_override: None,
+            cc_override: None,
+            bcc: Vec::new(),
+        }
+    }
+
+    fn raw_header(raw: &[u8], name: &str) -> Option<String> {
+        crate::mime::parse_headers(raw)
+            .into_iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    }
+
+    fn raw_body_text(raw: &[u8]) -> String {
+        let text = String::from_utf8_lossy(raw);
+        let (sep, len) = if let Some(index) = text.find("\r\n\r\n") {
+            (index, 4)
+        } else if let Some(index) = text.find("\n\n") {
+            (index, 2)
+        } else {
+            panic!("MIME missing header/body separator: {text}");
+        };
+        text[sep + len..].to_string()
+    }
+
+    fn decode_outer_payload(raw: &[u8]) -> Vec<u8> {
+        use base64::Engine as _;
+        let body = raw_body_text(raw);
+        let compact: Vec<u8> = body
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(compact)
+            .expect("decode S/MIME base64 payload")
+    }
+
+    fn openssl_available_for_main_tests() -> bool {
+        let Ok(version) = std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+        else {
+            return false;
+        };
+        if !version.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&version.stdout);
+        if text.contains("LibreSSL") || !text.contains("OpenSSL") {
+            return false;
+        }
+        let Some(token) = text.split_whitespace().nth(1) else {
+            return false;
+        };
+        let mut parts = token.split('.');
+        let major: u32 = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+        let minor: u32 = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+        if major < 3 || (major == 3 && minor < 5) {
+            return false;
+        }
+        let Ok(help) = std::process::Command::new("openssl")
+            .args(["req", "-help"])
+            .output()
+        else {
+            return false;
+        };
+        let mut help_text = String::from_utf8_lossy(&help.stdout).into_owned();
+        help_text.push_str(&String::from_utf8_lossy(&help.stderr));
+        help_text.contains("-not_before") && help_text.contains("-not_after")
+    }
+
+    fn run_openssl_main(dir: &Path, args: &[&str], env: &[(&str, &str)]) {
+        let mut command = std::process::Command::new("openssl");
+        command.args(args).current_dir(dir);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let output = command.output().expect("spawn openssl");
+        assert!(
+            output.status.success(),
+            "openssl {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    struct MainTestIdentity {
+        cert_der: Vec<u8>,
+        pfx: Option<PathBuf>,
+    }
+
+    fn gen_main_identity(
+        dir: &Path,
+        name: &str,
+        email: &str,
+        pfx_password: Option<&str>,
+    ) -> MainTestIdentity {
+        let key_pem = dir.join(format!("{name}.key"));
+        let cert_pem = dir.join(format!("{name}.pem"));
+        let der_path = dir.join(format!("{name}.der"));
+        run_openssl_main(
+            dir,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                &key_pem.to_string_lossy(),
+                "-out",
+                &cert_pem.to_string_lossy(),
+                "-subj",
+                &format!("/CN={name}/emailAddress={email}"),
+                "-addext",
+                &format!("subjectAltName=email:{email}"),
+                "-addext",
+                "extendedKeyUsage=emailProtection",
+                "-addext",
+                "keyUsage=digitalSignature,keyEncipherment",
+                "-not_before",
+                "20250101000000Z",
+                "-not_after",
+                "20300101000000Z",
+            ],
+            &[],
+        );
+        run_openssl_main(
+            dir,
+            &[
+                "x509",
+                "-in",
+                &cert_pem.to_string_lossy(),
+                "-outform",
+                "DER",
+                "-out",
+                &der_path.to_string_lossy(),
+            ],
+            &[],
+        );
+        let cert_der = std::fs::read(&der_path).unwrap();
+        let pfx = pfx_password.map(|secret| {
+            let pfx_path = dir.join(format!("{name}.p12"));
+            run_openssl_main(
+                dir,
+                &[
+                    "pkcs12",
+                    "-export",
+                    "-out",
+                    &pfx_path.to_string_lossy(),
+                    "-inkey",
+                    &key_pem.to_string_lossy(),
+                    "-in",
+                    &cert_pem.to_string_lossy(),
+                    "-passout",
+                    "env:MAIN_TEST_PFX_PW",
+                ],
+                &[("MAIN_TEST_PFX_PW", secret)],
+            );
+            pfx_path
+        });
+        MainTestIdentity { cert_der, pfx }
+    }
+
+    fn resolve_response_for_main(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use base64::Engine as _;
+        let page = tokens::PAGE_RESOLVE_RECIPIENTS;
+        let mut children = vec![WbxmlNode::text(page, "Status", "1")];
+        for (email, der) in entries {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+            let recipient = WbxmlNode::with_children(
+                page,
+                "Recipient",
+                vec![
+                    WbxmlNode::text(page, "Type", "1"),
+                    WbxmlNode::text(page, "DisplayName", "Test"),
+                    WbxmlNode::text(page, "EmailAddress", *email),
+                    WbxmlNode::with_children(
+                        page,
+                        "Certificates",
+                        vec![
+                            WbxmlNode::text(page, "Status", "1"),
+                            WbxmlNode::text(page, "CertificateCount", "1"),
+                            WbxmlNode::text(page, "Certificate", b64),
+                        ],
+                    ),
+                ],
+            );
+            children.push(WbxmlNode::with_children(
+                page,
+                "Response",
+                vec![
+                    WbxmlNode::text(page, "To", *email),
+                    WbxmlNode::text(page, "Status", "1"),
+                    recipient,
+                ],
+            ));
+        }
+        wbxml::encode(&WbxmlNode::with_children(
+            page,
+            "ResolveRecipients",
+            children,
+        ))
+        .unwrap()
+    }
+
+    fn mime_fetch_body_missing_type(mime: &str) -> Vec<u8> {
+        let body = WbxmlNode::with_children(
+            tokens::PAGE_AIRSYNC_BASE,
+            "Body",
+            vec![WbxmlNode::text(tokens::PAGE_AIRSYNC_BASE, "Data", mime)],
+        );
+        let fetch = WbxmlNode::with_children(
+            tokens::PAGE_ITEM_OPERATIONS,
+            "Fetch",
+            vec![
+                WbxmlNode::text(tokens::PAGE_ITEM_OPERATIONS, "Status", "1"),
+                WbxmlNode::text(tokens::PAGE_AIRSYNC, "CollectionId", "1"),
+                WbxmlNode::text(tokens::PAGE_AIRSYNC, "ServerId", "1:orig"),
+                WbxmlNode::with_children(tokens::PAGE_ITEM_OPERATIONS, "Properties", vec![body]),
+            ],
+        );
+        let root = WbxmlNode::with_children(
+            tokens::PAGE_ITEM_OPERATIONS,
+            "ItemOperations",
+            vec![
+                WbxmlNode::text(tokens::PAGE_ITEM_OPERATIONS, "Status", "1"),
+                WbxmlNode::with_children(tokens::PAGE_ITEM_OPERATIONS, "Response", vec![fetch]),
+            ],
+        );
+        wbxml::encode(&root).unwrap()
+    }
+
+    #[test]
+    fn reply_send_request_plain_reply_sends_derived_recipients_subject_body_and_threading() {
+        let fixture = reply_send_fixture("reply_send_plain", true);
+        let smime_config = crate::config::SmimeConfig::default();
+        let req = reply_send_request_for(&fixture, &smime_config);
+        let transport = MockReplyTransport::new();
+        let output = reply_send_request_with_transport(&req, &transport, &transport, false)
+            .expect("reply send");
+        assert!(output.contains("sent: 1 message"), "{output}");
+        assert!(!output.contains("warning:"), "{output}");
+        assert!(transport.post_calls.borrow().is_empty());
+        assert!(transport.limited_calls.borrow().is_empty());
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].1, "SaveInSentItems default true");
+
+        let raw = &sent[0].0;
+        assert_eq!(
+            raw_header(raw, "In-Reply-To").as_deref(),
+            Some("<orig@example.com>")
+        );
+        assert_eq!(
+            raw_header(raw, "References").as_deref(),
+            Some("<root@example.com> <orig@example.com>")
+        );
+        assert_eq!(
+            raw_header(raw, "Subject").as_deref(),
+            Some("Re: Original subject")
+        );
+        let to = raw_header(raw, "To").expect("To header");
+        assert!(to.contains("sender@example.com"), "{to}");
+        assert!(to.contains("bob@example.com"), "{to}");
+        assert!(!to.contains("carol@example.com"), "{to}");
+        let cc = raw_header(raw, "Cc").expect("Cc header");
+        assert!(cc.contains("carol@example.com"), "{cc}");
+        let body = raw_body_text(raw);
+        assert!(body.contains("my reply"), "{body}");
+        assert!(body.contains("original body line"), "{body}");
+        assert!(body.contains("wrote:"), "{body}");
+    }
+
+    #[test]
+    fn reply_send_request_send_reply_to_applies_explicit_overrides_and_threading() {
+        let fixture = reply_send_fixture("send_reply_to_plain", true);
+        let smime_config = crate::config::SmimeConfig::default();
+        let mut req = reply_send_request_for(&fixture, &smime_config);
+        req.all = false;
+        req.no_quote = true;
+        req.user_body = Some("direct reply body".to_string());
+        req.subject_override = Some("Custom reply subject".to_string());
+        req.to_override = Some(vec!["override@example.com".to_string()]);
+        req.cc_override = Some(vec!["copy@example.com".to_string()]);
+        req.bcc = vec!["secret-bcc@example.com".to_string()];
+        let transport = MockReplyTransport::new();
+        let output = reply_send_request_with_transport(&req, &transport, &transport, true)
+            .expect("send --reply-to");
+        let value: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(value["sent"], true);
+        assert_eq!(value["to"], serde_json::json!(["override@example.com"]));
+        assert_eq!(value["cc"], serde_json::json!(["copy@example.com"]));
+        assert_eq!(value["bcc_count"], 1);
+        assert_eq!(value["reply_to_id"], fixture.message.id);
+        assert_eq!(value["original_server_id"], "1:orig");
+        assert_eq!(value["original_message_id"], "<orig@example.com>");
+        assert_eq!(value["in_reply_to"], "<orig@example.com>");
+        assert_eq!(
+            value["references"],
+            serde_json::json!(["<root@example.com>", "<orig@example.com>"])
+        );
+        assert_eq!(value["warnings"], serde_json::json!([]));
+        assert!(!output.contains("secret-bcc@example.com"));
+        assert!(transport.post_calls.borrow().is_empty());
+
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
+        let raw = &sent[0].0;
+        assert_eq!(
+            raw_header(raw, "In-Reply-To").as_deref(),
+            Some("<orig@example.com>")
+        );
+        assert_eq!(
+            raw_header(raw, "References").as_deref(),
+            Some("<root@example.com> <orig@example.com>")
+        );
+        assert_eq!(
+            raw_header(raw, "Subject").as_deref(),
+            Some("Custom reply subject")
+        );
+        assert!(raw_header(raw, "To")
+            .unwrap()
+            .contains("override@example.com"));
+        assert!(raw_header(raw, "Cc").unwrap().contains("copy@example.com"));
+        assert!(raw_header(raw, "Bcc")
+            .unwrap()
+            .contains("secret-bcc@example.com"));
+        let body = raw_body_text(raw);
+        assert!(body.contains("direct reply body"), "{body}");
+        assert!(!body.contains("original body line"), "{body}");
+    }
+
+    #[test]
+    fn reply_send_request_sendmail_failure_is_propagated_and_never_retried() {
+        let fixture = reply_send_fixture("reply_send_fail", true);
+        let smime_config = crate::config::SmimeConfig::default();
+        let req = reply_send_request_for(&fixture, &smime_config);
+        let transport = MockReplyTransport::new().with_send_error("SendMail HTTP 500 failed");
+        let err = reply_send_request_with_transport(&req, &transport, &transport, false)
+            .expect_err("SendMail failure");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("SendMail HTTP 500"), "{err}");
+        assert_eq!(transport.sent().len(), 1, "SendMail must not retry");
+        assert!(transport.post_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn reply_send_request_fetch_failure_or_invalid_mime_never_calls_sendmail() {
+        let smime_config = crate::config::SmimeConfig::default();
+        for (name, reply, expected) in [
+            (
+                "reply_send_fetch_err",
+                Err(Error::Protocol("MIME fetch failed".to_string())),
+                "MIME fetch failed",
+            ),
+            (
+                "reply_send_fetch_invalid",
+                Ok(mime_fetch_body_missing_type(
+                    "Message-ID: <orig@example.com>\r\n\r\nbody",
+                )),
+                "missing Type",
+            ),
+        ] {
+            let fixture = reply_send_fixture(name, false);
+            let req = reply_send_request_for(&fixture, &smime_config);
+            let transport = MockReplyTransport::new().with_limited_reply(reply);
+            let err = reply_send_request_with_transport(&req, &transport, &transport, false)
+                .expect_err("MIME fetch/validation must fail before SendMail");
+            assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(transport.sent().is_empty(), "zero SendMail calls expected");
+            assert_eq!(transport.limited_calls.borrow().len(), 1);
+            assert_eq!(transport.limited_calls.borrow()[0].0, "ItemOperations");
+            assert_eq!(
+                transport.limited_calls.borrow()[0].1,
+                crate::eas::transport::MAX_MIME_FETCH_RESPONSE_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn reply_send_request_smime_sign_and_encrypt_keep_threading_headers_outer_and_inner() {
+        if !openssl_available_for_main_tests() {
+            eprintln!("skipping: OpenSSL 3.5+ with -not_before/-not_after is unavailable");
+            return;
+        }
+        let fixture = reply_send_fixture("reply_send_smime", true);
+        let dir = fixture.dir.clone();
+
+        // 仅签名：外层与 CMS 内层都保留线程头。
+        let sign_secret = "main-sign-pfx-secret";
+        let alice = gen_main_identity(&dir, "alice", "alice@example.com", Some(sign_secret));
+        let sign_pfx = alice.pfx.clone().unwrap();
+        let env_name = "EAS_TEST_MAIN_SIGN_PFX_PW";
+        std::env::set_var(env_name, sign_secret);
+        let sign_smime = crate::config::SmimeConfig {
+            pfx_path: Some(sign_pfx),
+            pfx_password_env: Some(env_name.to_string()),
+            ..crate::config::SmimeConfig::default()
+        };
+        let mut req = reply_send_request_for(&fixture, &sign_smime);
+        req.mode = SignMode::Sign;
+        req.all = false;
+        req.to_override = Some(vec!["bob@example.com".to_string()]);
+        req.cc_override = Some(Vec::new());
+        let transport = MockReplyTransport::new();
+        let result = reply_send_request_with_transport(&req, &transport, &transport, false);
+        std::env::remove_var(env_name);
+        result.expect("S/MIME sign send");
+        assert!(transport.post_calls.borrow().is_empty());
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
+        let outer = &sent[0].0;
+        assert_eq!(
+            raw_header(outer, "Content-Type").as_deref(),
+            Some("application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"")
+        );
+        assert_eq!(
+            raw_header(outer, "In-Reply-To").as_deref(),
+            Some("<orig@example.com>")
+        );
+        assert_eq!(
+            raw_header(outer, "References").as_deref(),
+            Some("<root@example.com> <orig@example.com>")
+        );
+        let signed_der = decode_outer_payload(outer);
+        let signed_path = dir.join("reply-signed.p7s");
+        std::fs::write(&signed_path, &signed_der).unwrap();
+        run_openssl_main(
+            &dir,
+            &[
+                "cms",
+                "-verify",
+                "-binary",
+                "-inform",
+                "DER",
+                "-noverify",
+                "-in",
+                &signed_path.to_string_lossy(),
+                "-out",
+                "reply-verified.eml",
+            ],
+            &[],
+        );
+        let inner =
+            String::from_utf8_lossy(&std::fs::read(dir.join("reply-verified.eml")).unwrap())
+                .into_owned();
+        assert!(inner.contains("In-Reply-To: <orig@example.com>"), "{inner}");
+        assert!(
+            inner.contains("References: <root@example.com> <orig@example.com>"),
+            "{inner}"
+        );
+        assert!(inner.contains("To: <bob@example.com>"), "{inner}");
+        assert!(inner.contains("Subject: Re: Original subject"), "{inner}");
+        assert!(inner.contains("my reply"), "{inner}");
+
+        // 仅加密：外层与解密后的内层都保留线程头。
+        let encrypt_secret = "main-encrypt-pfx-secret";
+        let alice_cert = gen_main_identity(&dir, "enc-alice", "alice@example.com", None);
+        let bob = gen_main_identity(&dir, "enc-bob", "bob@example.com", Some(encrypt_secret));
+        let bob_pfx = bob.pfx.clone().unwrap();
+        let response = resolve_response_for_main(&[
+            ("alice@example.com", &alice_cert.cert_der),
+            ("bob@example.com", &bob.cert_der),
+        ]);
+        let encrypt_smime = crate::config::SmimeConfig::default();
+        let mut req = reply_send_request_for(&fixture, &encrypt_smime);
+        req.mode = SignMode::Encrypt;
+        req.all = false;
+        req.no_quote = true;
+        req.user_body = Some("encrypted reply body".to_string());
+        req.to_override = Some(vec!["bob@example.com".to_string()]);
+        req.cc_override = Some(Vec::new());
+        let transport = MockReplyTransport::new().with_post_reply(Ok(response));
+        reply_send_request_with_transport(&req, &transport, &transport, false)
+            .expect("S/MIME encrypt send");
+        assert_eq!(transport.post_calls.borrow().len(), 1);
+        assert_eq!(transport.post_calls.borrow()[0], "ResolveRecipients");
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
+        let outer = &sent[0].0;
+        assert_eq!(
+            raw_header(outer, "Content-Type").as_deref(),
+            Some("application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"")
+        );
+        assert_eq!(
+            raw_header(outer, "In-Reply-To").as_deref(),
+            Some("<orig@example.com>")
+        );
+        assert_eq!(
+            raw_header(outer, "References").as_deref(),
+            Some("<root@example.com> <orig@example.com>")
+        );
+        let encrypted_der = decode_outer_payload(outer);
+        let bob_config = crate::config::SmimeConfig {
+            pfx_path: Some(bob_pfx),
+            ..crate::config::SmimeConfig::default()
+        };
+        let decrypted = crate::smime::decrypt_p7m_bytes_with_password(
+            &encrypted_der,
+            &bob_config,
+            Some(encrypt_secret),
+            &crate::smime::SystemRunner,
+        )
+        .expect("decrypt reply S/MIME");
+        let inner = String::from_utf8_lossy(&decrypted.bytes).into_owned();
+        assert!(inner.contains("In-Reply-To: <orig@example.com>"), "{inner}");
+        assert!(
+            inner.contains("References: <root@example.com> <orig@example.com>"),
+            "{inner}"
+        );
+        assert!(inner.contains("To: <bob@example.com>"), "{inner}");
+        assert!(inner.contains("Subject: Re: Original subject"), "{inner}");
+        assert!(inner.contains("encrypted reply body"), "{inner}");
     }
 }

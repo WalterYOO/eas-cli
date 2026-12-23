@@ -410,7 +410,7 @@ pub fn build_fetch_mime_request(folder_id: &str, server_id: &str) -> Result<Vec<
 /// 解析 P14 取回复线程头的 MIME Fetch 响应，返回原始 MIME 文本（严格 UTF-8）。
 ///
 /// - 顶层 `ItemOperations:Status` 必须存在且为 1；`Response/Fetch:Status` 若存在必须为 1；
-/// - `Properties/AirSyncBase:Body` 与 `Data` 必须存在且非空；`Body/Type` 若存在必须为 4；
+/// - `Properties/AirSyncBase:Body`、`Body/Type` 与 `Data` 必须存在；`Body/Type` 必须为 4；
 /// - `Data` 的 `Text` 与 `Opaque` 均按严格 UTF-8 解码（非法 UTF-8 → [`Error::Protocol`]）；
 /// - 长度不超过 [`MAX_MIME_FETCH_BYTES`]，且必须包含头/正文分隔（`\r\n\r\n` 或 `\n\n`）；
 /// - 允许 `Truncated=1`（只取开头头块）。错误信息不含 MIME 内容或头值。
@@ -455,16 +455,17 @@ pub fn parse_fetch_mime_response(bytes: &[u8]) -> Result<String> {
     let body = properties
         .child_named(PAGE_AIRSYNC_BASE, "Body")
         .ok_or_else(|| protocol_error("ItemOperations Fetch response missing AirSyncBase:Body"))?;
-    if let Some(type_node) = body.child_named(PAGE_AIRSYNC_BASE, "Type") {
-        let type_text = require_text_only(type_node, "AirSyncBase:Body Type")?;
-        let body_type = type_text.trim().parse::<u8>().map_err(|_| {
-            protocol_error("AirSyncBase:Body has invalid Type (expected raw MIME Type=4)")
-        })?;
-        if body_type != BODY_TYPE_MIME {
-            return Err(protocol_error(format!(
-                "AirSyncBase:Body Type is {body_type}, expected raw MIME Type={BODY_TYPE_MIME}"
-            )));
-        }
+    let type_node = body
+        .child_named(PAGE_AIRSYNC_BASE, "Type")
+        .ok_or_else(|| protocol_error("AirSyncBase:Body missing Type"))?;
+    let type_text = require_text_only(type_node, "AirSyncBase:Body Type")?;
+    let body_type = type_text.trim().parse::<u8>().map_err(|_| {
+        protocol_error("AirSyncBase:Body has invalid Type (expected raw MIME Type=4)")
+    })?;
+    if body_type != BODY_TYPE_MIME {
+        return Err(protocol_error(format!(
+            "AirSyncBase:Body Type is {body_type}, expected raw MIME Type={BODY_TYPE_MIME}"
+        )));
     }
     let data_node = body
         .child_named(PAGE_AIRSYNC_BASE, "Data")
@@ -1733,14 +1734,16 @@ mod tests {
         );
         let raw = p14_body_response("1", None, Some(body));
         assert_eq!(parse_fetch_mime_response(&raw).expect("parse"), lf_mime);
-        // Type 缺失时按规范可接受（只要求 Data 有效）。
+        // Body/Type 缺失必须拒绝。
         let body = WbxmlNode::with_children(
             PAGE_AIRSYNC_BASE,
             "Body",
             vec![WbxmlNode::text(PAGE_AIRSYNC_BASE, "Data", mime)],
         );
         let raw = p14_body_response("1", Some("1"), Some(body));
-        assert_eq!(parse_fetch_mime_response(&raw).expect("parse"), mime);
+        let err = parse_fetch_mime_response(&raw).expect_err("missing Type must be rejected");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(err.to_string().contains("missing Type"), "{err}");
     }
 
     #[test]
