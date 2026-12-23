@@ -506,7 +506,7 @@ sync(folder):
 - 正文保存策略：Sync 仍只取纯文本（`Type=1`，存 `body_text`）；HTML 版按需惰性获取并存 `body_html`/`html_state`（`ItemOperations Fetch` 用 `BodyPreference Type=2`，默认 truncation 500000）
 - `read` 的 Fetch 策略按模式区分（权威规则见 §6.1.1）：
   - 旧模式 `--json`/`--html`/`--html --json` 保持既有行为：发现 `body_state=partial`/`missing` 时现场 `ItemOperations Fetch` 更新并落库；纯文本仍缺失/为空时回退 Fetch HTML，转成文本写回 `body_text` 并缓存 `body_html`；`--html` 缓存优先，`html_state != full` 或 `--fetch` 时刷新；`--html --fetch` 同时刷新纯文本与 HTML；服务器返回显式非 `Type=2` 的正文不写入 `body_html`
-  - P12 新模式（默认 human/`--agent`/`--open`）以 HTML 为目标载体：即使 `body_text` 非空，`body_html` 缺失/为空或 `html_state != full` 时也 Fetch `Type=2` 并缓存；Fetch 失败回退纯文本并给 warning
+  - P12 新模式（默认 human/`--agent`/`--open`）以 HTML 为目标载体：即使 `body_text` 非空，`body_html` 缺失/为空或 `html_state != full` 时也 Fetch `Type=2` 并缓存；正文 Fetch 的认证/网络/协议失败按 §6.1.1 转 warning 并 exit 0，回退本地可用正文
 - S/MIME 邮件：旧模式沿用原策略，自动不对加密外层 Fetch 正文/HTML、保留加密提示；P12 新模式解密/验签后使用内层 MIME（§6.1.6），仍不对加密外层做 Type=2 Fetch，且不回退外层缓存正文/HTML
 
 ---
@@ -739,7 +739,7 @@ S/MIME（P8）
 #### 6.1.1 HTML Fetch 策略与数据流（P12 新模式）
 
 - P12 三种新模式（默认 human、`--agent`、`--open`）**以 HTML 为目标载体**：
-  - 非 S/MIME 邮件：当 `body_html` 缺失/为空或 `html_state != full` 时，即使 `body_text` 非空也通过 ItemOperations Fetch `BodyPreference Type=2` 取 HTML 并缓存（现有 `ensure_read_body`/`fetch_for_read_mode` 在 `body_text` 非空时提前返回的行为需按模式调整）；Fetch 成功用 HTML 渲染；Fetch 失败不报错退出，回退 `body_text` 纯文本并在 `warnings`/输出末尾标注；确实没有 HTML 的纯文本邮件按纯文本路径渲染。
+  - 非 S/MIME 邮件：当 `body_html` 缺失/为空或 `html_state != full` 时，即使 `body_text` 非空也通过 ItemOperations Fetch `BodyPreference Type=2` 取 HTML 并缓存（现有 `ensure_read_body`/`fetch_for_read_mode` 在 `body_text` 非空时提前返回的行为需按模式调整）；Fetch 成功用 HTML 渲染；正文 Fetch 的认证/网络/协议错误沿用现有 `read` 行为转为 warning 并 exit 0（`service/read.rs` 将 Fetch 错误转 warning、`run_read` 正常返回 0），回退本地可用正文（优先缓存 HTML/`body_text`；S/MIME 按 §6.1.6 用内层）并在 `warnings`/输出末尾标注；凭据解析失败但存在本地正文/HTML/S/MIME 时同样降级 exit 0，仅当没有本地可用内容时沿现有认证错误码非零退出；确实没有 HTML 的纯文本邮件按纯文本路径渲染。
   - S/MIME 邮件（加密或权威内层签名）：正文来源是解密/验签后的内层 MIME（§6.1.6），**不回退**外层缓存的 `body_text`/`body_html`；内层有 HTML 用内层 HTML，只有纯文本用内层纯文本并标 warning；沿用现有规则不对外层做 Type=2 Fetch。
   - `--fetch` 在 P12 模式下强制重新 Fetch Type=2（有内层 S/MIME 时重新解密/验签）；Fetch 失败仍按上述降级并给 warning。
   - `--html` / `--json` / `--html --json` 保持既有 Fetch 行为完全不变；`--html --fetch` 仍同时刷新纯文本与 HTML。
@@ -769,7 +769,7 @@ S/MIME（P8）
 - 表格按终端宽度对齐渲染（`unicode-width` 计算 CJK 双宽字符），首行表头可加粗；终端宽度未知/非 TTY 时按 100 列估算（`terminal_size` 或平台 API）。若表格超过可用宽度：依次尝试压缩列宽/换行；仍超宽则降级为逐行卡片（`行 N: 列名=值; ...`）并提示可 `--open` 查看原版排版。
 - 内嵌图片显示占位 `[内嵌图片: 文件名]`（不取图、不联网）；普通附件列文件名与大小。
 - 引用历史以分隔线与缩进展示（可选暗色）；纯文本邮件按段落/等宽换行显示；S/MIME 在头部显示解密/验签状态与 warning，内层正文按上述规则渲染。
-- Fetch/降级按 §6.1.1；正文 Fetch/认证/网络失败沿用现有非零错误码；S/MIME 解密/验签失败沿用现有行为：展示错误或 warning 并 exit 0（不当作正文失败）；正文缺失/截断输出末尾给 warning。
+- Fetch/降级按 §6.1.1；正文 Fetch 的认证/网络/协议错误沿用现有 `read` 行为转 warning 并 exit 0；凭据解析失败但存在本地正文/HTML/S/MIME 时降级 exit 0，否则沿现有认证错误码非零退出；S/MIME 解密/验签失败沿用现有行为：展示错误或 warning 并 exit 0（不当作正文失败）；正文缺失/截断输出末尾给 warning。
 
 #### 6.1.4 `--agent`：给 agent 的结构化 JSON（`render/agent.rs`）
 
@@ -824,10 +824,10 @@ S/MIME（P8）
 #### 6.1.5 `--open`：完整可视化邮件预览（`render/preview.rs`）
 
 - 生成一个本地 HTML 阅读页并在系统浏览器打开，形态接近网页邮箱阅读页：
-  - **头信息栏（受信任外壳）**：主题、From、To、Cc、时间、S/MIME 状态（明文/签名/加密 + 验签结果）、附件列表（文件名、大小、内嵌/普通标记）、warnings；所有头栏动态文本必须做 HTML 转义；头栏由 CLI 生成、不经正文 allowlist，但头栏中的本地链接只能由 CLI 按本地 `message_id`/`attachment_id` 从 DB 解析路径生成，不接受邮件内容提供的任意路径或 URL（这是头栏与正文 allowlist 的明确边界）。
+  - **头信息栏（受信任外壳）**：主题、From、To、Cc、时间、S/MIME 状态（明文/签名/加密 + 验签结果）、附件列表（文件名、大小、内嵌/普通标记）、warnings；所有头栏动态文本必须做 HTML 转义；头栏由 CLI 生成、不经正文 allowlist。头栏本地文件链接边界：普通 DB 附件一律 fail-closed 不生成链接；唯一例外是 CLI 将三重校验通过的内层光栅附件写入当前预览目录固定安全名 `attachment-<n>.<ext>` 后生成的链接；绝不接受邮件提供的文件名、路径或 URL。
   - **正文区**：**净化后的原 HTML DOM**（保留原排版/样式/表格/颜色；不是 `html_doc` 的 AST），纯文本邮件用严格转义的 `<pre>` 等宽显示，写入独立文件 `body.html`。
-  - **内嵌图片**：把正文引用的 `cid:` 内嵌附件取回（本地 `local_path` 优先，否则幂等 ItemOperations Fetch），仅当附件声明/嗅探为光栅类型（png/jpeg/gif/webp，校验魔数）时改写 `cid:` 为 `data:image/(png|jpeg|gif|webp);base64,...` 内嵌 URI（不写 `file:` 路径，避免 CSP 需要放开任意本地文件）；SVG 或非光栅类型不内嵌，显示占位并记 warning。
-  - **普通附件与 S/MIME 内层附件**：普通附件只列清单，不自动下载全部内容；给出 `eas-cli download --id <message_id> <attach-id>` 提示（带 `--id` 避免 seq 漂移）。当前 DB attachment 表与 `Attachment` 模型没有 MIME 字段（`parse_attachment` 也未解析 `ContentType`），且 P12 不新增 SQLite schema，因此普通附件一律 fail-closed：即使本地已缓存也不生成头栏 `a href`，只保留原缓存路径、显示文件名/大小与下载提示，不复制为 `.bin`。S/MIME 内层附件有 `InnerPart.mime`：仅当 `InnerPart.mime`、规范化扩展名与文件头魔数三者一致且属于 `PREVIEW_OPENABLE_EXTS={png,jpg,jpeg,gif,webp}` 光栅类型时，写入 `attachment-<n>.<ext>` 并在头栏提供 `file://` 链接；否则写入 `attachment-<n>.bin` 且不生成 `a href`，只显示文件名/大小与所在预览目录（后续若为 schema 增加 `content_type`，才可按同样规则启用普通附件链接）。HTML/XHTML/SVG/XML/JS/宏文档/PDF 等主动内容类型一律不可点击；声明与内容不符的伪装文件同样不入白名单。离线测试覆盖普通附件全部无 `a href` 且不产生 `.bin`，以及内层伪装 `.txt` 实为 HTML、扩展名/MIME/魔数不一致、PDF/SVG/JS/宏文档及主动内容附件均无 `a href` 且落盘 `.bin`。
+  - **内嵌图片**：把正文引用的 `cid:` 内嵌附件取回（本地 `local_path` 优先，否则幂等 ItemOperations Fetch）。普通邮件的 DB `Attachment` 没有 MIME 字段，因此**仅依据文件头魔数**识别 PNG/JPEG/GIF/WebP，并用验证后的魔数决定 `data:image/(png|jpeg|gif|webp);base64,...` 内嵌 URI；S/MIME 内层 CID 图片还需魔数与 `InnerPart.mime` 一致。无法识别、SVG 或非光栅类型不内嵌，显示占位并记 warning；不写 `file:` 路径。
+  - **普通（非内嵌）附件与 S/MIME 内层附件**：普通（非内嵌）附件只列清单，不自动下载全部内容；给出 `eas-cli download --id <message_id> <attach-id>` 提示（带 `--id` 避免 seq 漂移）。当前 DB attachment 表与 `Attachment` 模型没有 MIME 字段（`parse_attachment` 也未解析 `ContentType`），且 P12 不新增 SQLite schema，因此普通（非内嵌）附件一律 fail-closed：即使本地已缓存也不生成头栏 `a href`，只保留原缓存路径、显示文件名/大小与下载提示，不复制为 `.bin`。S/MIME 内层附件有 `InnerPart.mime`：仅当 `InnerPart.mime`、规范化扩展名与文件头魔数三者一致且属于 `PREVIEW_OPENABLE_EXTS={png,jpg,jpeg,gif,webp}` 光栅类型时，写入 `attachment-<n>.<ext>` 并在头栏提供 `file://` 链接；否则写入 `attachment-<n>.bin` 且不生成 `a href`，只显示文件名/大小与所在预览目录（后续若为 schema 增加 `content_type`，才可按同样规则启用普通附件链接）。HTML/XHTML/SVG/XML/JS/宏文档/PDF 等主动内容类型一律不可点击；声明与内容不符的伪装文件同样不入白名单。离线测试覆盖普通（非内嵌）附件全部无 `a href` 且不产生 `.bin`，以及内层伪装 `.txt` 实为 HTML、扩展名/MIME/魔数不一致、PDF/SVG/JS/宏文档及主动内容附件均无 `a href` 且落盘 `.bin`；普通 CID 图片按魔数识别、内层 CID 魔数与 MIME 不一致时占位 warning。
 - **正文净化（allowlist，基于 DOM 解析器，不用 blocklist/正则）**：
   - 仅允许安全标签白名单（结构/排版/表格/链接/图片/列表/引用/`style` 等）；剥离 `script`、`iframe`、`frame`、`object`、`embed`、`form`/输入控件、`base`、`meta`（含 http-equiv=refresh）、`link`、`svg`、`math`、`template`、`noscript` 等危险/外部加载标签及未知标签（可保留其安全文本）；
   - 仅允许安全属性白名单（`style`、`href`、`src`、`alt`、`title`、`width`、`height`、`colspan`、`rowspan`、`dir`、`lang`、`class` 等）；剥离所有 `on*` 事件、`srcdoc`、`srcset`、`formaction`、`ping`、`background` 及 `javascript:`/`vbscript:`/`data:text/html` 等危险 URL；`a href` 仅允许 `http`/`https`/`mailto` 并加 `rel="noopener noreferrer"`；`img src` 仅允许光栅图片 `data:image/(png|jpeg|gif|webp)`（`cid:` 已改写为 data URI；远程 https 图片经 `--allow-remote` 单独恢复），禁止任意 `file:` 路径（正文中不出现任何本地文件链接）；
@@ -840,7 +840,7 @@ S/MIME（P8）
   - **锁与崩溃恢复**：使用 OS 级排他文件锁（Rust std `File::try_lock`，Unix flock / Windows LockFileEx；无需新增 crate），进程崩溃或退出时由内核自动释放，不存在陈旧锁或基于删除/owner token 的 TOCTOU 竞态。获取：open/create 锁文件后 `try_lock`；失败时每 100ms 轮询最多 `PREVIEW_LOCK_TIMEOUT_SECS=30`，超时报错（exit 1）且不破坏已有最终目录。建临时目录、替换、回滚及启动清理的条目操作都必须在持有对应 key 排他锁时进行；启动清理对候选 `.tmp`/`.old`/超期最终目录先 `try_lock`，拿不到（有活动进程）跳过；拿到后在锁内重新校验条目存在与名称格式再操作。`--open` 启动清理只作用于 `<数据目录>/preview/<account_hash>/` 下本工具命名格式的条目：取得对应 key 排他锁后，在锁内复核并删除 `.tmp-*`；`.old-*` 在最终目录缺失且 marker 校验一致时恢复为最终目录，最终已存在且 marker 校验一致则在锁内删除；无法占锁或 marker 无效的条目跳过。
   - 保留期固定常量 `PREVIEW_RETENTION_DAYS=7`；同封重开替换旧目录；启动清理仅删除持锁且 marker 校验通过（工具标识、account_hash、message_id/server_id_hash 与目录名一致）且 `created_at` 超过保留期的最终目录，marker 无效/不匹配的目录不碰；不碰其它目录/文件；不把解密明文/预览内容写回 SQLite。
 - **浏览器启动与输出**：macOS `open <file>`；Windows `ShellExecuteW`（`windows-sys` 增补 `Win32_UI_Shell`）；Linux 尝试 `xdg-open`（best-effort、不在 P12 验收范围）。启动失败仍输出 `preview: <绝对路径>` + warning，退出码 0；启动成功输出 `opened: <绝对路径>`。为脚本提供 `--open --print-path`：生成预览但不启动浏览器，stdout 仅输出一行绝对路径（无其它装饰，便于稳定解析）；测试通过可注入 launcher 断言路径/内容，不实际拉起浏览器。
-- **降级与退出码**：无 HTML 的纯文本邮件生成 `<pre>` 页面；S/MIME 解密/验签失败沿用现有 `read` 行为（展示错误/warning 且 exit 0，不崩溃）；单个内嵌图片取回失败在该位置占位并在头栏 warning，页面仍生成（exit 0）；正文 Fetch/认证/网络失败沿用 `read` 既有非零错误码。
+- **降级与退出码**：无 HTML 的纯文本邮件生成 `<pre>` 页面；S/MIME 解密/验签失败沿用现有 `read` 行为（展示错误/warning 且 exit 0，不崩溃）；单个内嵌图片取回失败在该位置占位并在头栏 warning，页面仍生成（exit 0）；正文 Fetch 的认证/网络/协议错误沿用现有 `read` 行为转 warning 并 exit 0（页面按可用本地正文生成，见 §6.1.1）；凭据解析失败但存在本地正文/HTML/S/MIME 时降级 exit 0，否则沿现有认证错误码非零退出。
 - `--html` 保持现有语义（输出头 + 原始 HTML 内容/片段），不是完整可浏览文档；`--html --json` 保持旧 JSON 兼容；需要“像邮箱一样看效果”统一用 `--open`。
 
 #### 6.1.6 S/MIME 内层 MIME 解析（前置扩展，`smime.rs`）
