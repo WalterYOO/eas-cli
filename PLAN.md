@@ -426,10 +426,10 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 - [ ] `service/sync.rs`：Drafts 使用 `FilterType=0`；草稿正文类型/截断处理（Sync 截断时按需 Fetch 补全）；按 ServerId upsert，避免本地刚建草稿被覆盖或重复；Delete 无增量事件，本地删除需配合 Sync Delete 响应处理。
 - [ ] `draft send`：复用 P5/P8 MIME 与 S/MIME 管线（`--sign/--encrypt/--pfx/--pfx-pass-stdin`、`[smime] default_mode`、`--dry-run`、`--bcc` 仅本次发送且输出不泄露地址）；SendMail 成功后 Sync Delete 草稿（`DeletesAsMoves=0`）；SendMail 失败保留草稿；SendMail 成功但删草稿失败 → exit 0 + `sent=true, draft_deleted=false` + warning、保留本地行、绝不重试 SendMail；Add/Delete 均非幂等不自动重试。
 - [ ] CLI：`cli.rs` 新增 `draft new/edit/send/delete`（按 DESIGN §6：new/edit 支持 `--to/--cc/--subject/--body/--body-file/--html/--attach`；edit 支持 `--no-attach`、`--text`；send 支持 `--bcc/--sign/--encrypt/--pfx/--pfx-pass-stdin/--dry-run`；`draft new/edit` 拒绝 `--bcc` 并提示 `draft send --bcc`；`--id`/`--json`）；`main.rs` human/JSON 输出与退出码；JSON 字段覆盖 id/server_id/old_server_id/old_draft_deleted/body_is_html/sent/draft_deleted/warning 等。
-- [ ] 文档：README 草稿用法、`skills/eas-cli/SKILL.md` 与 `references/commands.md`、CHANGELOG 草稿条目；更新 DESIGN 中与 11a 实测不符的细节。
+- [ ] 文档（协调者在代码集成后更新；开发 worker 不改文档）：README 草稿用法、`skills/eas-cli/SKILL.md` 与 `skills/eas-cli/references/commands.md`（补 `draft new/edit/send/delete` 用法、替换式编辑语义、`--bcc` 限制、草稿箱同步注意点）、CHANGELOG 草稿条目；更新 DESIGN 中与 11a 实测不符的细节。
 - [ ] 离线验收：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；测试覆盖新建/替换式编辑（含部分失败）/发送/删除成功与失败、JSON、Bcc 隐私、部分失败不重试、schema 迁移、无效 SyncKey、无收件人/缺本地行拒绝、Drafts FilterType=0；不联网、不用真实凭据、不提交真实邮件夹具。
 
-**验收（离线）**：上述命令全绿且新增测试覆盖；独立审查（review worker）无 blocker/should-fix 或已复审通过。
+**验收（离线）**：上述命令全绿且新增测试覆盖；独立审查（review worker，Codex）无 blocker/should-fix 或已复审通过。
 
 ### 11c 真实环境验收（主控；联网）
 
@@ -446,7 +446,8 @@ eas-cli draft delete <TARGET>
 ```
 - 服务器回读确认：Add/替换式编辑后 Subject/To/Cc/正文（纯文本与 HTML）一致、旧草稿已删除；`draft send` 后收件箱出现邮件、草稿箱无残留、无已删除残留；`draft delete` 永久删除不进已删除。
 - 记录实际命令/结果到本节验收记录、CHANGELOG，并补 `docs/eas-notes.md` P11 实测；清理全部测试草稿/测试信并确认。
-- 独立审查（新 review worker）审查 P11 提交；按审查 findings 裁决修复后复审。
+- 核验 `skills/eas-cli/SKILL.md` 与 `references/commands.md` 的草稿命令/参数/限制与真实 `eas-cli draft --help` 及各子命令帮助一致。
+- 独立审查（新 review worker，Codex）审查 P11 提交；按审查 findings 裁决修复后复审。
 
 **验收记录**：待补。
 
