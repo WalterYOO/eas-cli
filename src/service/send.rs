@@ -31,6 +31,10 @@ pub struct SendParams {
     pub body: String,
     pub html: bool,
     pub attachments: Vec<PathBuf>,
+    /// 回复线程头 `In-Reply-To`（canonical `<...>`）；`None` 不写。
+    pub in_reply_to: Option<String>,
+    /// 回复线程头 `References` 的 token 列表（canonical `<...>`）；空则不写。
+    pub references: Vec<String>,
 }
 
 /// 已构造好的待发邮件：解析后的 [`OutgoingMail`] 与 raw MIME 字节。
@@ -52,6 +56,8 @@ fn outgoing_mail_from_params(params: &SendParams) -> OutgoingMail {
         body: params.body.clone(),
         html: params.html,
         attachments: Vec::new(),
+        in_reply_to: params.in_reply_to.clone(),
+        references: params.references.clone(),
     }
 }
 
@@ -94,6 +100,8 @@ fn build_outgoing_mail(params: &SendParams) -> Result<OutgoingMail> {
         body: params.body.clone(),
         html: params.html,
         attachments,
+        in_reply_to: params.in_reply_to.clone(),
+        references: params.references.clone(),
     })
 }
 
@@ -765,6 +773,8 @@ mod tests {
             body: "hello from rust".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         }
     }
 
@@ -1504,6 +1514,8 @@ mod tests {
             body: "b".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let outcome = CertLookupOutcome {
             requested: Vec::new(),
@@ -1633,6 +1645,53 @@ mod tests {
     }
 
     #[test]
+    fn threading_headers_flow_through_send_params_and_plain_and_outer_smime() {
+        let mut params = base_params();
+        params.in_reply_to = Some("<orig@example.com>".to_string());
+        params.references = vec![
+            "<r1@example.com>".to_string(),
+            "<orig@example.com>".to_string(),
+        ];
+        let prepared = build_outgoing(&params).expect("build");
+        assert_eq!(
+            header_value(&prepared.raw_mime, "In-Reply-To").as_deref(),
+            Some("<orig@example.com>")
+        );
+        assert_eq!(
+            header_value(&prepared.raw_mime, "References").as_deref(),
+            Some("<r1@example.com> <orig@example.com>")
+        );
+        let dry = dry_run(&params).expect("dry run");
+        assert_eq!(
+            header_value(&dry.raw_mime, "In-Reply-To").as_deref(),
+            Some("<orig@example.com>")
+        );
+        let transport = MockRawTransport::new();
+        let sent = send_message(&transport, &params, true).expect("send");
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, sent.raw_mime);
+        assert_eq!(
+            header_value(&calls[0].0, "References").as_deref(),
+            Some("<r1@example.com> <orig@example.com>")
+        );
+        let secure = dry_run_secure(&params, SignMode::Sign).expect("secure dry run");
+        assert_eq!(
+            header_value(&secure.raw_mime, "In-Reply-To").as_deref(),
+            Some("<orig@example.com>")
+        );
+        assert_eq!(
+            header_value(&secure.raw_mime, "References").as_deref(),
+            Some("<r1@example.com> <orig@example.com>")
+        );
+        // 无线程头时不写 In-Reply-To / References。
+        let plain = base_params();
+        let raw = build_outgoing(&plain).expect("plain build").raw_mime;
+        assert!(header_value(&raw, "In-Reply-To").is_none());
+        assert!(header_value(&raw, "References").is_none());
+    }
+
+    #[test]
     fn dry_run_secure_builds_outer_smime_headers_without_touching_pfx_or_network() {
         let mut params = base_params();
         params.bcc = vec!["hidden@example.com".to_string()];
@@ -1694,6 +1753,11 @@ mod tests {
             body: "hello from rust".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: Some("<orig-sign@example.com>".to_string()),
+            references: vec![
+                "<r1-sign@example.com>".to_string(),
+                "<orig-sign@example.com>".to_string(),
+            ],
         };
         let command_transport = MockCommandTransport::new(vec![]);
         let raw_transport = MockRawTransport::new();
@@ -1734,6 +1798,14 @@ mod tests {
             .unwrap()
             .starts_with("=?utf-8?"));
         assert!(header_value(&calls[0].0, "Bcc").is_some());
+        assert_eq!(
+            header_value(&calls[0].0, "In-Reply-To").as_deref(),
+            Some("<orig-sign@example.com>")
+        );
+        assert_eq!(
+            header_value(&calls[0].0, "References").as_deref(),
+            Some("<r1-sign@example.com> <orig-sign@example.com>")
+        );
 
         let signed_der = decode_outer_payload(&calls[0].0);
         let signed_path = dir.join("signed.p7s");
@@ -1745,6 +1817,14 @@ mod tests {
         assert!(
             !text.contains("hidden@example.com"),
             "inner MIME must not leak Bcc"
+        );
+        assert!(
+            text.contains("In-Reply-To: <orig-sign@example.com>"),
+            "verified inner MIME must keep threading headers: {text}"
+        );
+        assert!(
+            text.contains("References: <r1-sign@example.com> <orig-sign@example.com>"),
+            "verified inner MIME must keep References: {text}"
         );
     }
 
@@ -1774,6 +1854,8 @@ mod tests {
             body: "secret body".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let runner = smime::SystemRunner;
         let prepared = send_secure_message(
@@ -1853,6 +1935,8 @@ mod tests {
             body: "这是正文 body".to_string(),
             html: true,
             attachments: vec![attachment],
+            in_reply_to: None,
+            references: Vec::new(),
         };
         // 故意乱序返回，验证按 To/EmailAddress 匹配。
         let response = resolve_response_fixture(&[
@@ -1978,6 +2062,8 @@ mod tests {
             body: "b".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let runner = smime::SystemRunner;
 
@@ -2117,6 +2203,8 @@ mod tests {
             body: "b".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let command_transport = MockCommandTransport::new(vec![]);
         let raw_transport = MockRawTransport::new();
@@ -2212,6 +2300,8 @@ mod tests {
             body: "b".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let outcome = CertLookupOutcome {
             requested: Vec::new(),
@@ -2259,6 +2349,8 @@ mod tests {
             body: "b".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let outcome = CertLookupOutcome {
             requested: Vec::new(),
@@ -2290,6 +2382,8 @@ mod tests {
             body: "b".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let transport = MockCommandTransport::new(vec![Err(Error::Network(
             "GAL request failed for hidden-bcc@example.com; candidates \

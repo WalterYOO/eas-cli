@@ -11,3 +11,6 @@
 
 # 误报：Rust 标识符 `input.local`（draft delete --local），不是主机名
 ^src/main\.rs:[0-9]+:.*let outcome = if input\.local \{
+
+# P14 回复 S/MIME mock 测试的合成 pfx 密码
+^src/main\.rs:[0-9]+:[[:space:]]+(let sign_secret = "main-sign-pfx-secret";|let encrypt_secret = "main-encrypt-pfx-secret";)$

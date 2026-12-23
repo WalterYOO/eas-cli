@@ -6,6 +6,7 @@ pub mod draft;
 pub mod eml;
 pub mod mutate;
 pub mod read;
+pub mod reply;
 pub mod send;
 pub mod smime;
 pub mod sync;

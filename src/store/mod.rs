@@ -97,9 +97,37 @@ pub struct StoredMessage {
     pub html_state: String,
     /// 正文是否为原生 HTML（CLI 创建/编辑草稿时记录；外部草稿按 Fetch Type 1/2 比较补全）。
     pub body_is_html: bool,
+    /// 该邮件自身 Message-ID（canonical `<...>`；schema v4，按需 MIME Fetch 后缓存）。
+    /// 不在 `list/search/show` JSON 中序列化。
+    #[serde(skip_serializing)]
+    pub internet_message_id: Option<String>,
+    /// 该邮件自身 In-Reply-To 头（canonical `<...>`）；草稿行上为草稿/发信自己的线程头。
+    #[serde(skip_serializing)]
+    pub in_reply_to: Option<String>,
+    /// 该邮件自身 References 头（canonical 空格分隔 `<...>` 列表）；草稿行上为发信自己的线程头。
+    #[serde(skip_serializing)]
+    pub references_header: Option<String>,
+    /// 该邮件自身 Reply-To 头的唯一裸 addr-spec。
+    #[serde(skip_serializing)]
+    pub reply_to_addr: Option<String>,
     pub has_attachments: bool,
     pub smime: Option<String>,
     pub attachments: Vec<StoredAttachment>,
+}
+
+impl StoredMessage {
+    /// 把 `references_header` 按空白拆成 token 列表（无则为空数组）。
+    pub fn references_tokens(&self) -> Vec<String> {
+        self.references_header
+            .as_deref()
+            .map(|value| {
+                value
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// 单个文件夹的本地消息计数（`folders` 子命令与统计使用）。
@@ -585,17 +613,21 @@ impl Store {
         delete_message_on(&self.conn, folder_id, server_id)
     }
 
-    /// 原子保存草稿 SyncKey 并写入/更新一条本地草稿行（含 `body_is_html` 标记）。
+    /// 原子保存草稿 SyncKey 并写入/更新一条本地草稿行（含 `body_is_html` 标记），
+    /// 并在同一事务里写入草稿行的线程头（`in_reply_to` / `references_header`；`None` 保持 NULL）。
     ///
     /// upsert 语义与 [`Store::upsert_message`] 一致（按 `(folder_id, server_id)` 幂等）；
     /// 本地写入失败时事务整体回滚（含 SyncKey）。
-    pub fn apply_draft_insert(
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_draft_insert_with_headers(
         &self,
         folder_id: i64,
         sync_key: &str,
         message: &NewMessage,
         body_is_html: bool,
         body_html: Option<&str>,
+        in_reply_to: Option<&str>,
+        references_header: Option<&str>,
     ) -> Result<i64> {
         let tx = self.conn.unchecked_transaction()?;
         save_sync_key_on(&tx, folder_id, sync_key, &now_utc_iso())?;
@@ -610,8 +642,53 @@ impl Store {
                 params![html, BODY_STATE_FULL, message_id],
             )?;
         }
+        if in_reply_to.is_some() || references_header.is_some() {
+            tx.execute(
+                "UPDATE message SET in_reply_to = ?1, references_header = ?2 WHERE id = ?3",
+                params![in_reply_to, references_header, message_id],
+            )?;
+        }
         tx.commit()?;
         Ok(message_id)
+    }
+
+    /// 写入按需 MIME Fetch 缓存的原邮件线程头（identity-check）。
+    ///
+    /// 仅当完整身份仍匹配时更新；消息消失/id 被复用返回 `false`（调用方报错不写）。
+    pub fn update_message_threading_headers(
+        &self,
+        expected: &MessageIdentity,
+        internet_message_id: &str,
+        in_reply_to: Option<&str>,
+        references_header: Option<&str>,
+        reply_to_addr: Option<&str>,
+    ) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE message SET internet_message_id = ?1, in_reply_to = ?2,
+                    references_header = ?3, reply_to_addr = ?4
+             WHERE id = ?5 AND folder_id = ?6 AND server_id = ?7
+               AND folder_id IN (SELECT id FROM folder WHERE account_id = ?8 AND id = ?6)",
+            params![
+                internet_message_id,
+                in_reply_to,
+                references_header,
+                reply_to_addr,
+                expected.message_id,
+                expected.folder_id,
+                expected.server_id,
+                expected.account_id
+            ],
+        )?;
+        if updated == 1 {
+            Ok(true)
+        } else if updated == 0 {
+            Ok(false)
+        } else {
+            Err(Error::Db(format!(
+                "updating threading headers for message {} affected {updated} rows",
+                expected.message_id
+            )))
+        }
     }
 
     /// 记录/更新消息原生正文是否为 HTML（完整身份匹配）。返回是否找到该消息。
@@ -1337,8 +1414,8 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params_vec.iter()), |row| {
             let message = map_message_base(row)?;
-            let folder_server_id: String = row.get(18)?;
-            let folder_name: String = row.get(19)?;
+            let folder_server_id: String = row.get(22)?;
+            let folder_name: String = row.get(23)?;
             Ok(SearchResult {
                 message,
                 folder_server_id,
@@ -1528,12 +1605,14 @@ fn map_folder(row: &Row<'_>) -> rusqlite::Result<StoredFolder> {
 
 const MESSAGE_COLUMNS: &str = "id, folder_id, server_id, subject, from_addr, to_addrs, cc_addrs, \
      received_at, read, importance, message_class, body_text, body_state, has_attachments, smime, \
-     body_html, html_state, body_is_html";
+     body_html, html_state, body_is_html, internet_message_id, in_reply_to, references_header, \
+     reply_to_addr";
 
 /// 与 [`MESSAGE_COLUMNS`] 顺序一致，但带 `m.` 表别名供 join 查询使用。
 const SEARCH_MESSAGE_COLUMNS: &str = "m.id, m.folder_id, m.server_id, m.subject, m.from_addr, \
      m.to_addrs, m.cc_addrs, m.received_at, m.read, m.importance, m.message_class, m.body_text, \
-     m.body_state, m.has_attachments, m.smime, m.body_html, m.html_state, m.body_is_html";
+     m.body_state, m.has_attachments, m.smime, m.body_html, m.html_state, m.body_is_html, \
+     m.internet_message_id, m.in_reply_to, m.references_header, m.reply_to_addr";
 
 fn map_message_base(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
     map_message_base_at(row, 0)
@@ -1565,6 +1644,10 @@ fn map_message_base_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<StoredM
         body_html: row.get(offset + 15)?,
         html_state: row.get(offset + 16)?,
         body_is_html: raw_body_is_html != 0,
+        internet_message_id: row.get(offset + 18)?,
+        in_reply_to: row.get(offset + 19)?,
+        references_header: row.get(offset + 20)?,
+        reply_to_addr: row.get(offset + 21)?,
         attachments: Vec::new(),
     })
 }
@@ -3511,7 +3594,7 @@ PRAGMA user_version = 1;
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(version, schema::SCHEMA_VERSION);
-            assert_eq!(version, 3);
+            assert_eq!(version, 4);
             let mut columns = Vec::new();
             {
                 let mut stmt = store.conn.prepare("PRAGMA table_info(message)").unwrap();
@@ -3523,6 +3606,14 @@ PRAGMA user_version = 1;
             assert!(columns.contains(&"body_html".to_string()), "{columns:?}");
             assert!(columns.contains(&"html_state".to_string()), "{columns:?}");
             assert!(columns.contains(&"body_is_html".to_string()), "{columns:?}");
+            for column in [
+                "internet_message_id",
+                "in_reply_to",
+                "references_header",
+                "reply_to_addr",
+            ] {
+                assert!(columns.contains(&column.to_string()), "{columns:?}");
+            }
             let message = store.get_message(1).unwrap().unwrap();
             assert_eq!(message.subject.as_deref(), Some("Legacy"));
             assert_eq!(message.body_text.as_deref(), Some("legacy body"));
@@ -3541,7 +3632,7 @@ PRAGMA user_version = 1;
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert_eq!(version, schema::SCHEMA_VERSION);
 
         // 高于当前版本的数据库仍报错。
@@ -3626,7 +3717,7 @@ PRAGMA user_version = 2;
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert_eq!(version, schema::SCHEMA_VERSION);
         let message = store.get_message(7).unwrap().unwrap();
         assert_eq!(message.subject.as_deref(), Some("Legacy Draft"));
@@ -3637,13 +3728,13 @@ PRAGMA user_version = 2;
         assert_eq!(message.to_addrs, vec!["bob@example.com".to_string()]);
         drop(store);
 
-        // 再次打开：幂等，保留数据与 v3 版本。
-        let store = Store::open(&db.path).expect("reopen v3 database");
+        // 再次打开：幂等，保留数据与 v4 版本。
+        let store = Store::open(&db.path).expect("reopen v4 database");
         let version: i64 = store
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let message = store.get_message(7).unwrap().unwrap();
         assert_eq!(message.body_text.as_deref(), Some("legacy body"));
         assert!(!message.body_is_html);
@@ -3879,6 +3970,249 @@ PRAGMA user_version = 2;
             store.get_message(id).unwrap().unwrap().attachments[0].local_path,
             None
         );
+    }
+
+    #[test]
+    fn v3_database_migrates_to_v4_preserving_data_and_is_idempotent() {
+        let db = TempDb::new("migrate_v3_v4");
+        fs::create_dir_all(db.path.parent().unwrap()).unwrap();
+        const V3_SCHEMA_SQL: &str = r#"
+CREATE TABLE account (
+    id          INTEGER PRIMARY KEY,
+    email       TEXT NOT NULL UNIQUE,
+    server      TEXT NOT NULL,
+    device_id   TEXT NOT NULL,
+    device_type TEXT NOT NULL DEFAULT 'eascli',
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE folder (
+    id          INTEGER PRIMARY KEY,
+    account_id  INTEGER NOT NULL REFERENCES account(id),
+    server_id   TEXT NOT NULL,
+    parent_id   TEXT NOT NULL DEFAULT '0',
+    name        TEXT NOT NULL,
+    type        INTEGER NOT NULL DEFAULT 0,
+    last_sync   TEXT,
+    UNIQUE(account_id, server_id)
+);
+CREATE TABLE message (
+    id              INTEGER PRIMARY KEY,
+    folder_id       INTEGER NOT NULL REFERENCES folder(id),
+    server_id       TEXT NOT NULL,
+    subject         TEXT,
+    from_addr       TEXT,
+    to_addrs        TEXT,
+    cc_addrs        TEXT,
+    received_at     TEXT,
+    read            INTEGER NOT NULL DEFAULT 0,
+    importance      INTEGER NOT NULL DEFAULT 1,
+    message_class   TEXT,
+    body_text       TEXT,
+    body_state      TEXT NOT NULL DEFAULT 'missing',
+    body_html       TEXT,
+    html_state      TEXT NOT NULL DEFAULT 'missing',
+    body_is_html    INTEGER NOT NULL DEFAULT 0,
+    has_attachments INTEGER NOT NULL DEFAULT 0,
+    smime           TEXT,
+    UNIQUE(folder_id, server_id)
+);
+PRAGMA user_version = 3;
+"#;
+        {
+            let conn = Connection::open(&db.path).unwrap();
+            conn.execute_batch(V3_SCHEMA_SQL).unwrap();
+            conn.execute_batch(
+                r#"INSERT INTO account (id, email, server, device_id, device_type, created_at)
+                 VALUES (1, 'alice@example.com', 'mail.example.com', 'eascli-12345678', 'eascli', '2026-12-22T00:00:00Z');
+                 INSERT INTO folder (id, account_id, server_id, parent_id, name, type)
+                 VALUES (1, 1, '1', '0', '收件箱', 2);
+                 INSERT INTO message (
+                     id, folder_id, server_id, subject, from_addr, to_addrs, cc_addrs, received_at,
+                     read, importance, message_class, body_text, body_state, body_html, html_state,
+                     body_is_html, has_attachments, smime
+                 ) VALUES (
+                     3, 1, '1:v3', 'V3 Message', 'Alice <alice@example.com>', '["bob@example.com"]', '[]',
+                     '2026-12-20T10:00:00Z', 0, 1, 'IPM.Note', 'v3 body', 'full',
+                     '<p>v3</p>', 'full', 1, 0, NULL
+                 );"#,
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db.path).expect("open v3 db");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        let mut columns = Vec::new();
+        {
+            let mut stmt = store.conn.prepare("PRAGMA table_info(message)").unwrap();
+            for name in stmt.query_map([], |row| row.get::<_, String>(1)).unwrap() {
+                columns.push(name.unwrap());
+            }
+        }
+        for column in [
+            "internet_message_id",
+            "in_reply_to",
+            "references_header",
+            "reply_to_addr",
+        ] {
+            assert!(columns.contains(&column.to_string()), "{columns:?}");
+        }
+        let message = store.get_message(3).unwrap().unwrap();
+        assert_eq!(message.subject.as_deref(), Some("V3 Message"));
+        assert_eq!(message.body_text.as_deref(), Some("v3 body"));
+        assert!(message.body_is_html);
+        assert_eq!(message.internet_message_id, None);
+        assert_eq!(message.in_reply_to, None);
+        assert_eq!(message.references_header, None);
+        assert_eq!(message.reply_to_addr, None);
+        drop(store);
+
+        // 幂等重开。
+        let store = Store::open(&db.path).expect("reopen v4 db");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        assert_eq!(
+            store.get_message(3).unwrap().unwrap().body_text.as_deref(),
+            Some("v3 body")
+        );
+    }
+
+    #[test]
+    fn threading_header_cache_is_identity_checked_and_preserved_by_sync_upsert() {
+        let (_db, store, account_id, folder_id) = setup();
+        let id = store
+            .upsert_message(folder_id, &sample_message("threading-1"))
+            .unwrap();
+        let identity = identity_for(&store, id);
+        assert!(store
+            .update_message_threading_headers(
+                &identity,
+                "<orig@example.com>",
+                Some("<parent@example.com>"),
+                Some("<r1@example.com> <r2@example.com>"),
+                Some("Reply@Example.com"),
+            )
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(
+            stored.internet_message_id.as_deref(),
+            Some("<orig@example.com>")
+        );
+        assert_eq!(stored.in_reply_to.as_deref(), Some("<parent@example.com>"));
+        assert_eq!(
+            stored.references_header.as_deref(),
+            Some("<r1@example.com> <r2@example.com>")
+        );
+        assert_eq!(stored.reply_to_addr.as_deref(), Some("Reply@Example.com"));
+        assert_eq!(
+            stored.references_tokens(),
+            vec![
+                "<r1@example.com>".to_string(),
+                "<r2@example.com>".to_string()
+            ]
+        );
+
+        // 普通同步 upsert（全字段 PresentFields）不得覆盖线程头缓存列。
+        let mut replacement = sample_message("threading-1");
+        replacement.subject = Some("Changed".to_string());
+        replacement.body_text = Some("changed body".to_string());
+        assert_eq!(store.upsert_message(folder_id, &replacement).unwrap(), id);
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.subject.as_deref(), Some("Changed"));
+        assert_eq!(
+            stored.internet_message_id.as_deref(),
+            Some("<orig@example.com>")
+        );
+        assert_eq!(stored.in_reply_to.as_deref(), Some("<parent@example.com>"));
+        assert_eq!(
+            stored.references_header.as_deref(),
+            Some("<r1@example.com> <r2@example.com>")
+        );
+        assert_eq!(stored.reply_to_addr.as_deref(), Some("Reply@Example.com"));
+
+        // 身份不匹配（错误 account / server_id）时返回 false 且不修改。
+        let mut wrong_server = identity.clone();
+        wrong_server.server_id = "1:other".to_string();
+        assert!(!store
+            .update_message_threading_headers(&wrong_server, "<bad@example.com>", None, None, None,)
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(
+            stored.internet_message_id.as_deref(),
+            Some("<orig@example.com>")
+        );
+        let mut wrong_account = identity.clone();
+        wrong_account.account_id = account_id + 100;
+        assert!(
+            !store
+                .update_message_threading_headers(
+                    &wrong_account,
+                    "<bad@example.com>",
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_message(id)
+                .unwrap()
+                .unwrap()
+                .internet_message_id
+                .as_deref(),
+            Some("<orig@example.com>")
+        );
+
+        // 通用 JSON（list/search 复用 StoredMessage）不暴露线程头列。
+        let value = serde_json::to_value(store.get_message(id).unwrap().unwrap()).unwrap();
+        for key in [
+            "internet_message_id",
+            "in_reply_to",
+            "references_header",
+            "reply_to_addr",
+        ] {
+            assert!(value.get(key).is_none(), "key={key}: {value}");
+        }
+        let raw_json = serde_json::to_string(&value).unwrap();
+        assert!(!raw_json.contains("orig@example.com"), "{raw_json}");
+        let searched = store
+            .search_messages(account_id, None, false, Some(10), "Changed")
+            .unwrap();
+        assert_eq!(searched.len(), 1);
+        let search_json = serde_json::to_value(&searched[0]).unwrap();
+        assert!(search_json.get("internet_message_id").is_none());
+    }
+
+    #[test]
+    fn draft_insert_with_headers_persists_reply_origin_columns() {
+        let (_db, store, account_id, folder_id) = setup();
+        let result = store
+            .apply_draft_insert_with_headers(
+                folder_id,
+                "sync-key-1",
+                &sample_message("draft-1"),
+                false,
+                None,
+                Some("<parent@example.com>"),
+                Some("<r1@example.com> <parent@example.com>"),
+            )
+            .unwrap();
+        let message = store.get_message(result).unwrap().unwrap();
+        assert_eq!(message.in_reply_to.as_deref(), Some("<parent@example.com>"));
+        assert_eq!(
+            message.references_header.as_deref(),
+            Some("<r1@example.com> <parent@example.com>")
+        );
+        assert_eq!(message.internet_message_id, None);
+        assert_eq!(message.reply_to_addr, None);
+        assert_eq!(message.folder_id, folder_id);
+        let _ = account_id;
     }
 }
 

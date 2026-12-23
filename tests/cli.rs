@@ -1737,7 +1737,7 @@ fn export_migrates_old_v1_db_and_reports_out_of_range_with_sync_hint() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let columns: Vec<String> = conn
         .prepare("PRAGMA table_info(message)")
         .unwrap()
@@ -1748,6 +1748,14 @@ fn export_migrates_old_v1_db_and_reports_out_of_range_with_sync_hint() {
     assert!(columns.iter().any(|c| c == "body_html"));
     assert!(columns.iter().any(|c| c == "html_state"));
     assert!(columns.iter().any(|c| c == "body_is_html"));
+    for column in [
+        "internet_message_id",
+        "in_reply_to",
+        "references_header",
+        "reply_to_addr",
+    ] {
+        assert!(columns.iter().any(|c| c == column), "{columns:?}");
+    }
 }
 
 #[test]
@@ -1890,4 +1898,1082 @@ fn windows_config_path_precedence_and_dual_file_warning_offline() {
     let value: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
     assert_eq!(value["email"], "explicit@example.com");
     assert!(stderr(&out).is_empty(), "stderr={}", stderr(&out));
+}
+
+fn migrate_fixture_db(tmp: &TempDir, config: &Path) {
+    let out = run(
+        &["--json", "--config", config.to_str().unwrap(), "list"],
+        Some(tmp.path()),
+        Stdio::null(),
+    );
+    assert_ok(&out);
+}
+
+fn fixture_conn(tmp: &TempDir) -> rusqlite::Connection {
+    rusqlite::Connection::open(data_dir(tmp.path()).join("eas.db")).unwrap()
+}
+
+fn cache_reply_headers(
+    conn: &rusqlite::Connection,
+    id: i64,
+    message_id: &str,
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+    reply_to: Option<&str>,
+) {
+    conn.execute(
+        "UPDATE message SET internet_message_id = ?1, in_reply_to = ?2,
+                references_header = ?3, reply_to_addr = ?4 WHERE id = ?5",
+        rusqlite::params![message_id, in_reply_to, references, reply_to, id],
+    )
+    .unwrap();
+}
+
+fn seed_draft_row(conn: &rusqlite::Connection, id: i64, server_id: &str) {
+    conn.execute(
+        "INSERT OR IGNORE INTO folder (id, account_id, server_id, parent_id, name, type)
+         VALUES (3, 1, '3', '0', '草稿箱', 3)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message (
+             id, folder_id, server_id, subject, from_addr, to_addrs, cc_addrs, received_at,
+             read, importance, message_class, body_text, body_state, has_attachments, smime
+         ) VALUES (?1, 3, ?2, 'Draft subject', 'Alice <alice@example.com>',
+                   '[\"bob@example.com\"]', '[]', '2026-12-22T10:00:00Z',
+                   1, 1, 'IPM.Note', 'draft body', 'full', 0, NULL)",
+        rusqlite::params![id, server_id],
+    )
+    .unwrap();
+}
+
+fn assert_reply_json_fields(value: &serde_json::Value) {
+    let object = value.as_object().expect("JSON object");
+    for key in [
+        "reply_to_id",
+        "original_server_id",
+        "original_message_id",
+        "in_reply_to",
+        "references",
+        "threading_unavailable",
+        "warnings",
+    ] {
+        assert!(object.contains_key(key), "missing {key}: {value}");
+    }
+}
+
+fn assert_no_reply_json_fields(value: &serde_json::Value) {
+    let object = value.as_object().expect("JSON object");
+    for key in [
+        "reply_to_id",
+        "original_server_id",
+        "original_message_id",
+        "in_reply_to",
+        "references",
+        "threading_unavailable",
+        "warnings",
+    ] {
+        assert!(!object.contains_key(key), "unexpected {key}: {value}");
+    }
+}
+
+fn header_value<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    value["headers"].as_array()?.iter().find_map(|header| {
+        if header["name"].as_str()?.eq_ignore_ascii_case(name) {
+            header["value"].as_str()
+        } else {
+            None
+        }
+    })
+}
+
+#[test]
+fn reply_help_and_reply_cli_option_rules_exit_2() {
+    let top = run(&["--help"], None, Stdio::null());
+    assert_eq!(top.status.code(), Some(0), "stderr={}", stderr(&top));
+    let top_help = stdout(&top);
+    assert!(top_help.contains("reply"), "{top_help}");
+    assert!(top_help.contains("draft"), "{top_help}");
+
+    let reply_help = run(&["reply", "--help"], None, Stdio::null());
+    assert_eq!(
+        reply_help.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&reply_help)
+    );
+    let reply_text = stdout(&reply_help);
+    for needle in [
+        "Usage:",
+        "--all",
+        "--no-quote",
+        "--dry-run",
+        "--body-file",
+        "--id",
+    ] {
+        assert!(
+            reply_text.contains(needle),
+            "reply help missing {needle}: {reply_text}"
+        );
+    }
+    let draft_new_help = run(&["draft", "new", "--help"], None, Stdio::null());
+    assert_eq!(
+        draft_new_help.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&draft_new_help)
+    );
+    assert!(
+        stdout(&draft_new_help).contains("--reply-to"),
+        "{}",
+        stdout(&draft_new_help)
+    );
+
+    for args in [
+        vec!["send", "--subject", "s", "--body", "b", "--all"],
+        vec!["send", "--subject", "s", "--body", "b", "--no-quote"],
+        vec!["draft", "new", "--all"],
+        vec!["draft", "new", "--no-quote"],
+        vec!["draft", "new", "--body", "b", "--all"],
+        vec!["send", "--body", "b"],
+        vec!["send", "--subject", "s"],
+        vec!["reply", "1", "--subject", "s"],
+    ] {
+        let out = run(&args, None, Stdio::null());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "args={args:?} polluted stdout: {}",
+            stdout(&out)
+        );
+        let err = stderr(&out);
+        assert!(
+            err.contains("error:") && err.contains("--help"),
+            "args={args:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn reply_and_reply_to_cli_validation_errors_exit_1_without_echo() {
+    let (tmp, config) = setup_mail_fixture("reply-errors");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+
+    let out = run(
+        &["--config", cfg, "send", "--reply-to", "2", "--no-quote"],
+        home,
+        Stdio::null(),
+    );
+    assert_fails_with(
+        &out,
+        "--no-quote requires a non-empty --body or --body-file",
+    );
+
+    let out = run(
+        &["--config", cfg, "reply", "1", "--no-quote"],
+        home,
+        Stdio::null(),
+    );
+    assert_fails_with(
+        &out,
+        "--no-quote requires a non-empty --body or --body-file",
+    );
+
+    for args in [
+        vec!["--config", cfg, "reply", "999", "--dry-run"],
+        vec!["--config", cfg, "reply", "0", "--id", "--dry-run"],
+        vec!["--config", cfg, "reply", "not-a-seq", "--dry-run"],
+        vec!["--config", cfg, "send", "--reply-to", "0", "--body", "x"],
+        vec!["--config", cfg, "send", "--reply-to", "-1", "--body", "x"],
+        vec!["--config", cfg, "send", "--reply-to", "abc", "--body", "x"],
+        vec!["--config", cfg, "send", "--reply-to", "999", "--body", "x"],
+        vec!["--config", cfg, "draft", "new", "--reply-to", "0"],
+        vec![
+            "--config",
+            cfg,
+            "draft",
+            "new",
+            "--reply-to",
+            "-3",
+            "--body",
+            "x",
+        ],
+        vec![
+            "--config",
+            cfg,
+            "draft",
+            "new",
+            "--reply-to",
+            "abc",
+            "--body",
+            "x",
+        ],
+        vec![
+            "--config",
+            cfg,
+            "draft",
+            "new",
+            "--reply-to",
+            "999",
+            "--body",
+            "x",
+        ],
+        vec!["--config", cfg, "draft", "new", "--body", "x"],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "args={args:?} stdout={}",
+            stdout(&out)
+        );
+        let err = stderr(&out);
+        assert!(!err.contains("old body"), "args={args:?}: {err}");
+        assert!(!err.contains("new body"), "args={args:?}: {err}");
+    }
+
+    // draft 目标不能作为回复目标（reply / send --reply-to / draft new --reply-to）。
+    migrate_fixture_db(&tmp, &config);
+    {
+        let conn = fixture_conn(&tmp);
+        seed_draft_row(&conn, 7, "3:draft");
+    }
+    for args in [
+        vec!["--config", cfg, "reply", "7", "--id", "--dry-run"],
+        vec![
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "7",
+            "--body",
+            "x",
+            "--dry-run",
+        ],
+        vec![
+            "--config",
+            cfg,
+            "draft",
+            "new",
+            "--reply-to",
+            "7",
+            "--body",
+            "x",
+        ],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        let err = assert_fails_with(&out, "draft");
+        assert!(
+            err.contains("cannot be used as a reply target"),
+            "args={args:?}: {err}"
+        );
+        assert!(!err.contains("draft body"), "args={args:?}: {err}");
+    }
+
+    // 显式非法地址：任一非法项 exit 1，错误信息不包含原始地址值。
+    let secret = "secret-invalid@@example.com";
+    for args in [
+        vec![
+            "--config",
+            cfg,
+            "send",
+            "--to",
+            secret,
+            "--subject",
+            "s",
+            "--body",
+            "b",
+            "--dry-run",
+        ],
+        vec![
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--bcc",
+            secret,
+            "--dry-run",
+        ],
+        vec!["--config", cfg, "reply", "2", "--bcc", secret, "--dry-run"],
+        vec![
+            "--config", cfg, "draft", "new", "--to", secret, "--body", "b",
+        ],
+        vec![
+            "--config",
+            cfg,
+            "draft",
+            "new",
+            "--reply-to",
+            "4",
+            "--cc",
+            secret,
+            "--body",
+            "b",
+        ],
+        vec!["--config", cfg, "draft", "edit", "1", "--to", secret],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        let err = assert_fails_with(&out, "invalid address in");
+        assert!(!err.contains(secret), "args={args:?}: {err}");
+    }
+
+    // 混合合法/非法项同样拒绝，不部分接受，且不回显。
+    let mixed = format!("bob@example.com, {secret}");
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--to",
+            &mixed,
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let err = assert_fails_with(&out, "invalid address in --to");
+    assert!(!err.contains(secret), "{err}");
+
+    // allow_hyphen_values：以 - 开头的值进入值解析，不是 clap 用法错误。
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "reply",
+            "2",
+            "--body",
+            "-leading hyphen",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let text = assert_ok(&out);
+    assert!(text.contains("dry run: MIME built, not sent"), "{text}");
+
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--to",
+            "-not-an-address",
+            "--subject",
+            "s",
+            "--body",
+            "b",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let err = assert_fails_with(&out, "invalid address in --to");
+    assert!(err.contains("--to"), "{err}");
+
+    let missing_cfg = tmp.path().join("missing.toml");
+    let out = run(
+        &[
+            "--config",
+            missing_cfg.to_str().unwrap(),
+            "draft",
+            "new",
+            "--reply-to",
+            "4",
+            "--subject",
+            "-leading subject",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let err = assert_fails_with(&out, "config file not found");
+    assert!(!err.contains("at least one field"), "{err}");
+
+    // --reply-to 单独即满足 draft new 的至少一个字段约束；--no-quote 允许空正文。
+    for args in [
+        vec![
+            "--config",
+            missing_cfg.to_str().unwrap(),
+            "draft",
+            "new",
+            "--reply-to",
+            "4",
+            "--no-quote",
+        ],
+        vec![
+            "--config",
+            missing_cfg.to_str().unwrap(),
+            "draft",
+            "new",
+            "--reply-to",
+            "4",
+        ],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        let err = assert_fails_with(&out, "config file not found");
+        assert!(!err.contains("at least one field"), "args={args:?}: {err}");
+    }
+}
+
+#[test]
+fn reply_send_reply_to_dry_run_json_human_and_plain_send_json_offline() {
+    let (tmp, config) = setup_mail_fixture("reply-dry-run");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+    migrate_fixture_db(&tmp, &config);
+    {
+        let conn = fixture_conn(&tmp);
+        cache_reply_headers(
+            &conn,
+            4,
+            "<orig-4@example.com>",
+            Some("<parent-4@example.com>"),
+            Some("<root-4@example.com>"),
+            None,
+        );
+        // id5 缓存了 Message-ID 但本地 From 非法：dry-run 不发网络，仅告警。
+        conn.execute(
+            "UPDATE message SET from_addr = 'not-an-email' WHERE id = 5",
+            [],
+        )
+        .unwrap();
+        cache_reply_headers(
+            &conn,
+            5,
+            "<orig-5@example.com>",
+            Some("<parent-5@example.com>"),
+            Some("<root-5@example.com>"),
+            None,
+        );
+    }
+
+    let secret_bcc = "secret-bcc@example.com";
+    let reply_args = [
+        "--json",
+        "--config",
+        cfg,
+        "reply",
+        "4",
+        "--id",
+        "--bcc",
+        secret_bcc,
+        "--dry-run",
+    ];
+    let out = run(&reply_args, home, Stdio::null());
+    let raw = assert_ok(&out);
+    assert!(!raw.contains(secret_bcc), "must not leak bcc: {raw}");
+    let value = json_out(&out);
+    assert_reply_json_fields(&value);
+    assert_eq!(value["reply_to_id"], 4);
+    assert_eq!(value["original_server_id"], "1:tieB");
+    assert_eq!(value["original_message_id"], "<orig-4@example.com>");
+    assert_eq!(value["in_reply_to"], "<orig-4@example.com>");
+    assert_eq!(
+        value["references"],
+        serde_json::json!(["<root-4@example.com>", "<orig-4@example.com>"])
+    );
+    assert_eq!(value["threading_unavailable"], false);
+    assert_eq!(value["warnings"], serde_json::json!([]));
+    assert_eq!(value["subject"], "Re: Tie B");
+    assert_eq!(value["to"], serde_json::json!(["bob@example.com"]));
+    assert_eq!(value["bcc_count"], 1);
+    assert!(value.get("warning").is_none());
+    let in_reply_to = header_value(&value, "In-Reply-To").expect("In-Reply-To header");
+    assert_eq!(in_reply_to, "<orig-4@example.com>");
+    let references = header_value(&value, "References").expect("References header");
+    assert!(references.contains("<root-4@example.com>"), "{references}");
+    assert!(references.contains("<orig-4@example.com>"), "{references}");
+    assert!(!value.to_string().contains(secret_bcc));
+
+    // 人类输出包含线程头与 Bcc 脱敏，不包含 threading unavailable/warning 行。
+    let human_out = run(
+        &[
+            "--config",
+            cfg,
+            "reply",
+            "4",
+            "--id",
+            "--bcc",
+            secret_bcc,
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let human = assert_ok(&human_out);
+    assert!(!human.contains(secret_bcc), "{human}");
+    assert!(human.contains("dry run: MIME built, not sent"), "{human}");
+    assert!(
+        human.contains("In-Reply-To: <orig-4@example.com>"),
+        "{human}"
+    );
+    assert!(human.contains("References: "), "{human}");
+    assert!(human.contains("(1 recipients)"), "{human}");
+    assert!(!human.contains("threading unavailable"), "{human}");
+    assert!(!human.contains("warning:"), "{human}");
+
+    // send --reply-to 使用同一套回复上下文与 7 字段 JSON。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_reply_json_fields(&value);
+    assert_eq!(value["reply_to_id"], 4);
+    assert_eq!(value["original_server_id"], "1:tieB");
+    assert_eq!(value["original_message_id"], "<orig-4@example.com>");
+    assert_eq!(value["in_reply_to"], "<orig-4@example.com>");
+    assert_eq!(
+        value["references"],
+        serde_json::json!(["<root-4@example.com>", "<orig-4@example.com>"])
+    );
+    assert_eq!(value["threading_unavailable"], false);
+    assert_eq!(value["warnings"], serde_json::json!([]));
+    assert_eq!(value["subject"], "Re: Tie B");
+    assert_eq!(
+        header_value(&value, "In-Reply-To"),
+        Some("<orig-4@example.com>")
+    );
+    assert!(header_value(&value, "References")
+        .unwrap()
+        .contains("<orig-4@example.com>"));
+
+    // 无 --reply-to 的普通 send JSON 不变：没有 7 字段，也没有 warning。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--to",
+            "bob@example.com",
+            "--subject",
+            "Plain",
+            "--body",
+            "hello",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_no_reply_json_fields(&value);
+    assert!(value.get("warning").is_none());
+    assert_eq!(value["subject"], "Plain");
+    assert_eq!(value["to"], serde_json::json!(["bob@example.com"]));
+
+    // 缓存缺失的 dry-run：threading_unavailable=true + warning；不联网。
+    let out = run(
+        &["--json", "--config", cfg, "reply", "2", "--id", "--dry-run"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_reply_json_fields(&value);
+    assert_eq!(value["reply_to_id"], 2);
+    assert_eq!(value["original_server_id"], "1:new");
+    assert!(value["original_message_id"].is_null());
+    assert!(value["in_reply_to"].is_null());
+    assert_eq!(value["references"], serde_json::json!([]));
+    assert_eq!(value["threading_unavailable"], true);
+    let warnings = value["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{value}");
+    assert!(
+        warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("threading headers for message 2 are not cached"),
+        "{value}"
+    );
+    let human_out = run(
+        &["--config", cfg, "reply", "2", "--id", "--dry-run"],
+        home,
+        Stdio::null(),
+    );
+    let human = assert_ok(&human_out);
+    assert!(human.contains("threading unavailable: true"), "{human}");
+    assert_eq!(
+        human
+            .matches("warning: threading headers for message 2 are not cached")
+            .count(),
+        1,
+        "{human}"
+    );
+    assert!(!human.contains("In-Reply-To:"), "{human}");
+    assert!(!human.contains("References:"), "{human}");
+
+    // 缓存命中但本地 From 非法：warning，in_reply_to 仍来自缓存。
+    let out = run(
+        &["--json", "--config", cfg, "reply", "5", "--id", "--dry-run"],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_eq!(value["in_reply_to"], "<orig-5@example.com>");
+    assert_eq!(value["threading_unavailable"], false);
+    let warnings = value["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{value}");
+    assert!(
+        warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("local From address for message 5 is invalid"),
+        "{value}"
+    );
+
+    // list/search/show JSON 仍不含线程缓存列与 7 字段。
+    let out = run(
+        &["--json", "--config", cfg, "show", "4", "--id"],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let show = json_out(&out);
+    assert_no_reply_json_fields(&show);
+    for key in [
+        "internet_message_id",
+        "in_reply_to",
+        "references_header",
+        "reply_to_addr",
+    ] {
+        assert!(show.get(key).is_none(), "show leaked {key}: {show}");
+    }
+    let out = run(&["--json", "--config", cfg, "list"], home, Stdio::null());
+    let rows = json_out(&out);
+    for row in rows.as_array().unwrap() {
+        assert_no_reply_json_fields(row);
+        for key in [
+            "internet_message_id",
+            "in_reply_to",
+            "references_header",
+            "reply_to_addr",
+        ] {
+            assert!(row.get(key).is_none(), "list leaked {key}: {row}");
+        }
+    }
+    let out = run(
+        &["--json", "--config", cfg, "search", "Tie"],
+        home,
+        Stdio::null(),
+    );
+    let rows = json_out(&out);
+    for row in rows.as_array().unwrap() {
+        assert_no_reply_json_fields(row);
+        for key in [
+            "internet_message_id",
+            "in_reply_to",
+            "references_header",
+            "reply_to_addr",
+        ] {
+            assert!(row.get(key).is_none(), "search leaked {key}: {row}");
+        }
+    }
+
+    // reply-origin 草稿的 draft send --dry-run：从本地草稿行读取线程头，7 字段为 null 语义。
+    {
+        let conn = fixture_conn(&tmp);
+        seed_draft_row(&conn, 8, "3:reply-draft");
+        seed_draft_row(&conn, 9, "3:plain-draft");
+        cache_reply_headers(
+            &conn,
+            8,
+            "<draft-self@example.com>",
+            Some("<orig-draft@example.com>"),
+            Some("<orig-draft@example.com>"),
+            None,
+        );
+    }
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "draft",
+            "send",
+            "8",
+            "--id",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_reply_json_fields(&value);
+    assert!(value["reply_to_id"].is_null());
+    assert!(value["original_server_id"].is_null());
+    assert!(value["original_message_id"].is_null());
+    assert_eq!(value["in_reply_to"], "<orig-draft@example.com>");
+    assert_eq!(
+        value["references"],
+        serde_json::json!(["<orig-draft@example.com>"])
+    );
+    assert_eq!(value["threading_unavailable"], false);
+    assert_eq!(value["warnings"], serde_json::json!([]));
+    assert!(value.get("warning").is_none());
+    let human_out = run(
+        &["--config", cfg, "draft", "send", "8", "--id", "--dry-run"],
+        home,
+        Stdio::null(),
+    );
+    let human = assert_ok(&human_out);
+    assert!(
+        human.contains("dry run: draft send plan, not sent"),
+        "{human}"
+    );
+    assert!(!human.contains("threading unavailable"), "{human}");
+
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "draft",
+            "send",
+            "9",
+            "--id",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let value = json_out(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert_no_reply_json_fields(&value);
+    assert!(value.get("warning").is_none());
+}
+
+#[test]
+fn no_quote_skips_quote_body_fetch_and_body_option_semantics() {
+    let (tmp, config) = setup_mail_fixture("reply-no-quote");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+    migrate_fixture_db(&tmp, &config);
+    {
+        let conn = fixture_conn(&tmp);
+        cache_reply_headers(
+            &conn,
+            4,
+            "<orig-4@example.com>",
+            Some("<parent-4@example.com>"),
+            Some("<root-4@example.com>"),
+            None,
+        );
+        conn.execute(
+            "UPDATE message SET body_text = NULL, body_state = 'missing' WHERE id = 4",
+            [],
+        )
+        .unwrap();
+    }
+
+    for args in [
+        vec![
+            "--json",
+            "--config",
+            cfg,
+            "reply",
+            "4",
+            "--id",
+            "--no-quote",
+            "--body",
+            "hello",
+            "--dry-run",
+        ],
+        vec![
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--no-quote",
+            "--body",
+            "hello",
+            "--dry-run",
+        ],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        let value = json_out(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        assert_reply_json_fields(&value);
+        assert_eq!(value["threading_unavailable"], false);
+        assert_eq!(
+            value["warnings"],
+            serde_json::json!([]),
+            "no-quote must not fetch/warn about quote body: args={args:?} value={value}"
+        );
+        assert_eq!(value["in_reply_to"], "<orig-4@example.com>");
+    }
+
+    // --no-quote 下显式空字符串通过 Option 出现校验，但最终正文为空仍由 send/reply 拒绝。
+    for args in [
+        vec![
+            "--config",
+            cfg,
+            "reply",
+            "4",
+            "--id",
+            "--no-quote",
+            "--body",
+            "",
+            "--dry-run",
+        ],
+        vec![
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--no-quote",
+            "--body",
+            "",
+            "--dry-run",
+        ],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        let err = assert_fails_with(&out, "message body is empty");
+        assert!(!err.contains("--no-quote requires"), "args={args:?}: {err}");
+    }
+
+    // 空白正文也是显式提供的正文（非空字符串），dry-run 允许。
+    for args in [
+        vec![
+            "--json",
+            "--config",
+            cfg,
+            "reply",
+            "4",
+            "--id",
+            "--no-quote",
+            "--body",
+            "   ",
+            "--dry-run",
+        ],
+        vec![
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--no-quote",
+            "--body",
+            "   ",
+            "--dry-run",
+        ],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        let value = json_out(&out);
+        assert_eq!(value["warnings"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn send_reply_to_and_draft_new_distinguish_empty_to_cc_and_bcc_recipients() {
+    let (tmp, config) = setup_mail_fixture("reply-empty-bcc");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+    migrate_fixture_db(&tmp, &config);
+    {
+        let conn = fixture_conn(&tmp);
+        // 消息 1：原邮件 From 为当前账号自身且 To/Cc 为空 → 自动推导为空。
+        conn.execute(
+            "UPDATE message SET from_addr = 'Alice <alice@example.com>',
+                    to_addrs = '[]', cc_addrs = '[]' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        cache_reply_headers(&conn, 1, "<orig-1@example.com>", None, None, None);
+        cache_reply_headers(&conn, 4, "<orig-4@example.com>", None, None, None);
+    }
+
+    // reply：自动推导为空 + 合法 --bcc → 允许 dry-run 计划。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "reply",
+            "1",
+            "--id",
+            "--bcc",
+            "bcc@example.com",
+            "--body",
+            "x",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let value = json_out(&out);
+    assert_eq!(value["sent"], false);
+    assert_eq!(value["to"], serde_json::json!([]));
+    assert_eq!(value["cc"], serde_json::json!([]));
+    assert_eq!(value["bcc_count"], 1);
+
+    // send --reply-to：自动推导为空 + 合法 --bcc → 允许 dry-run 计划。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "1",
+            "--no-quote",
+            "--body",
+            "x",
+            "--bcc",
+            "bcc@example.com",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let value = json_out(&out);
+    assert_eq!(value["to"], serde_json::json!([]));
+    assert_eq!(value["cc"], serde_json::json!([]));
+    assert_eq!(value["bcc_count"], 1);
+
+    // 自动推导为空且无 bcc：仍拒绝（exit 1）。
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "1",
+            "--no-quote",
+            "--body",
+            "x",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let err = assert_fails_with(&out, "no recipients could be derived");
+    assert!(err.contains("--to/--cc/--bcc"), "{err}");
+
+    // 显式 --to "" 清空自动推导结果：有 bcc 允许。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--to",
+            "",
+            "--no-quote",
+            "--body",
+            "x",
+            "--bcc",
+            "bcc@example.com",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let value = json_out(&out);
+    assert_eq!(value["to"], serde_json::json!([]));
+    assert_eq!(value["cc"], serde_json::json!([]));
+    assert_eq!(value["bcc_count"], 1);
+
+    // 显式 --to "" --cc "" 且无 bcc：仍拒绝（exit 1）。
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--to",
+            "",
+            "--cc",
+            "",
+            "--no-quote",
+            "--body",
+            "x",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let err = assert_fails_with(
+        &out,
+        "message has no recipients (To/Cc/Bcc); pass --to/--cc/--bcc",
+    );
+    assert!(!err.contains("at least one field"), "{err}");
+
+    // draft new --reply-to --to "" --cc ""：接受显式清空（允许空收件人草稿）；
+    // 夹具无草稿箱，因此在收件人推导之后才报 drafts folder 缺失。
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "draft",
+            "new",
+            "--reply-to",
+            "4",
+            "--to",
+            "",
+            "--cc",
+            "",
+            "--no-quote",
+            "--body",
+            "x",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("drafts folder (type=3) not found locally"),
+        "{err}"
+    );
+    assert!(!err.contains("no recipients"), "{err}");
+    assert!(!err.contains("at least one field"), "{err}");
 }
