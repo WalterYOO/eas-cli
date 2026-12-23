@@ -564,9 +564,16 @@ fn parse_strict_status(text: &str, what: &str) -> Result<u16> {
 }
 
 fn parse_strict_bool(node: &WbxmlNode, what: &str) -> Result<bool> {
-    let raw = require_text_only(node, what)?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" => Ok(true),
+    if !node.children.is_empty() {
+        return Err(Error::Protocol(format!("{what} contains child elements")));
+    }
+    let raw = match &node.value {
+        WbxmlValue::Text(text) => text.trim(),
+        WbxmlValue::None => return Ok(true),
+        WbxmlValue::Opaque(_) => return Err(Error::Protocol(format!("{what} is not text"))),
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "" | "1" | "true" => Ok(true),
         "0" | "false" => Ok(false),
         _ => Err(Error::Protocol(format!("{what} has invalid boolean value"))),
     }
@@ -878,7 +885,7 @@ fn normalize_newlines(input: &str) -> String {
 fn normalized_quote_lines(source: &str) -> Vec<String> {
     let normalized = normalize_newlines(source);
     let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
-    while lines.last().is_some_and(|line| line.is_empty()) {
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
         lines.pop();
     }
     lines
@@ -1260,12 +1267,28 @@ mod tests {
         truncated: Option<&str>,
         data: Option<WbxmlNode>,
     ) -> Vec<u8> {
+        body_response_with_truncated_node(
+            top_status,
+            fetch_status,
+            body_type,
+            truncated.map(|value| WbxmlNode::text(PAGE_ASB, "Truncated", value)),
+            data,
+        )
+    }
+
+    fn body_response_with_truncated_node(
+        top_status: &str,
+        fetch_status: Option<&str>,
+        body_type: Option<&str>,
+        truncated: Option<WbxmlNode>,
+        data: Option<WbxmlNode>,
+    ) -> Vec<u8> {
         let mut children = Vec::new();
         if let Some(body_type) = body_type {
             children.push(WbxmlNode::text(PAGE_ASB, "Type", body_type));
         }
         if let Some(truncated) = truncated {
-            children.push(WbxmlNode::text(PAGE_ASB, "Truncated", truncated));
+            children.push(truncated);
         }
         if let Some(data) = data {
             children.push(data);
@@ -1497,6 +1520,11 @@ mod tests {
             build_quote_block("a\n\n\n", false, None, None),
             "On (unknown date), (unknown sender) wrote:\n> a"
         );
+        // 尾部仅含空格/制表符的空白行同样清理，不留下 `>    `。
+        assert_eq!(
+            build_quote_block("a\n   \n\t\n", false, None, None),
+            "On (unknown date), (unknown sender) wrote:\n> a"
+        );
     }
 
     #[test]
@@ -1536,6 +1564,11 @@ mod tests {
         );
         // quote_source 尾部空行清理后不产生尾部 <br>。
         assert!(!build_quote_block("line\n\n", true, None, None).contains("<br></blockquote>"));
+        // 尾部仅含空格/制表符的空白行同样清理，不留下 `<br>   `。
+        assert_eq!(
+            build_quote_block("line\n   \n\t\n", true, None, None),
+            "<p>On (unknown date), (unknown sender) wrote:</p><blockquote>line</blockquote>"
+        );
     }
 
     #[test]
@@ -2700,6 +2733,44 @@ mod tests {
         assert_eq!(stored.body_text.as_deref(), Some("Truncated text"));
         assert_eq!(stored.body_state, BODY_STATE_PARTIAL);
 
+        // `<Truncated/>` 空元素按 true 处理：仍走 partial 正文 + warning 分支。
+        let id = insert_message(
+            &store,
+            folder.id,
+            "1:trunc_empty_elem",
+            Some("S"),
+            Some("alice@example.com"),
+            &["bob@example.com"],
+            &[],
+            None,
+            BODY_STATE_MISSING,
+            None,
+            None,
+        );
+        let transport =
+            MockTransport::new().with_post(MockReply::Ok(body_response_with_truncated_node(
+                "1",
+                None,
+                Some("1"),
+                Some(WbxmlNode::new(PAGE_ASB, "Truncated")),
+                Some(WbxmlNode::text(
+                    PAGE_ASB,
+                    "Data",
+                    "Empty-element truncated text",
+                )),
+            )));
+        let ctx = context_for(&store, account_id, id);
+        let out = fetch_quote_body(&store, &transport, &ctx, false).unwrap();
+        assert_eq!(out.body.as_deref(), Some("Empty-element truncated text"));
+        assert_eq!(out.warnings.len(), 1);
+        assert!(out.warnings[0].contains("truncated"), "{out:?}");
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(
+            stored.body_text.as_deref(),
+            Some("Empty-element truncated text")
+        );
+        assert_eq!(stored.body_state, BODY_STATE_PARTIAL);
+
         // Truncated=1 但没有可用文本：None + warning，不再 Fetch Type=2。
         let id = insert_message(
             &store,
@@ -2881,6 +2952,17 @@ mod tests {
             // 缺 Type 节点。
             (
                 MockReply::Ok(text_response("1", None, None, None, Some(sentinel))),
+                5,
+            ),
+            // Truncated 非法布尔值仍严格拒绝。
+            (
+                MockReply::Ok(text_response(
+                    "1",
+                    None,
+                    Some("1"),
+                    Some("maybe"),
+                    Some(sentinel),
+                )),
                 5,
             ),
             // 非法 UTF-8 Opaque。
