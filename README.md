@@ -108,6 +108,11 @@ eas-cli read --id 1                 # 按本地 id（或 ServerId 前缀）读�
 eas-cli show 1                      # 查看最新一封的 id/server_id 等元信息（不输出正文）
 eas-cli show 2 -f 已发送 --json
 
+# 导出原始 EML（映射见下）
+eas-cli export 1                    # 收件箱最新一封，默认写入 <数据目录>/eml/<account>-<id>/<server_id>.eml
+eas-cli export --id 62 -o /tmp/mail.eml --json
+eas-cli export 1 -f 已发送 -o /tmp/sent.eml
+
 # 附件
 eas-cli attachments 1               # 收件箱最新一封的附件
 eas-cli attachments --id 62         # 按本地 id
@@ -188,6 +193,16 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - pfx 支持旧 PBE 算法回退（`openssl pkcs12 -legacy`）；临时提取的 `key.pem`/`signer.pem`/`chain.pem`：macOS/Linux 位于 0700 目录、0600 权限，Windows 为当前用户受保护 DACL，成功/失败后清理。
 - Windows 未配置 pfx 时签名使用 `CryptSignMessage`（SHA-256、opaque attached，并嵌入系统链中的非根中间证书）、加密使用 `CryptEncryptMessage`（AES-128-CBC），身份来自 `CurrentUser\My`；私钥只通过系统证书库/CNG 使用，不导出。验签链校验仅使用 `ca_file` 根证书与 CMS 内嵌/附加中间证书并禁用 AIA 联网；收件人证书元数据解析仍经 `openssl x509`（需要 openssl）。
 
+## EML 导出
+
+`eas-cli export <TARGET> [-f/--folder <NAME>] [--id] [-o/--output <PATH>] [--json]`
+联网通过 `ItemOperations Fetch`（`BodyPreference Type=4` + `AirSync:MIMESupport=2`）取回服务器存储的完整原始 RFC822 MIME 并写入 `.eml`；不做解密、验签或 MIME 重建；不会把原始 MIME 缓存进本地 DB，也不修改业务数据。
+
+- `TARGET` 规则同 `read`/`download`：默认文件夹内 seq（默认收件箱）；`--id` 为布尔开关，按当前账号解析本地 id 或 ServerId 唯一前缀并忽略 `-f`。
+- 默认路径 `<数据目录>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`，目录 0700、文件 0600（Windows 为当前用户私密 DACL）；已存在则使用 `<safe_server_id>-2.eml`、`-3.eml`…（不覆盖，按平台/卷大小写与 Unicode 规范化规则避免碰撞）。`-o PATH` 显式指定目标文件，已存在则原子替换。
+- `--json` 仅输出本地缓存元数据：`id`, `folder_id`, `folder_server_id`, `server_id`, `subject`（缺失为 `null`）, `path`, `bytes`, `body_type`, `truncated`。stdout/stderr/错误不含原始 MIME 内容或服务器响应片段。
+- 需要联网与凭据；协议错误（如服务器回退 `Body.Type=1`、截断、长度不符）退出 5；输入/文件/DB 错误退出 1，用法错误退出 2。
+
 ## 本地数据
 
 - 数据目录：macOS/Unix `~/Library/Application Support/eas-cli`（`dirs::data_dir()/eas-cli`）；Windows `%LOCALAPPDATA%\eas-cli`（`dirs::data_local_dir()`，不用 Roaming）。
@@ -214,6 +229,7 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - `watch` 对每个变化的文件夹分别调用一次增量 `sync`（每个文件夹会先做一次 `FolderSync` 刷新文件夹表）。
 - HTML 正文默认按简化 HTML→文本转换展示（去 script/style、实体解码、块级换行、表格分隔等）；纯图片/仅 `<img>` 且无文字的 HTML 转换结果可能为空，可用 `read --html` 查看原始 HTML。
 - 数据库 schema v1→v2 自动迁移（新增 `body_html` / `html_state` 列，旧数据保留）。
+- `export` 导出服务器存储的原始 MIME（加密信保持原始信封、不解密；签名信不重新验签），不缓存原始 MIME；默认路径不覆盖已有文件，`-o` 才原子替换。`export` 需要联网，离线不可用。
 
 ## 开发与测试
 

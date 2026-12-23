@@ -4,7 +4,7 @@ description: >-
   Operate eas-cli, the cross-platform (macOS/Windows) command-line email client for a company EAS 12.0
   mailbox: check account, list folders, sync mail into local SQLite, list,
   search, read (including HTML and S/MIME decrypt/verify), inspect metadata,
-  list/download attachments, send mail (plain/HTML/attachments, S/MIME
+  list/download attachments, export raw .eml (original MIME), send mail (plain/HTML/attachments, S/MIME
   sign/encrypt), mark read/unread, move, delete, watch for new mail via
   long-polling, and query/cache recipient S/MIME certificates. Use when the
   user mentions eas-cli, EAS 邮箱, 公司邮箱, 工作邮箱, 同步邮箱/同步公司邮箱, 收件箱,
@@ -82,7 +82,7 @@ description: >-
 | 类型 | 命令 | 说明 |
 | --- | --- | --- |
 | 仅本地（不发网络请求） | `whoami` `version` `list` `search` `show` `attachments` | `whoami`/`version` 不打开 DB；后四者需已 `sync`，打开/创建/迁移本地 DB |
-| 联网 | `login` `folders` `sync` `download` `send`（非 dry-run）`mark` `move` `delete` | 需配置账号 + 凭据（macOS Keychain / Windows Credential Manager 或 `EAS_PASSWORD`；Linux 无可用系统凭据库，需 `EAS_PASSWORD`） |
+| 联网 | `login` `folders` `sync` `download` `export` `send`（非 dry-run）`mark` `move` `delete` | 需配置账号 + 凭据（macOS Keychain / Windows Credential Manager 或 `EAS_PASSWORD`；Linux 无可用系统凭据库，需 `EAS_PASSWORD`） |
 | 混合 | `read` `smime show` `watch` `certs` | 见下 |
 
 - `read` 有两条**独立**的联网/凭据路径，且**正文阶段先执行**：
@@ -166,6 +166,7 @@ eas-cli attachments 1 --json                 # 先查看附件 id / file_referen
 eas-cli attachments --id 62 --json
 eas-cli download 1 17                        # 17 = 上面输出里的附件 id
 eas-cli download 1 17 -o /tmp/file.bin --json
+eas-cli export 1 -o /tmp/mail.eml --json           # 原始 MIME 导出 .eml（联网，不解密/不验签）.
 ```
 
 - 第二个参数是附件本地 id 或 `file_reference`（精确/唯一前缀；可用 `attachments` 查看）。

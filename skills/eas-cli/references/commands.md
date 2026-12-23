@@ -453,3 +453,32 @@
 - 证书元数据解析依赖 `openssl x509`（DER 先转 PEM，再以 `-inform PEM` 经 stdin 传入，不落临时文件；
   Windows 同样需要）。
 - 详情见 `smime.md`。
+
+
+## export
+
+`eas-cli export <TARGET> [-f/--folder <NAME>] [--id] [-o/--output <PATH>] [--json]`
+
+- 联网命令：需要配置/账号并解析凭据，经 `ItemOperations Fetch` 同时发送
+  `BodyPreference{Type=4, TruncationSize=10000000, AllOrNone=0}` 与 `AirSync:MIMESupport=2`，
+  取回服务器存储的完整原始 RFC822 MIME；不解密、不验签、不重建 MIME、不缓存原始 MIME 到 DB，
+  不修改业务表。
+- `TARGET`：规则同 `read`/`download`；默认收件箱 seq；`--id` 为布尔开关，在当前账号范围解析
+  本地 message id 或 ServerId 唯一前缀并忽略 `-f`。
+- 默认路径：`<数据目录>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`；`safe_account`
+  为入库时已 ASCII 小写规范化的 `account.email`，`safe_account`/`safe_server_id` 均按附件
+  `sanitize_file_name` 同规则清洗；目录逐级校验/创建为私密目录（Unix 0700，Windows 当前用户
+  私密 DACL）；已有文件不覆盖，按 `<safe_server_id>.eml`、`<safe_server_id>-2.eml`、
+  `<safe_server_id>-3.eml`…（有上限，按平台/卷大小写与 Unicode 规范化规则判断碰撞）选择。
+  `-o PATH` 指定目标文件：父目录自动创建，目录/symlink/junction/reparse point 报输入错误；
+  已有文件原子替换。
+- 原子发布：默认路径使用不覆盖原语，失败保留旧目标并清理临时文件；`-o` 使用原子替换，失败
+  保留旧目标、不落半成品。临时文件创建即私密（Unix 0600/Windows 私密 DACL），失败清理。
+- 协议校验：响应必须 `Body.Type=4`、`Data` 非空、`Truncated` 缺失或 0/false、
+  `EstimatedDataSize` 为合法十进制且等于实际字节数；严格 UTF-8 解码，OPAQUE 原样保留，
+  拒绝混合 `STR_I`/OPAQUE、重复 OPAQUE、Data 非文本子元素；否则协议错误退出 5。
+- human：一行 `Exported <bytes> bytes to <path>`。JSON：仅含 `id`, `folder_id`,
+  `folder_server_id`, `server_id`, `subject`（本地缓存值，NULL→`null`）, `path`（实际绝对路径）,
+  `bytes`（实际文件字节数）, `body_type`（4）, `truncated`（false）。stdout/stderr/错误链
+  不含原始 MIME 头/正文、服务器响应片段或凭据。
+- 退出码：输入/文件/DB 1、clap 用法 2、认证 3、网络 4、协议 5。离线不可导出（需联网）。

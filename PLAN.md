@@ -22,7 +22,7 @@
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
 | P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 | P11 | 草稿功能（创建/编辑/发送/删除） | 🔄 P11a 已完成（2026-12-23）；P11b 待开始 | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
-| P12 | EML 导出（原始 MIME） | 🔄 P12a 已完成（2026-12-23）；P12b 待开始 | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
+| P12 | EML 导出（原始 MIME） | 🔄 P12a、P12b 已完成（2026-12-23）；P12c 待做 | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）且先做 13a spike 再决定是否出 13b/13c；13a 中「用真实 `draft edit/send` 评估重建 MIME 影响」一项依赖 P11b 完成，P11b 未完成前该子项记为待验证，其余 13a 项可先行。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。
@@ -473,25 +473,25 @@ eas-cli draft delete <TARGET>
 
 脚本（本地 scratch，不入库）：`~/scratch/2026-12-23-eml-probe/probe_fetch_mime.py`、`probe_sync_mime.py`、`probe_sync_mime2.py`、`probe_more.py`、`probe_limits.py`、`inspect_mime.py`。
 
-### 12b 实现（开发 worker；离线）
+### 12b 实现（已完成 2026-12-23；开发 worker 离线实现，Codex 三轮审查通过，主控已合并）
 
 任务：
-- [ ] 严格 WBXML 解码（字节保真）：
+- [x] 严格 WBXML 解码（字节保真）：
   - `wbxml/reader.rs` 增加严格解码入口（如 `decode_strict`/`WbxmlReader::strict()`）：`STR_I` 出现非法 UTF-8 即返回错误；不得改变现有默认 lossy 容错行为（Sync 等调用不受影响）。严格模式还必须拒绝静默丢内容：同一元素内混合 `STR_I` 与 `OPAQUE`、重复 `OPAQUE`、`AirSyncBase:Data` 含非文本子元素均报错；连续合法 `STR_I` 仍按顺序拼接。补单测：非法 UTF-8 严格模式报错、默认模式行为不变、合法非 ASCII 原样保留、混合 STR_I/OPAQUE、重复 OPAQUE、Data 带子元素均报错。
-- [ ] `eas/item_ops.rs`（纯函数，便于单测）：
+- [x] `eas/item_ops.rs`（纯函数，便于单测）：
   - `build_fetch_raw_mime_request(folder_id, server_id) -> Result<Vec<u8>>`：Options 里 `BodyPreference{Type=4, TruncationSize=10000000, AllOrNone=0}` + `AirSync:MIMESupport=2`（`MIMESupport` 在 AirSync 页，token 已有）；WBXML 字节比对单测。
   - `parse_fetch_raw_mime_response(&[u8]) -> Result<Vec<u8>>`：用严格解码解析；校验顶层 `ItemOperations.Status=1`、`Response/Fetch.Status=1`（若存在）、`Properties/AirSyncBase.Body`、`Body.Type==4`、`Data` 非空；`Truncated` 必须缺失或明确为 `0`/`false`（`1`/`true`/空值/未知值报错）；`EstimatedDataSize` 必须存在、为合法十进制整数（字节）且等于 `Data` 实际字节数（缺失/非法/不匹配报错）；`Data` 为 `Text` 时严格 UTF-8 解码后取原字节，为 `Opaque` 时保留原始字节（不得 `from_utf8_lossy`）；返回 `Vec<u8>` 原始 MIME，保留 CRLF、不 trim/不归一化；`Data` 混合 `STR_I`/`OPAQUE`、重复 `OPAQUE`、非文本子元素均报错（S2）。**不得**把回退的 `Type=1` 当成功；协议错误用 `Error::Protocol`，错误信息不含 MIME 内容。合成 WBXML 夹具覆盖：成功（含非 ASCII/CRLF/尾部空白逐字节一致）、连续 STR_I 拼接、`OPAQUE` 原样、非法 UTF-8、混合/重复 OPAQUE、Data 带子元素、Type=1、空 Data、Truncated 各异常值、EstimatedDataSize 缺失/非法/不匹配、Status 错误。
-- [ ] `service/eml.rs`：
+- [x] `service/eml.rs`：
   - target 解析复用 `service::read::resolve_cli_target`：`--id` 为布尔开关，在当前账号范围解析本地 id / ServerId 唯一前缀并忽略 `-f`；否则按顺序序号（默认收件箱）；本地无该邮件时提示先 `sync`；取 `message.folder_id`、`folder.server_id`、`message.server_id` Fetch。补跨账号、前缀歧义、序号越界测试。
   - DB：复用 `Store::open` 既有打开/迁移流程（允许初始化/迁移 schema；不新增 schema 变更），但导出过程不得 INSERT/UPDATE/DELETE 业务表（`message`/`attachment`/`folder`/`sync_state` 行不变）；补无 DB/旧版本 DB 行为测试（正常初始化/迁移后找不到邮件报错）。
   - 路径：默认 `<data_dir>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`（`safe_account` 为入库时已 ASCII 小写规范化的 `account.email`、`safe_server_id` 为 `server_id`，两者均按 `attachments::sanitize_file_name` 同一规则清洗；`account_id` 为本地 `account.id`，保证清洗后同名账号不碰撞；三者均校验不逃逸、Windows 保留名、大小写/清洗后碰撞）；目录逐级创建/校验：缺失组件用 `secure_fs::create_private_dir`（只建单级），已存在组件必须校验为真实目录且非 symlink/junction/reparse point，不安全组件报错；默认 `eml` 树权限 0700 / Windows DACL；默认目标已存在则依次尝试 `-2`/`-3`…（有上限，耗尽报错），**不覆盖**。`-o PATH` 为目标文件（目录/symlink/junction/reparse point 报输入错误）；缺失父目录创建；已存在文件允许原子替换。
   - 原子不覆盖发布（S1）：在 `secure_fs` 新增/复用不覆盖发布原语（优先平台原子原语：Unix `link(2)`+删临时或 `renamex_np(RENAME_EXCL)`/`renameat2(RENAME_NOREPLACE)` 等；Windows `MoveFileExW` 不带 `REPLACE_EXISTING`），目标已存在返回 `AlreadyExists` 交上层重选后缀；**不得**用“检查不存在 → `replace_file`”规避（并发两个导出会互相覆盖）；**默认发布必须使用具有原子不覆盖语义的系统原语；平台或文件系统不支持时返回错误，保留已有目标并清理临时文件；目录锁只能作为辅助措施，不能作为唯一保证**；仅 `-o` 显式路径使用允许覆盖的 `secure_fs::replace_file`。补两个并发导出同目标、清洗后同名、已有默认文件内容不变、`-o` 覆盖、原子原语不支持时返回错误并保留旧文件/清理临时文件（可通过注入发布函数模拟）测试。
   - 写盘/清理（S3）：同目录临时文件用 `secure_fs::write_private_file`（创建即 0600 / Windows 私密 DACL、`create_new` 不覆盖）；强化该 helper（或导出侧封装）：Unix 上 `create_new` 成功后若 write/flush/权限收紧失败，必须删除自己刚创建的临时文件，且绝不删除预存在文件；成功后的临时文件在发布/替换失败时由导出侧清理。任何失败保留已有目标文件、不落半成品。补 Unix 0600、写入/flush 失败清理、预存在同名临时文件不被删、发布/替换失败清理与保留旧文件测试（Windows 权限/ACL 测试按现有平台测试方式）。
   - 错误/隐私：human 只输出路径/字节数；JSON 只允许本地缓存元数据 `id/folder_id/folder_server_id/server_id/subject/path/bytes/body_type/truncated`（`subject` 为 NULL 时 `null`，`path` 为实际绝对路径，`bytes` 为写入文件字节数）；stdout、stderr 与错误链不得含原始 MIME 头/正文或服务器响应片段。`export` 若复用会附带脱敏响应片段的 transport 错误，需屏蔽为仅状态码/上下文；用带敏感哨兵的合成响应测试 stdout/stderr/错误链无泄漏。不得在日志记录 MIME 内容。
-- [ ] CLI：`cli.rs` 新增 `export <TARGET> [-f FOLDER] [--id] [-o PATH] [--json]`；`main.rs` human 一行 `Exported <bytes> bytes to <path>` 与上述 JSON 字段；退出码沿用现有约定（输入/文件/DB 1、clap 用法 2、认证 3、网络 4、协议 5）。
-- [ ] 离线测试：target 解析（含 `--id` 为布尔开关、忽略 `-f`、跨账号/歧义/越界）、默认/-o 路径与碰撞（含清洗后同名账号、目录逐级复用/拒绝不安全组件）、不覆盖默认/显式覆盖、并发导出不互相覆盖（S1）、原子写、失败保留旧文件与临时文件清理、Type=1 拒绝、空 Data/Truncated 异常/长度异常、严格 UTF-8/OPAQUE 字节保真、混合/重复 OPAQUE 拒绝（S2）、JSON 字段/退出码、无响应片段泄漏、无 DB 业务写入；全部用合成样本（不含真实邮件内容）。不联网、不用真实凭据。
-- [ ] 文档（协调者在代码集成后更新；开发 worker 不改文档）：README `export` 用法与限制（需联网、导出服务器存储原始 MIME、加密信不解密、不缓存、默认不覆盖）、`skills/eas-cli/SKILL.md` 与 `skills/eas-cli/references/commands.md`、CHANGELOG；确认 DESIGN/PLAN 与实测一致。
-- [ ] 离线验收：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；新增测试覆盖；独立审查（新 review worker，Codex）无 blocker/should-fix 或已复审通过。
+- [x] CLI：`cli.rs` 新增 `export <TARGET> [-f FOLDER] [--id] [-o PATH] [--json]`；`main.rs` human 一行 `Exported <bytes> bytes to <path>` 与上述 JSON 字段；退出码沿用现有约定（输入/文件/DB 1、clap 用法 2、认证 3、网络 4、协议 5）。
+- [x] 离线测试：target 解析（含 `--id` 为布尔开关、忽略 `-f`、跨账号/歧义/越界）、默认/-o 路径与碰撞（含清洗后同名账号、目录逐级复用/拒绝不安全组件）、不覆盖默认/显式覆盖、并发导出不互相覆盖（S1）、原子写、失败保留旧文件与临时文件清理、Type=1 拒绝、空 Data/Truncated 异常/长度异常、严格 UTF-8/OPAQUE 字节保真、混合/重复 OPAQUE 拒绝（S2）、JSON 字段/退出码、无响应片段泄漏、无 DB 业务写入；全部用合成样本（不含真实邮件内容）。不联网、不用真实凭据。
+- [x] 文档（协调者在代码集成后更新；开发 worker 不改文档）：README `export` 用法与限制（需联网、导出服务器存储原始 MIME、加密信不解密、不缓存、默认不覆盖）、`skills/eas-cli/SKILL.md` 与 `skills/eas-cli/references/commands.md`、CHANGELOG；确认 DESIGN/PLAN 与实测一致。
+- [x] 离线验收：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；新增测试覆盖；独立审查（新 review worker，Codex）无 blocker/should-fix 或已复审通过。
 
 **验收（离线）**：上述命令全绿；`export` 请求字节/严格响应解析/路径/私密原子写/错误路径/隐私测试覆盖；不联网、不提交真实邮件夹具。
 

@@ -5,6 +5,17 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- EML 导出（P12b）：`eas-cli export <TARGET> [-f FOLDER] [--id] [-o PATH] [--json]` 通过
+  `ItemOperations Fetch`（`BodyPreference Type=4` + `AirSync:MIMESupport=2`）取回完整原始
+  RFC822 MIME 并写出 `.eml`；默认路径 `<数据目录>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`
+  不覆盖（`-2`/`-3` 后缀，平台大小写/Unicode 规范化碰撞），`-o` 原子替换；严格 WBXML/字节保真、
+  `EstimatedDataSize`/`Truncated`/`Type=4` 校验、私密目录/文件与失败清理；不写业务表、不缓存
+  原始 MIME、不打印 MIME/响应片段。
+
 ## [0.1.2] - 2026-12-23
 
 ### 新增
