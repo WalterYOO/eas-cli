@@ -49,6 +49,9 @@ pub struct DraftNewParams {
     pub body: String,
     pub html: bool,
     pub attachments: Vec<PathBuf>,
+    /// 回复线程头；`None`/空表示普通草稿。
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
 }
 
 /// `draft edit` 附件更新语义。
@@ -102,6 +105,8 @@ pub struct PreparedDraftNew {
     body: String,
     html: bool,
     attachments: Vec<MimeAttachment>,
+    in_reply_to: Option<String>,
+    references: Vec<String>,
     mime: Vec<u8>,
 }
 
@@ -180,6 +185,9 @@ pub struct DraftEditOutcome {
     pub attachments: Vec<DraftAttachmentInfo>,
     pub sync_key: Option<String>,
     pub warning: Option<String>,
+    /// 新草稿行继承的线程头（用于 reply-origin 输出；普通草稿为空）。
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
 }
 
 /// 删除草稿结果。
@@ -217,6 +225,9 @@ pub struct DraftSendOutcome {
     pub local_removed: bool,
     pub sync_key: Option<String>,
     pub warning: Option<String>,
+    /// 草稿行上的线程头（reply-origin 输出用；普通草稿为空）。
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
 }
 
 fn generate_client_id() -> String {
@@ -856,6 +867,8 @@ pub fn prepare_new(
         body: params.body.clone(),
         html: params.html,
         attachments: attachments.clone(),
+        in_reply_to: params.in_reply_to.clone(),
+        references: params.references.clone(),
     };
     let mime = mime::build_draft_mail(&mail)?;
     Ok(PreparedDraftNew {
@@ -867,6 +880,8 @@ pub fn prepare_new(
         body: params.body.clone(),
         html: params.html,
         attachments,
+        in_reply_to: params.in_reply_to.clone(),
+        references: params.references.clone(),
         mime,
     })
 }
@@ -887,6 +902,8 @@ pub fn execute_new(
         body: prepared.body.clone(),
         html: prepared.html,
         attachments: Vec::new(),
+        in_reply_to: prepared.in_reply_to.clone(),
+        references: prepared.references.clone(),
     };
     let redact = |err: Error| redact_draft_error(err, &redaction_mail);
     let add = post_draft_add(
@@ -941,12 +958,16 @@ pub fn execute_new(
         has_attachments: !prepared.attachments.is_empty(),
     });
     let body_html = prepared.html.then_some(prepared.body.as_str());
-    let fallback_id = match store.apply_draft_insert(
+    let references_header =
+        (!prepared.references.is_empty()).then(|| prepared.references.join(" "));
+    let fallback_id = match store.apply_draft_insert_with_headers(
         prepared.folder.id,
         &add.sync_key,
         &new_message,
         prepared.html,
         body_html,
+        prepared.in_reply_to.as_deref(),
+        references_header.as_deref(),
     ) {
         Ok(id) => id,
         Err(err) => {
@@ -1113,6 +1134,8 @@ pub fn prepare_edit(
         .clone()
         .unwrap_or_else(|| message.subject.clone().unwrap_or_default());
     let merged_html = params.html.unwrap_or(message.body_is_html);
+    let merged_in_reply_to = message.in_reply_to.clone();
+    let merged_references = message.references_tokens();
     let skeleton_attachments: Vec<MimeAttachment> = match &attachments {
         PreparedEditAttachments::Keep => message
             .attachments
@@ -1138,6 +1161,8 @@ pub fn prepare_edit(
         body: String::new(),
         html: merged_html,
         attachments: skeleton_attachments,
+        in_reply_to: merged_in_reply_to.clone(),
+        references: merged_references.clone(),
     };
     mime::validate_draft_mail(&skeleton)?;
 
@@ -1245,6 +1270,8 @@ pub fn execute_edit(
             .map(|value| value.is_html)
             .unwrap_or(refreshed.body_is_html)
     });
+    let merged_in_reply_to = refreshed.in_reply_to.clone();
+    let merged_references = refreshed.references_tokens();
 
     let attachments = match &prepared.attachments {
         PreparedEditAttachments::Keep => {
@@ -1262,6 +1289,8 @@ pub fn execute_edit(
         body: merged_body.clone(),
         html: merged_html,
         attachments: attachments.clone(),
+        in_reply_to: merged_in_reply_to.clone(),
+        references: merged_references.clone(),
     };
     let mime = mime::build_draft_mail(&draft_mail)?;
     let redact = |err: Error| send_service::redact_sensitive_mail_error(err, &draft_mail);
@@ -1288,6 +1317,8 @@ pub fn execute_edit(
              if a local row is stale, use `--local` recovery (`eas-cli draft delete {} --id --local`) after confirming remote state.",
             add.server_id, prepared.identity.server_id, prepared.identity.server_id
         )),
+        in_reply_to: merged_in_reply_to.clone(),
+        references: merged_references.clone(),
     }
     };
     if add.server_id == prepared.identity.server_id {
@@ -1322,12 +1353,15 @@ pub fn execute_edit(
         has_attachments: !attachments.is_empty(),
     });
     let body_html = merged_html.then_some(merged_body.as_str());
-    let fallback_id = match store.apply_draft_insert(
+    let references_header = (!merged_references.is_empty()).then(|| merged_references.join(" "));
+    let fallback_id = match store.apply_draft_insert_with_headers(
         prepared.folder.id,
         &add.sync_key,
         &new_message,
         merged_html,
         body_html,
+        merged_in_reply_to.as_deref(),
+        references_header.as_deref(),
     ) {
         Ok(id) => id,
         Err(err) => {
@@ -1347,6 +1381,8 @@ pub fn execute_edit(
                     "new draft {} was created on server, but saving it locally failed: {err}; the old draft {} was kept (not deleted) and local rows were preserved. Do not retry `draft edit` (it would create another draft). Run `eas-cli sync -f 草稿箱` to import the new draft, then delete the old draft with `eas-cli draft delete {} --id` if needed.",
                     add.server_id, prepared.identity.server_id, prepared.identity.server_id
                 )),
+                in_reply_to: merged_in_reply_to.clone(),
+                references: merged_references.clone(),
             });
         }
     };
@@ -1495,6 +1531,8 @@ pub fn execute_edit(
         attachments: output_attachments,
         sync_key,
         warning,
+        in_reply_to: merged_in_reply_to,
+        references: merged_references,
     })
 }
 
@@ -1531,6 +1569,8 @@ pub fn prepare_send(
         body: String::new(),
         html: message.body_is_html,
         attachments: Vec::new(),
+        in_reply_to: message.in_reply_to.clone(),
+        references: message.references_tokens(),
     };
     mime::validate_outgoing_mail(&skeleton)?;
     Ok(DraftSendPlan {
@@ -1604,6 +1644,8 @@ pub fn execute_send(
         body: content.body,
         html: content.is_html,
         attachments,
+        in_reply_to: message.in_reply_to.clone(),
+        references: message.references_tokens(),
     };
     if mail.to.is_empty() && mail.cc.is_empty() && mail.bcc.is_empty() {
         return Err(Error::InvalidInput(
@@ -1696,6 +1738,8 @@ pub fn execute_send(
         local_removed,
         sync_key,
         warning,
+        in_reply_to: message.in_reply_to.clone(),
+        references: message.references_tokens(),
     })
 }
 
@@ -2532,6 +2576,8 @@ mod tests {
             body: body.to_string(),
             html,
             attachments,
+            in_reply_to: None,
+            references: Vec::new(),
         }
     }
 
@@ -6657,5 +6703,327 @@ mod tests {
         let old_b64 = base64::engine::general_purpose::STANDARD.encode(b"OLD-LOCAL");
         assert!(mime.contains(&new_b64), "{mime}");
         assert!(!mime.contains(&old_b64), "{mime}");
+    }
+
+    fn set_draft_reply_headers(
+        store: &Store,
+        account_id: i64,
+        message_id: i64,
+        in_reply_to: &str,
+        references: &[&str],
+    ) {
+        let message = store.get_message(message_id).unwrap().unwrap();
+        let identity = MessageIdentity::new(account_id, &message);
+        let references_header = if references.is_empty() {
+            None
+        } else {
+            Some(references.join(" "))
+        };
+        assert!(store
+            .update_message_threading_headers(
+                &identity,
+                "<draft-origin@example.com>",
+                Some(in_reply_to),
+                references_header.as_deref(),
+                None,
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn new_with_reply_headers_writes_mime_and_local_row_and_survives_readback() {
+        let (_db, store, account_id, folder) = setup_drafts("new_reply_headers", Some("10"));
+        let mut params = new_params(
+            &["bob@example.com"],
+            &[],
+            "Re: Hello",
+            "quoted reply body",
+            false,
+            Vec::new(),
+        );
+        params.in_reply_to = Some("<orig@example.com>".to_string());
+        params.references = vec![
+            "<r1@example.com>".to_string(),
+            "<orig@example.com>".to_string(),
+        ];
+        let prepared =
+            prepare_new(&store, account_id, "alice@example.com", &params).expect("prepare");
+        let mime = String::from_utf8(prepared.mime.clone()).unwrap();
+        assert!(mime.contains("In-Reply-To: <orig@example.com>"), "{mime}");
+        assert!(
+            mime.contains("References: <r1@example.com> <orig@example.com>")
+                || mime.contains("References: <r1@example.com>\r\n\t <orig@example.com>"),
+            "{mime}"
+        );
+
+        let transport = configure_reply(vec![
+            add_echo("2:new", "10", 1),
+            MockReply::Ok(sync_readback_response("11", Vec::new())),
+        ]);
+        let outcome = execute_new(&store, &transport, &prepared, &default_options()).expect("new");
+        assert!(outcome.warning.is_none());
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:new")
+            .unwrap()
+            .expect("local row");
+        assert_eq!(stored.in_reply_to.as_deref(), Some("<orig@example.com>"));
+        assert_eq!(
+            stored.references_header.as_deref(),
+            Some("<r1@example.com> <orig@example.com>")
+        );
+        let sync = transport.sync_requests();
+        assert!(request_add_mime(&sync[0].0).contains("In-Reply-To: <orig@example.com>"));
+    }
+
+    #[test]
+    fn new_with_reply_headers_fallback_local_row_keeps_headers_when_readback_fails() {
+        let (_db, store, account_id, folder) = setup_drafts("new_reply_fallback", Some("10"));
+        let mut params = new_params(
+            &["bob@example.com"],
+            &[],
+            "Re: Hello",
+            "body",
+            false,
+            Vec::new(),
+        );
+        params.in_reply_to = Some("<orig@example.com>".to_string());
+        params.references = vec!["<orig@example.com>".to_string()];
+        let prepared =
+            prepare_new(&store, account_id, "alice@example.com", &params).expect("prepare");
+        let transport = MockTransport::new(vec![
+            add_echo("2:new", "10", 1),
+            MockReply::Err("readback down".to_string()),
+        ]);
+        let outcome = execute_new(&store, &transport, &prepared, &default_options()).expect("new");
+        assert!(outcome.warning.is_some());
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:new")
+            .unwrap()
+            .expect("fallback row");
+        assert_eq!(stored.in_reply_to.as_deref(), Some("<orig@example.com>"));
+        assert_eq!(
+            stored.references_header.as_deref(),
+            Some("<orig@example.com>")
+        );
+    }
+
+    #[test]
+    fn edit_reply_origin_inherits_headers_in_mime_local_row_and_partial_outcome() {
+        let (_db, store, account_id, folder) = setup_drafts("edit_reply_headers", Some("10"));
+        let old = seed_draft(
+            &store,
+            account_id,
+            folder.id,
+            "2:old",
+            "Re: Hello",
+            &["bob@example.com"],
+            &[],
+            Some("old body"),
+            BODY_STATE_FULL,
+            false,
+            None,
+            Vec::new(),
+        );
+        set_draft_reply_headers(
+            &store,
+            account_id,
+            old.id,
+            "<orig@example.com>",
+            &["<r1@example.com>", "<orig@example.com>"],
+        );
+        let params = plain_draft_params(Some("Re: Updated"), Some("new body"));
+        let prepared = prepare_edit(&store, account_id, "alice@example.com", "1", false, &params)
+            .expect("prepare edit");
+        let transport = configure_reply(vec![
+            add_echo("2:new", "10", 1),
+            delete_echo("2:old", "11", 1),
+            MockReply::Ok(sync_readback_response("12", Vec::new())),
+        ]);
+        let outcome =
+            execute_edit(&store, &transport, &prepared, &default_options()).expect("edit");
+        assert_eq!(outcome.in_reply_to.as_deref(), Some("<orig@example.com>"));
+        assert_eq!(
+            outcome.references,
+            vec![
+                "<r1@example.com>".to_string(),
+                "<orig@example.com>".to_string()
+            ]
+        );
+        let sync = transport.sync_requests();
+        let mime = request_add_mime(&sync[0].0);
+        assert!(mime.contains("In-Reply-To: <orig@example.com>"), "{mime}");
+        assert!(
+            mime.contains("References: <r1@example.com> <orig@example.com>")
+                || mime.contains("References: <r1@example.com>\r\n\t <orig@example.com>"),
+            "{mime}"
+        );
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:new")
+            .unwrap()
+            .expect("new row");
+        assert_eq!(stored.in_reply_to.as_deref(), Some("<orig@example.com>"));
+        assert_eq!(
+            stored.references_header.as_deref(),
+            Some("<r1@example.com> <orig@example.com>")
+        );
+
+        // partial edit（Add 返回与旧 ServerId 相同）：outcome 仍带线程头供 7 字段 JSON。
+        let old2 = seed_draft(
+            &store,
+            account_id,
+            folder.id,
+            "2:old2",
+            "Re: Again",
+            &["bob@example.com"],
+            &[],
+            Some("old body 2"),
+            BODY_STATE_FULL,
+            false,
+            None,
+            Vec::new(),
+        );
+        set_draft_reply_headers(
+            &store,
+            account_id,
+            old2.id,
+            "<orig2@example.com>",
+            &["<orig2@example.com>"],
+        );
+        let prepared2 = prepare_edit(
+            &store,
+            account_id,
+            "alice@example.com",
+            &old2.id.to_string(),
+            true,
+            &plain_draft_params(Some("Re: Again edited"), Some("new body 2")),
+        )
+        .expect("prepare partial");
+        let transport2 = configure_reply(vec![add_echo("2:old2", "10", 1)]);
+        let partial = execute_edit(&store, &transport2, &prepared2, &default_options())
+            .expect("partial edit returns Ok");
+        assert_eq!(partial.in_reply_to.as_deref(), Some("<orig2@example.com>"));
+        assert_eq!(partial.references, vec!["<orig2@example.com>".to_string()]);
+        assert!(partial.warning.is_some());
+    }
+
+    #[test]
+    fn send_rebuilds_mime_with_reply_headers_from_local_draft_row() {
+        let (_db, store, account_id, folder) = setup_drafts("send_reply_headers", Some("10"));
+        let draft = seed_draft(
+            &store,
+            account_id,
+            folder.id,
+            "2:old",
+            "Re: Hello",
+            &["bob@example.com"],
+            &[],
+            Some("draft body"),
+            BODY_STATE_FULL,
+            false,
+            None,
+            Vec::new(),
+        );
+        set_draft_reply_headers(
+            &store,
+            account_id,
+            draft.id,
+            "<orig@example.com>",
+            &["<r1@example.com>", "<orig@example.com>"],
+        );
+        let plan = prepare_send(
+            &store,
+            account_id,
+            "alice@example.com",
+            "1",
+            false,
+            Vec::new(),
+        )
+        .expect("prepare send");
+        assert_eq!(
+            plan.message.in_reply_to.as_deref(),
+            Some("<orig@example.com>")
+        );
+        assert_eq!(
+            plan.message.references_tokens(),
+            vec![
+                "<r1@example.com>".to_string(),
+                "<orig@example.com>".to_string()
+            ]
+        );
+        let transport = configure_reply(vec![
+            MockReply::Ok(fetch_body_response("draft body", 1, false, "1")),
+            MockReply::Ok(fetch_body_response("draft body", 2, false, "1")),
+            delete_echo("2:old", "11", 1),
+        ]);
+        let outcome = execute_send(
+            &store,
+            &transport,
+            &transport,
+            &SystemRunner,
+            &plan,
+            SignMode::Plain,
+            &SmimeConfig::default(),
+            None,
+            Utc::now(),
+            true,
+            &default_options(),
+        )
+        .expect("send draft");
+        assert_eq!(outcome.in_reply_to.as_deref(), Some("<orig@example.com>"));
+        assert_eq!(
+            outcome.references,
+            vec![
+                "<r1@example.com>".to_string(),
+                "<orig@example.com>".to_string()
+            ]
+        );
+        let sent = transport.sent_mail();
+        assert_eq!(sent.len(), 1);
+        let raw = &sent[0].0;
+        let headers = mime::parse_headers(raw);
+        let value = |name: &str| {
+            headers
+                .iter()
+                .find(|(header, _)| header.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("In-Reply-To"), Some("<orig@example.com>"));
+        assert_eq!(
+            value("References"),
+            Some("<r1@example.com> <orig@example.com>")
+        );
+        assert!(outcome.draft_deleted);
+    }
+
+    #[test]
+    fn ordinary_draft_keeps_old_wire_format_without_threading_headers_or_columns() {
+        let (_db, store, account_id, folder) = setup_drafts("ordinary_headers", Some("10"));
+        let params = new_params(
+            &["bob@example.com"],
+            &[],
+            "Plain",
+            "body",
+            false,
+            Vec::new(),
+        );
+        let prepared =
+            prepare_new(&store, account_id, "alice@example.com", &params).expect("prepare");
+        let mime = String::from_utf8(prepared.mime.clone()).unwrap();
+        assert!(!mime.contains("In-Reply-To"));
+        assert!(!mime.contains("References"));
+        let transport = configure_reply(vec![
+            add_echo("2:new", "10", 1),
+            MockReply::Ok(sync_readback_response("11", Vec::new())),
+        ]);
+        let outcome = execute_new(&store, &transport, &prepared, &default_options()).expect("new");
+        assert!(outcome.warning.is_none());
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:new")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.internet_message_id, None);
+        assert_eq!(stored.in_reply_to, None);
+        assert_eq!(stored.references_header, None);
+        assert_eq!(stored.reply_to_addr, None);
     }
 }

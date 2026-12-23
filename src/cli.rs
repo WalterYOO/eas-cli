@@ -320,57 +320,56 @@ pub enum Command {
     /// 收件人证书优先读本地缓存，缺失时查询 GAL（certs 命令可预热/查看）。
     /// Windows 未配置 --pfx / [smime] pfx_path 时，签名使用 CurrentUser\My 原生证书库身份
     /// （多张匹配可用 [smime] cert_thumbprint 指定），加密使用原生 CryptoAPI。
-    #[command(group(
-        clap::ArgGroup::new("body_source")
-            .required(true)
-            .args(["body", "body_file"])
-    ))]
     Send {
-        /// 收件人地址（可重复，或用逗号分隔多个）
-        #[arg(
-            long = "to",
-            value_name = "ADDR",
-            value_delimiter = ',',
-            allow_hyphen_values = true
-        )]
+        /// 收件人地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号；--reply-to 时可省略）
+        #[arg(long = "to", value_name = "ADDR", allow_hyphen_values = true)]
         to: Vec<String>,
 
-        /// 抄送地址（可重复，或用逗号分隔多个）
-        #[arg(
-            long = "cc",
-            value_name = "ADDR",
-            value_delimiter = ',',
-            allow_hyphen_values = true
-        )]
+        /// 抄送地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号）
+        #[arg(long = "cc", value_name = "ADDR", allow_hyphen_values = true)]
         cc: Vec<String>,
 
-        /// 密送地址（可重复，或用逗号分隔多个）；写入 MIME 的 Bcc 头供服务器路由，CLI 输出只显示数量不展示地址
-        #[arg(
-            long = "bcc",
-            value_name = "ADDR",
-            value_delimiter = ',',
-            allow_hyphen_values = true
-        )]
+        /// 密送地址（可重复；整串交给共享地址解析器）；写入 MIME 的 Bcc 头供服务器路由，CLI 输出只显示数量不展示地址
+        #[arg(long = "bcc", value_name = "ADDR", allow_hyphen_values = true)]
         bcc: Vec<String>,
 
-        /// 邮件主题
-        #[arg(long = "subject", value_name = "TEXT", allow_hyphen_values = true)]
-        subject: String,
+        /// 邮件主题（无 --reply-to 时必填）
+        #[arg(
+            long = "subject",
+            value_name = "TEXT",
+            required_unless_present = "reply_to",
+            allow_hyphen_values = true
+        )]
+        subject: Option<String>,
 
-        /// 正文文本（与 --body-file 二选一）
+        /// 回复原邮件（本地 message.id，正整数）；省略的字段按原邮件自动推导
+        #[arg(long = "reply-to", value_name = "LOCAL_ID", allow_hyphen_values = true)]
+        reply_to: Option<String>,
+
+        /// 回复全部（主地址 + 原 To/Cc；仅 --reply-to 时可用）
+        #[arg(long = "all", requires = "reply_to")]
+        all: bool,
+
+        /// 不引用原邮件正文（仅 --reply-to 时可用；此时必须显式提供 --body/--body-file）
+        #[arg(long = "no-quote", requires = "reply_to")]
+        no_quote: bool,
+
+        /// 正文文本（与 --body-file 二选一；无 --reply-to 时必填）
         #[arg(
             long = "body",
             value_name = "TEXT",
             conflicts_with = "body_file",
+            required_unless_present_any = ["body_file", "reply_to"],
             allow_hyphen_values = true
         )]
         body: Option<String>,
 
-        /// 从文件读取正文（UTF-8；`-` 表示标准输入；与 --body 二选一）
+        /// 从文件读取正文（UTF-8；`-` 表示标准输入；与 --body 二选一；无 --reply-to 时必填）
         #[arg(
             long = "body-file",
             value_name = "PATH",
             conflicts_with = "body",
+            required_unless_present_any = ["body", "reply_to"],
             allow_hyphen_values = true
         )]
         body_file: Option<PathBuf>,
@@ -400,6 +399,87 @@ pub enum Command {
         encrypt: bool,
 
         /// 覆盖 [smime] pfx_path 的 PKCS#12 身份文件路径（配置后始终用 openssl）
+        #[arg(long = "pfx", value_name = "PATH", allow_hyphen_values = true)]
+        pfx: Option<PathBuf>,
+
+        /// 从标准输入读取一行作为 PKCS#12 密码（不能与 --body-file - 同用）
+        #[arg(long = "pfx-pass-stdin")]
+        pfx_pass_stdin: bool,
+    },
+
+    /// 直接回复并发送邮件（不建草稿；线程头自动构建，支持 S/MIME）
+    ///
+    /// TARGET 规则同 read/mark；--no-quote 时必须显式提供 --body/--body-file；
+    /// 省略 --body/--body-file 时引用原邮件正文。不接受 --to/--cc/--subject，
+    /// 需要覆写时用 `send --reply-to <LOCAL_ID>`。--dry-run 不联网、不取密码、不 Fetch。
+    Reply {
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 序号所属文件夹（显示名或 server_id）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
+
+        /// 回复正文文本（与 --body-file 二选一；可省略以只引用原文）
+        #[arg(
+            long = "body",
+            value_name = "TEXT",
+            conflicts_with = "body_file",
+            allow_hyphen_values = true
+        )]
+        body: Option<String>,
+
+        /// 从文件读取正文（UTF-8；`-` 表示标准输入；与 --body 二选一）
+        #[arg(
+            long = "body-file",
+            value_name = "PATH",
+            conflicts_with = "body",
+            allow_hyphen_values = true
+        )]
+        body_file: Option<PathBuf>,
+
+        /// 回复正文按 text/html 发送（默认 text/plain）
+        #[arg(long = "html")]
+        html: bool,
+
+        /// 添加附件（可重复）
+        #[arg(long = "attach", value_name = "PATH", allow_hyphen_values = true)]
+        attach: Vec<PathBuf>,
+
+        /// 密送地址（可重复；整串交给共享地址解析器；输出只显示数量）
+        #[arg(long = "bcc", value_name = "ADDR", allow_hyphen_values = true)]
+        bcc: Vec<String>,
+
+        /// 回复全部（主地址 + 原 To/Cc，排除自身）
+        #[arg(long = "all")]
+        all: bool,
+
+        /// 不引用原邮件正文（此时必须显式提供 --body/--body-file）
+        #[arg(long = "no-quote")]
+        no_quote: bool,
+
+        /// 只构造并打印 MIME 头/摘要，不联网、不取密码、不读 pfx/证书、不 Fetch
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// 不要求服务器保存已发送副本
+        #[arg(long = "no-save-sent")]
+        no_save_sent: bool,
+
+        /// 对邮件做 S/MIME 签名
+        #[arg(long = "sign")]
+        sign: bool,
+
+        /// 对邮件做 S/MIME 加密
+        #[arg(long = "encrypt")]
+        encrypt: bool,
+
+        /// 覆盖 [smime] pfx_path 的 PKCS#12 身份文件路径
         #[arg(long = "pfx", value_name = "PATH", allow_hyphen_values = true)]
         pfx: Option<PathBuf>,
 
@@ -505,35 +585,36 @@ pub enum DraftAction {
     /// To/Cc/Subject/Body 均可省略；服务器允许无收件人/空主题/空正文。
     /// 不支持 --bcc（EAS Sync 不回传 Bcc）；需要密送请在 `draft send` 使用 --bcc。
     New {
-        /// 收件人地址（可重复，或用逗号分隔多个；省略表示无收件人）
-        #[arg(
-            long = "to",
-            value_name = "ADDR",
-            value_delimiter = ',',
-            allow_hyphen_values = true
-        )]
+        /// 收件人地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号；省略表示无收件人）
+        #[arg(long = "to", value_name = "ADDR", allow_hyphen_values = true)]
         to: Vec<String>,
 
-        /// 抄送地址（可重复，或用逗号分隔多个）
-        #[arg(
-            long = "cc",
-            value_name = "ADDR",
-            value_delimiter = ',',
-            allow_hyphen_values = true
-        )]
+        /// 抄送地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号）
+        #[arg(long = "cc", value_name = "ADDR", allow_hyphen_values = true)]
         cc: Vec<String>,
 
         /// 不支持：草稿不保留 Bcc（仅 `draft send --bcc` 本次发送生效）
         #[arg(
             long = "bcc",
             value_name = "ADDR",
-            value_delimiter = ',',
             hide = true,
             allow_hyphen_values = true
         )]
         bcc: Vec<String>,
 
-        /// 邮件主题（省略表示空主题）
+        /// 回复原邮件（本地 message.id，正整数）；省略的字段按原邮件自动推导
+        #[arg(long = "reply-to", value_name = "LOCAL_ID", allow_hyphen_values = true)]
+        reply_to: Option<String>,
+
+        /// 回复全部（主地址 + 原 To/Cc；仅 --reply-to 时可用）
+        #[arg(long = "all", requires = "reply_to")]
+        all: bool,
+
+        /// 不引用原邮件正文（仅 --reply-to 时可用；允许空正文）
+        #[arg(long = "no-quote", requires = "reply_to")]
+        no_quote: bool,
+
+        /// 邮件主题（省略表示空主题；--reply-to 时省略则自动推导）
         #[arg(long = "subject", value_name = "TEXT", allow_hyphen_values = true)]
         subject: Option<String>,
 
@@ -574,29 +655,18 @@ pub enum DraftAction {
         #[arg(value_name = "TARGET", allow_negative_numbers = true)]
         target: String,
 
-        /// 收件人地址（可重复/逗号分隔；省略不变，空字符串清空）
-        #[arg(
-            long = "to",
-            value_name = "ADDR",
-            value_delimiter = ',',
-            allow_hyphen_values = true
-        )]
+        /// 收件人地址（可重复；整串交给共享地址解析器；省略不变，空字符串清空）
+        #[arg(long = "to", value_name = "ADDR", allow_hyphen_values = true)]
         to: Option<Vec<String>>,
 
-        /// 抄送地址（可重复/逗号分隔；省略不变，空字符串清空）
-        #[arg(
-            long = "cc",
-            value_name = "ADDR",
-            value_delimiter = ',',
-            allow_hyphen_values = true
-        )]
+        /// 抄送地址（可重复；整串交给共享地址解析器；省略不变，空字符串清空）
+        #[arg(long = "cc", value_name = "ADDR", allow_hyphen_values = true)]
         cc: Option<Vec<String>>,
 
         /// 不支持：草稿不保留 Bcc（仅 `draft send --bcc` 本次发送生效）
         #[arg(
             long = "bcc",
             value_name = "ADDR",
-            value_delimiter = ',',
             hide = true,
             allow_hyphen_values = true
         )]
@@ -659,13 +729,8 @@ pub enum DraftAction {
         #[arg(value_name = "TARGET", allow_negative_numbers = true)]
         target: String,
 
-        /// 密送地址（可重复，或用逗号分隔多个）；仅本次发送生效，输出只显示数量
-        #[arg(
-            long = "bcc",
-            value_name = "ADDR",
-            value_delimiter = ',',
-            allow_hyphen_values = true
-        )]
+        /// 密送地址（可重复；整串交给共享地址解析器）；仅本次发送生效，输出只显示数量
+        #[arg(long = "bcc", value_name = "ADDR", allow_hyphen_values = true)]
         bcc: Vec<String>,
 
         /// 对邮件做 S/MIME 签名
@@ -1284,7 +1349,10 @@ mod tests {
                 to: vec!["bob@example.com".to_string()],
                 cc: Vec::new(),
                 bcc: Vec::new(),
-                subject: "hello".to_string(),
+                subject: Some("hello".to_string()),
+                reply_to: None,
+                all: false,
+                no_quote: false,
                 body: Some("body text".to_string()),
                 body_file: None,
                 html: false,
@@ -1329,13 +1397,15 @@ mod tests {
             cli.command,
             Command::Send {
                 to: vec![
-                    "a@example.com".to_string(),
-                    "b@example.com".to_string(),
+                    "a@example.com,b@example.com".to_string(),
                     "c@example.com".to_string(),
                 ],
-                cc: vec!["d@example.com".to_string(), "e@example.com".to_string()],
+                cc: vec!["d@example.com,e@example.com".to_string()],
                 bcc: vec!["f@example.com".to_string()],
-                subject: "测试".to_string(),
+                subject: Some("测试".to_string()),
+                reply_to: None,
+                all: false,
+                no_quote: false,
                 body: None,
                 body_file: Some(PathBuf::from("body.txt")),
                 html: true,
@@ -1426,7 +1496,10 @@ mod tests {
                 to: vec!["bob@example.com".to_string()],
                 cc: Vec::new(),
                 bcc: Vec::new(),
-                subject: "s".to_string(),
+                subject: Some("s".to_string()),
+                reply_to: None,
+                all: false,
+                no_quote: false,
                 body: Some("b".to_string()),
                 body_file: None,
                 html: false,
@@ -1847,7 +1920,7 @@ mod tests {
                 assert_eq!(to, vec!["-odd@example.com".to_string()]);
                 assert_eq!(cc, vec!["--cc@example.com".to_string()]);
                 assert_eq!(bcc, vec!["--hidden@example.com".to_string()]);
-                assert_eq!(subject, "--subject text");
+                assert_eq!(subject.as_deref(), Some("--subject text"));
                 assert_eq!(body.as_deref(), Some("---body starts with dashes"));
                 assert_eq!(attach, vec![PathBuf::from("-note.txt")]);
                 assert_eq!(pfx, Some(PathBuf::from("-identity.p12")));

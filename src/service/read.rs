@@ -1444,6 +1444,10 @@ mod tests {
             has_attachments: false,
             smime: None,
             attachments: vec![],
+            internet_message_id: None,
+            in_reply_to: None,
+            references_header: None,
+            reply_to_addr: None,
         };
         assert!(smime_hint(&message).is_none());
 

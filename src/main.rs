@@ -1,5 +1,6 @@
 //! `eas-cli` 入口（DESIGN.md §6）：解析 CLI，分发子命令，统一错误输出与退出码。
 
+mod address;
 mod cli;
 mod config;
 mod eas;
@@ -28,7 +29,7 @@ use crate::config::AccountConfig;
 use crate::eas::folder_sync;
 use crate::eas::models::Folder;
 use crate::eas::ping;
-use crate::eas::transport::{CommandTransport, Transport, TransportConfig};
+use crate::eas::transport::{CommandTransport, RawMailTransport, Transport, TransportConfig};
 use crate::error::{Error, Result};
 use crate::service::attachments as attachments_service;
 use crate::service::certs as certs_service;
@@ -36,6 +37,7 @@ use crate::service::draft as draft_service;
 use crate::service::eml as eml_service;
 use crate::service::mutate as mutate_service;
 use crate::service::read as read_service;
+use crate::service::reply as reply_service;
 use crate::service::send as send_service;
 use crate::service::smime as smime_service;
 use crate::service::sync as sync_service;
@@ -192,6 +194,9 @@ fn run(cli: Cli) -> Result<()> {
             cc,
             bcc,
             subject,
+            reply_to,
+            all,
+            no_quote,
             body,
             body_file,
             html,
@@ -209,10 +214,52 @@ fn run(cli: Cli) -> Result<()> {
                 cc,
                 bcc,
                 subject,
+                reply_to,
+                all,
+                no_quote,
                 body,
                 body_file,
                 html,
                 attach,
+                dry_run,
+                no_save_sent,
+                sign,
+                encrypt,
+                pfx,
+                pfx_pass_stdin,
+            },
+            cli.json,
+        ),
+        Command::Reply {
+            target,
+            by_id,
+            folder,
+            body,
+            body_file,
+            html,
+            attach,
+            bcc,
+            all,
+            no_quote,
+            dry_run,
+            no_save_sent,
+            sign,
+            encrypt,
+            pfx,
+            pfx_pass_stdin,
+        } => run_reply(
+            &config_path,
+            ReplyInput {
+                target,
+                by_id,
+                folder,
+                body,
+                body_file,
+                html,
+                attach,
+                bcc,
+                all,
+                no_quote,
                 dry_run,
                 no_save_sent,
                 sign,
@@ -1586,7 +1633,10 @@ struct SendInput {
     to: Vec<String>,
     cc: Vec<String>,
     bcc: Vec<String>,
-    subject: String,
+    subject: Option<String>,
+    reply_to: Option<String>,
+    all: bool,
+    no_quote: bool,
     body: Option<String>,
     body_file: Option<PathBuf>,
     html: bool,
@@ -1597,6 +1647,222 @@ struct SendInput {
     encrypt: bool,
     pfx: Option<PathBuf>,
     pfx_pass_stdin: bool,
+}
+
+/// `reply` 子命令参数集合。
+#[derive(Debug, Default)]
+struct ReplyInput {
+    target: String,
+    by_id: bool,
+    folder: Option<String>,
+    body: Option<String>,
+    body_file: Option<PathBuf>,
+    html: bool,
+    attach: Vec<PathBuf>,
+    bcc: Vec<String>,
+    all: bool,
+    no_quote: bool,
+    dry_run: bool,
+    no_save_sent: bool,
+    sign: bool,
+    encrypt: bool,
+    pfx: Option<PathBuf>,
+    pfx_pass_stdin: bool,
+}
+
+/// 回复相关输出字段（固定 7 个；仅回复命令 / --reply-to / reply-origin 草稿输出）。
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+struct ReplyOutputFields {
+    reply_to_id: Option<i64>,
+    original_server_id: Option<String>,
+    original_message_id: Option<String>,
+    in_reply_to: Option<String>,
+    references: Vec<String>,
+    threading_unavailable: bool,
+    warnings: Vec<String>,
+}
+
+impl ReplyOutputFields {
+    fn from_context(ctx: &reply_service::ReplyContext, warnings: Vec<String>) -> Self {
+        Self {
+            reply_to_id: Some(ctx.reply_to_id),
+            original_server_id: Some(ctx.original_server_id.clone()),
+            original_message_id: ctx.original_message_id.clone(),
+            in_reply_to: ctx.in_reply_to.clone(),
+            references: ctx.references.clone(),
+            threading_unavailable: ctx.threading_unavailable,
+            warnings,
+        }
+    }
+
+    fn from_draft(
+        in_reply_to: Option<&str>,
+        references: &[String],
+        warning: Option<&str>,
+    ) -> Option<Self> {
+        if in_reply_to.is_none() && references.is_empty() {
+            return None;
+        }
+        Some(Self {
+            reply_to_id: None,
+            original_server_id: None,
+            original_message_id: None,
+            in_reply_to: in_reply_to.map(str::to_string),
+            references: references.to_vec(),
+            threading_unavailable: false,
+            warnings: warning
+                .map(|value| vec![value.to_string()])
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// dry-run 下禁止任何网络/凭据访问的占位 transport。
+struct NeverTransport;
+
+impl CommandTransport for NeverTransport {
+    fn post(&self, _cmd: &str, _body: &[u8], _idempotent: bool) -> Result<Vec<u8>> {
+        Err(Error::Config(
+            "internal error: network transport must not be used in dry-run".to_string(),
+        ))
+    }
+}
+
+impl RawMailTransport for NeverTransport {
+    fn send_mail(&self, _raw_mime: &[u8], _save_in_sent_items: bool) -> Result<()> {
+        Err(Error::Config(
+            "internal error: network transport must not be used in dry-run".to_string(),
+        ))
+    }
+}
+
+/// 首次实际使用网络时才解析 Keychain 凭据并创建 [`Transport`] 的懒加载包装。
+///
+/// 用于 `reply` / `send --reply-to` / `draft new --reply-to`：本地校验（显式地址、
+/// 收件人、附件、MIME）失败时不会触碰凭据库；dry-run 使用 [`NeverTransport`]。
+struct LazyTransport<'a> {
+    account: &'a AccountConfig,
+    transport: std::cell::RefCell<Option<Transport>>,
+}
+
+impl<'a> LazyTransport<'a> {
+    fn new(account: &'a AccountConfig) -> Self {
+        Self {
+            account,
+            transport: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&Transport) -> Result<R>) -> Result<R> {
+        if self.transport.borrow().is_none() {
+            let (_source, password) = keychain::resolve_password(&self.account.email)?;
+            let transport = Transport::new(TransportConfig::from_account(self.account, &password));
+            *self.transport.borrow_mut() = Some(transport);
+        }
+        let borrow = self.transport.borrow();
+        let transport = borrow.as_ref().expect("transport initialized above");
+        f(transport)
+    }
+}
+
+impl CommandTransport for LazyTransport<'_> {
+    fn post(&self, cmd: &str, body: &[u8], idempotent: bool) -> Result<Vec<u8>> {
+        self.with(|transport| Transport::post(transport, cmd, body, idempotent))
+    }
+
+    fn post_without_response_snippet(
+        &self,
+        cmd: &str,
+        body: &[u8],
+        idempotent: bool,
+    ) -> Result<Vec<u8>> {
+        self.with(|transport| {
+            Transport::post_without_response_snippet(transport, cmd, body, idempotent)
+        })
+    }
+
+    fn post_limited(
+        &self,
+        cmd: &str,
+        body: &[u8],
+        idempotent: bool,
+        max_response_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.with(|transport| {
+            Transport::post_limited(transport, cmd, body, idempotent, max_response_bytes)
+        })
+    }
+}
+
+impl RawMailTransport for LazyTransport<'_> {
+    fn send_mail(&self, raw_mime: &[u8], save_in_sent_items: bool) -> Result<()> {
+        self.with(|transport| Transport::send_mail(transport, raw_mime, save_in_sent_items))
+    }
+}
+
+fn validate_send_pfx_flags(
+    dry_run: bool,
+    pfx_pass_stdin: bool,
+    uses_pfx_identity: bool,
+) -> Result<()> {
+    if pfx_pass_stdin {
+        if dry_run {
+            return Err(Error::Config(
+                "--pfx-pass-stdin cannot be used with --dry-run (dry-run does not read PKCS#12 passwords)".to_string(),
+            ));
+        }
+        if !uses_pfx_identity {
+            return Err(Error::Config(
+                "--pfx-pass-stdin requires S/MIME signing or encryption with a PKCS#12 identity (--pfx or [smime] pfx_path)".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_prepared_with_mode(
+    store: Option<&Store>,
+    mode: SignMode,
+    smime_config: &crate::config::SmimeConfig,
+    pfx_pass_override: Option<&str>,
+    dry_run: bool,
+    no_save_sent: bool,
+    params: &send_service::SendParams,
+    command_transport: &dyn CommandTransport,
+    raw_transport: &dyn RawMailTransport,
+) -> Result<SendOutput> {
+    if dry_run {
+        let prepared = if mode == SignMode::Plain {
+            send_service::dry_run(params)?
+        } else {
+            send_service::dry_run_secure(params, mode)?
+        };
+        return Ok(send_output_from_prepared(&prepared, false, true, mode));
+    }
+    if mode == SignMode::Plain {
+        let prepared = send_service::send_message(raw_transport, params, !no_save_sent)?;
+        Ok(send_output_from_prepared(&prepared, true, false, mode))
+    } else {
+        let store = store.ok_or_else(|| {
+            Error::Config("internal error: S/MIME send requires local store".to_string())
+        })?;
+        let runner = SystemRunner;
+        let now = chrono::Utc::now();
+        let prepared = send_service::send_secure_message(
+            command_transport,
+            raw_transport,
+            store,
+            &runner,
+            params,
+            mode,
+            smime_config,
+            pfx_pass_override,
+            now,
+            !no_save_sent,
+        )?;
+        Ok(send_output_from_prepared(&prepared, true, false, mode))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1620,10 +1886,18 @@ struct SendOutput {
     headers: Option<Vec<MimeHeader>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mime_bytes: Option<usize>,
+    #[serde(flatten)]
+    reply: Option<ReplyOutputFields>,
 }
 
 fn run_send(config_path: &Path, input: SendInput, json: bool) -> Result<()> {
     let text = execute_send(config_path, &input, json)?;
+    print!("{text}");
+    Ok(())
+}
+
+fn run_reply(config_path: &Path, input: ReplyInput, json: bool) -> Result<()> {
+    let text = execute_reply(config_path, &input, json)?;
     print!("{text}");
     Ok(())
 }
@@ -1644,25 +1918,130 @@ fn read_pfx_pass_stdin() -> Result<String> {
 ///   不查证书、不读 pfx；S/MIME 模式打印计划模式与外层头摘要（Bcc 仅数量）；
 /// - 否则解析凭据、创建 [`Transport`] 并通过 `SendMail` 发送（不自动重试）；
 ///   S/MIME 模式按 [`send_service::send_secure_message`] 查证书/签名/加密后发送。
-fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<String> {
-    let config = config::load(config_path)?;
-    let account = config.require_account()?;
+struct ReplySendRequest<'a> {
+    store: &'a Store,
+    account: &'a AccountConfig,
+    local_id: i64,
+    message: &'a StoredMessage,
+    dry_run: bool,
+    no_save_sent: bool,
+    mode: SignMode,
+    smime_config: &'a crate::config::SmimeConfig,
+    pfx_pass_stdin: bool,
+    html: bool,
+    attach: &'a [PathBuf],
+    all: bool,
+    no_quote: bool,
+    user_body: Option<String>,
+    subject_override: Option<String>,
+    to_override: Option<Vec<String>>,
+    cc_override: Option<Vec<String>>,
+    bcc: Vec<String>,
+}
+
+fn reply_send_request(req: &ReplySendRequest<'_>, json: bool) -> Result<String> {
+    let lazy = if req.dry_run {
+        None
+    } else {
+        Some(LazyTransport::new(req.account))
+    };
+    let never = NeverTransport;
+    let command: &dyn CommandTransport = match &lazy {
+        Some(transport) => transport,
+        None => &never,
+    };
+    let raw: &dyn RawMailTransport = match &lazy {
+        Some(transport) => transport,
+        None => &never,
+    };
+
+    let ctx =
+        reply_service::build_context(req.store, command, req.local_id, req.message, req.dry_run)?;
+    let recipients = reply_service::derive_recipients(
+        &ctx,
+        &req.account.email,
+        req.all,
+        req.to_override.clone(),
+        req.cc_override.clone(),
+        false,
+    )?;
+    let quote = reply_service::fetch_quote_body(req.store, command, &ctx, req.dry_run)?;
+    let composed = reply_service::compose_reply_body(
+        req.user_body.as_deref(),
+        quote.body.as_deref(),
+        req.html,
+        req.no_quote,
+        ctx.original_received_at.as_deref(),
+        ctx.resolved_from.as_deref(),
+    );
+    if composed.is_empty() {
+        return Err(Error::InvalidInput(
+            "message body is empty; provide --body/--body-file or allow quoting the original"
+                .to_string(),
+        ));
+    }
+    let subject = req
+        .subject_override
+        .clone()
+        .unwrap_or_else(|| reply_service::reply_subject(ctx.original_subject.as_deref()));
+    let warnings = reply_service::combine_warnings(&[
+        ctx.warnings.clone(),
+        recipients.warnings.clone(),
+        quote.warnings.clone(),
+    ]);
+    let params = send_service::SendParams {
+        from: req.account.email.clone(),
+        to: recipients.to,
+        cc: recipients.cc,
+        bcc: req.bcc.clone(),
+        subject,
+        body: composed,
+        html: req.html,
+        attachments: req.attach.to_vec(),
+        in_reply_to: ctx.in_reply_to.clone(),
+        references: ctx.references.clone(),
+    };
+    let pfx_pass = if req.pfx_pass_stdin {
+        Some(read_pfx_pass_stdin()?)
+    } else {
+        None
+    };
+    let mut output = send_prepared_with_mode(
+        Some(req.store),
+        req.mode,
+        req.smime_config,
+        pfx_pass.as_deref(),
+        req.dry_run,
+        req.no_save_sent,
+        &params,
+        command,
+        raw,
+    )?;
+    output.reply = Some(ReplyOutputFields::from_context(&ctx, warnings));
+    render_send_output(&output, json)
+}
+
+fn validate_no_quote_body(no_quote: bool, user_body: Option<&str>) -> Result<()> {
+    if no_quote && user_body.is_none_or(|text| text.trim().is_empty()) {
+        return Err(Error::InvalidInput(
+            "--no-quote requires a non-empty --body or --body-file".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn execute_reply(config_path: &Path, input: &ReplyInput, json: bool) -> Result<String> {
+    validate_target_input(&input.target, input.by_id)?;
     if input.pfx_pass_stdin && input.body_file.as_deref() == Some(Path::new("-")) {
         return Err(Error::InvalidInput(
             "--pfx-pass-stdin cannot be combined with --body-file - (both read stdin)".to_string(),
         ));
     }
-    let body_text = resolve_body_text(input.body.as_deref(), input.body_file.as_deref())?;
-    let params = send_service::SendParams {
-        from: account.email.clone(),
-        to: split_addresses(&input.to),
-        cc: split_addresses(&input.cc),
-        bcc: split_addresses(&input.bcc),
-        subject: input.subject.clone(),
-        body: body_text,
-        html: input.html,
-        attachments: input.attach.clone(),
-    };
+    let bcc = reply_service::parse_explicit_addresses("--bcc", &input.bcc)?;
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let user_body = resolve_optional_body_text(input.body.as_deref(), input.body_file.as_deref())?;
+    validate_no_quote_body(input.no_quote, user_body.as_deref())?;
     let mode = send_service::resolve_send_mode(input.sign, input.encrypt, &config.smime);
     let mut smime_config = config.smime.clone();
     if let Some(pfx) = &input.pfx {
@@ -1670,33 +2049,136 @@ fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<Str
     }
     let uses_pfx_identity =
         (mode.needs_sign() || mode.needs_encrypt()) && smime_config.pfx_path.is_some();
-    if input.pfx_pass_stdin {
-        if input.dry_run {
-            return Err(Error::Config(
-                "--pfx-pass-stdin cannot be used with --dry-run (dry-run does not read PKCS#12 passwords)".to_string(),
-            ));
-        }
-        if !uses_pfx_identity {
-            return Err(Error::Config(
-                "--pfx-pass-stdin requires S/MIME signing or encryption with a PKCS#12 identity (--pfx or [smime] pfx_path)".to_string(),
-            ));
-        }
+    validate_send_pfx_flags(input.dry_run, input.pfx_pass_stdin, uses_pfx_identity)?;
+
+    let store = open_store()?;
+    let local = local_account(&store, account)?;
+    let resolved = resolve_cli_target(
+        &store,
+        account,
+        input.folder.as_deref(),
+        &input.target,
+        input.by_id,
+    )?;
+    reply_service::reject_draft_origin(&store, &resolved.message)?;
+    let request = ReplySendRequest {
+        store: &store,
+        account,
+        local_id: local.id,
+        message: &resolved.message,
+        dry_run: input.dry_run,
+        no_save_sent: input.no_save_sent,
+        mode,
+        smime_config: &smime_config,
+        pfx_pass_stdin: input.pfx_pass_stdin,
+        html: input.html,
+        attach: &input.attach,
+        all: input.all,
+        no_quote: input.no_quote,
+        user_body,
+        subject_override: None,
+        to_override: None,
+        cc_override: None,
+        bcc,
+    };
+    reply_send_request(&request, json)
+}
+
+fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<String> {
+    if input.pfx_pass_stdin && input.body_file.as_deref() == Some(Path::new("-")) {
+        return Err(Error::InvalidInput(
+            "--pfx-pass-stdin cannot be combined with --body-file - (both read stdin)".to_string(),
+        ));
+    }
+    let to_override = reply_service::parse_explicit_override("--to", &input.to)?;
+    let cc_override = reply_service::parse_explicit_override("--cc", &input.cc)?;
+    let bcc = reply_service::parse_explicit_addresses("--bcc", &input.bcc)?;
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let mode = send_service::resolve_send_mode(input.sign, input.encrypt, &config.smime);
+    let mut smime_config = config.smime.clone();
+    if let Some(pfx) = &input.pfx {
+        smime_config.pfx_path = Some(pfx.clone());
+    }
+    let uses_pfx_identity =
+        (mode.needs_sign() || mode.needs_encrypt()) && smime_config.pfx_path.is_some();
+    validate_send_pfx_flags(input.dry_run, input.pfx_pass_stdin, uses_pfx_identity)?;
+
+    if let Some(reply_to) = &input.reply_to {
+        let user_body =
+            resolve_optional_body_text(input.body.as_deref(), input.body_file.as_deref())?;
+        validate_no_quote_body(input.no_quote, user_body.as_deref())?;
+        let store = open_store()?;
+        let local = local_account(&store, account)?;
+        let message = reply_service::resolve_local_message_for_reply(&store, local.id, reply_to)?;
+        let request = ReplySendRequest {
+            store: &store,
+            account,
+            local_id: local.id,
+            message: &message,
+            dry_run: input.dry_run,
+            no_save_sent: input.no_save_sent,
+            mode,
+            smime_config: &smime_config,
+            pfx_pass_stdin: input.pfx_pass_stdin,
+            html: input.html,
+            attach: &input.attach,
+            all: input.all,
+            no_quote: input.no_quote,
+            user_body,
+            subject_override: input.subject.clone(),
+            to_override,
+            cc_override,
+            bcc,
+        };
+        return reply_send_request(&request, json);
     }
 
+    let subject = input.subject.clone().ok_or_else(|| {
+        Error::InvalidInput("send requires --subject (or --reply-to)".to_string())
+    })?;
+    let body_text = resolve_body_text(input.body.as_deref(), input.body_file.as_deref())?;
+    let params = send_service::SendParams {
+        from: account.email.clone(),
+        to: to_override.unwrap_or_default(),
+        cc: cc_override.unwrap_or_default(),
+        bcc,
+        subject,
+        body: body_text,
+        html: input.html,
+        attachments: input.attach.clone(),
+        in_reply_to: None,
+        references: Vec::new(),
+    };
     let output = if input.dry_run {
-        let prepared = if mode == SignMode::Plain {
-            send_service::dry_run(&params)?
-        } else {
-            send_service::dry_run_secure(&params, mode)?
-        };
-        send_output_from_prepared(&prepared, false, true, mode)
+        let never = NeverTransport;
+        send_prepared_with_mode(
+            None,
+            mode,
+            &smime_config,
+            None,
+            true,
+            input.no_save_sent,
+            &params,
+            &never,
+            &never,
+        )?
     } else if mode == SignMode::Plain {
         let (_source, password) = keychain::resolve_password(&account.email)?;
         let transport = Transport::new(TransportConfig::from_account(account, &password));
-        let prepared = send_service::send_message(&transport, &params, !input.no_save_sent)?;
-        send_output_from_prepared(&prepared, true, false, mode)
+        send_prepared_with_mode(
+            None,
+            mode,
+            &smime_config,
+            None,
+            false,
+            input.no_save_sent,
+            &params,
+            &transport,
+            &transport,
+        )?
     } else {
-        let pfx_password = if input.pfx_pass_stdin {
+        let pfx_pass = if input.pfx_pass_stdin {
             Some(read_pfx_pass_stdin()?)
         } else {
             None
@@ -1704,21 +2186,17 @@ fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<Str
         let (_source, password) = keychain::resolve_password(&account.email)?;
         let transport = Transport::new(TransportConfig::from_account(account, &password));
         let store = open_store()?;
-        let runner = SystemRunner;
-        let now = chrono::Utc::now();
-        let prepared = send_service::send_secure_message(
-            &transport,
-            &transport,
-            &store,
-            &runner,
-            &params,
+        send_prepared_with_mode(
+            Some(&store),
             mode,
             &smime_config,
-            pfx_password.as_deref(),
-            now,
-            !input.no_save_sent,
-        )?;
-        send_output_from_prepared(&prepared, true, false, mode)
+            pfx_pass.as_deref(),
+            false,
+            input.no_save_sent,
+            &params,
+            &transport,
+            &transport,
+        )?
     };
     render_send_output(&output, json)
 }
@@ -1782,6 +2260,19 @@ fn send_output_from_prepared(
         } else {
             None
         },
+        reply: None,
+    }
+}
+
+fn append_reply_human(out: &mut String, reply: &ReplyOutputFields, existing_warning: Option<&str>) {
+    if reply.threading_unavailable {
+        out.push_str("threading unavailable: true\n");
+    }
+    for warning in &reply.warnings {
+        if existing_warning == Some(warning.as_str()) {
+            continue;
+        }
+        out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
     }
 }
 
@@ -1813,6 +2304,9 @@ fn format_send_output(output: &SendOutput) -> String {
     } else {
         let total = output.to.len() + output.cc.len() + output.bcc_count;
         out.push_str(&format!("sent: 1 message (to {total} recipients)\n"));
+    }
+    if let Some(reply) = &output.reply {
+        append_reply_human(&mut out, reply, None);
     }
     out
 }
@@ -2912,6 +3406,9 @@ struct DraftNewInput {
     to: Vec<String>,
     cc: Vec<String>,
     bcc: Vec<String>,
+    reply_to: Option<String>,
+    all: bool,
+    no_quote: bool,
     subject: Option<String>,
     body: Option<String>,
     body_file: Option<PathBuf>,
@@ -2988,6 +3485,8 @@ struct DraftNewOutput {
     sync_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
+    #[serde(flatten)]
+    reply: Option<ReplyOutputFields>,
 }
 
 impl DraftNewOutput {
@@ -3003,6 +3502,7 @@ impl DraftNewOutput {
             attachments: DraftAttachmentOutput::from_infos(&outcome.attachments),
             sync_key: outcome.sync_key.clone(),
             warning: outcome.warning.clone(),
+            reply: None,
         }
     }
 }
@@ -3023,6 +3523,8 @@ struct DraftEditOutput {
     sync_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
+    #[serde(flatten)]
+    reply: Option<ReplyOutputFields>,
 }
 
 impl DraftEditOutput {
@@ -3040,6 +3542,11 @@ impl DraftEditOutput {
             attachments: DraftAttachmentOutput::from_infos(&outcome.attachments),
             sync_key: outcome.sync_key.clone(),
             warning: outcome.warning.clone(),
+            reply: ReplyOutputFields::from_draft(
+                outcome.in_reply_to.as_deref(),
+                &outcome.references,
+                outcome.warning.as_deref(),
+            ),
         }
     }
 }
@@ -3100,6 +3607,8 @@ struct DraftSendOutput {
     sync_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
+    #[serde(flatten)]
+    reply: Option<ReplyOutputFields>,
 }
 
 fn draft_mode_label(mode: SignMode) -> Option<String> {
@@ -3131,6 +3640,11 @@ impl DraftSendOutput {
             mode: draft_mode_label(mode),
             sync_key: None,
             warning: None,
+            reply: ReplyOutputFields::from_draft(
+                plan.message.in_reply_to.as_deref(),
+                &plan.message.references_tokens(),
+                None,
+            ),
         }
     }
 
@@ -3154,6 +3668,11 @@ impl DraftSendOutput {
             mode: outcome.mode.clone(),
             sync_key: outcome.sync_key.clone(),
             warning: outcome.warning.clone(),
+            reply: ReplyOutputFields::from_draft(
+                outcome.in_reply_to.as_deref(),
+                &outcome.references,
+                outcome.warning.as_deref(),
+            ),
         }
     }
 }
@@ -3198,6 +3717,9 @@ fn format_draft_new_output(output: &DraftNewOutput) -> String {
     if let Some(warning) = &output.warning {
         out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
     }
+    if let Some(reply) = &output.reply {
+        append_reply_human(&mut out, reply, output.warning.as_deref());
+    }
     out
 }
 
@@ -3224,6 +3746,9 @@ fn format_draft_edit_output(output: &DraftEditOutput) -> String {
     out.push_str(&format_attachments_line(&output.attachments));
     if let Some(warning) = &output.warning {
         out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
+    }
+    if let Some(reply) = &output.reply {
+        append_reply_human(&mut out, reply, output.warning.as_deref());
     }
     out
 }
@@ -3298,6 +3823,9 @@ fn format_draft_send_output(output: &DraftSendOutput) -> String {
     if let Some(warning) = &output.warning {
         out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
     }
+    if let Some(reply) = &output.reply {
+        append_reply_human(&mut out, reply, output.warning.as_deref());
+    }
     out
 }
 
@@ -3341,6 +3869,9 @@ fn run_draft_action(config_path: &Path, action: DraftAction, json: bool) -> Resu
             to,
             cc,
             bcc,
+            reply_to,
+            all,
+            no_quote,
             subject,
             body,
             body_file,
@@ -3352,6 +3883,9 @@ fn run_draft_action(config_path: &Path, action: DraftAction, json: bool) -> Resu
                 to,
                 cc,
                 bcc,
+                reply_to,
+                all,
+                no_quote,
                 subject,
                 body,
                 body_file,
@@ -3440,33 +3974,91 @@ fn execute_draft_new(config_path: &Path, input: &DraftNewInput, json: bool) -> R
         && input.body.is_none()
         && input.body_file.is_none()
         && input.attach.is_empty()
+        && input.reply_to.is_none()
     {
         return Err(Error::InvalidInput(
-            "draft new requires at least one field (--to/--cc/--subject/--body/--body-file/--attach)"
+            "draft new requires at least one field (--to/--cc/--subject/--body/--body-file/--attach/--reply-to)"
                 .to_string(),
         ));
     }
+    let to_override = reply_service::parse_explicit_override("--to", &input.to)?;
+    let cc_override = reply_service::parse_explicit_override("--cc", &input.cc)?;
     let config = config::load(config_path)?;
     let account = config.require_account()?;
-    let body = resolve_optional_body_text(input.body.as_deref(), input.body_file.as_deref())?
-        .unwrap_or_default();
-    let params = draft_service::DraftNewParams {
-        to: split_addresses(&input.to),
-        cc: split_addresses(&input.cc),
-        subject: input.subject.clone().unwrap_or_default(),
-        body,
-        html: input.html,
-        attachments: input.attach.clone(),
-    };
+    let user_body = resolve_optional_body_text(input.body.as_deref(), input.body_file.as_deref())?;
     let store = open_store()?;
     let local = local_account(&store, account)?;
-    // 本地校验/附件读取/MIME 构造在取密码前完成。
-    let prepared = draft_service::prepare_new(&store, local.id, &account.email, &params)?;
-    let (_source, password) = keychain::resolve_password(&account.email)?;
-    let transport = Transport::new(TransportConfig::from_account(account, &password));
     let sync_options = sync_service::SyncOptions::from_sync_config(&config.sync);
-    let outcome = draft_service::execute_new(&store, &transport, &prepared, &sync_options)?;
-    let output = DraftNewOutput::from_outcome(&outcome);
+
+    let output = if let Some(reply_to) = &input.reply_to {
+        let message = reply_service::resolve_local_message_for_reply(&store, local.id, reply_to)?;
+        let lazy = LazyTransport::new(account);
+        let ctx = reply_service::build_context(&store, &lazy, local.id, &message, false)?;
+        let recipients = reply_service::derive_recipients(
+            &ctx,
+            &account.email,
+            input.all,
+            to_override,
+            cc_override,
+            true,
+        )?;
+        let quote = reply_service::fetch_quote_body(&store, &lazy, &ctx, false)?;
+        let body = reply_service::compose_reply_body(
+            user_body.as_deref(),
+            quote.body.as_deref(),
+            input.html,
+            input.no_quote,
+            ctx.original_received_at.as_deref(),
+            ctx.resolved_from.as_deref(),
+        );
+        let subject = input
+            .subject
+            .clone()
+            .unwrap_or_else(|| reply_service::reply_subject(ctx.original_subject.as_deref()));
+        let warnings_before_outcome = reply_service::combine_warnings(&[
+            ctx.warnings.clone(),
+            recipients.warnings.clone(),
+            quote.warnings.clone(),
+        ]);
+        let params = draft_service::DraftNewParams {
+            to: recipients.to,
+            cc: recipients.cc,
+            subject,
+            body,
+            html: input.html,
+            attachments: input.attach.clone(),
+            in_reply_to: ctx.in_reply_to.clone(),
+            references: ctx.references.clone(),
+        };
+        // 本地校验/附件读取/MIME 构造在首次联网/取密码前完成。
+        let prepared = draft_service::prepare_new(&store, local.id, &account.email, &params)?;
+        let outcome = draft_service::execute_new(&store, &lazy, &prepared, &sync_options)?;
+        let mut output = DraftNewOutput::from_outcome(&outcome);
+        let mut warnings = warnings_before_outcome;
+        if let Some(warning) = &outcome.warning {
+            warnings.push(warning.clone());
+        }
+        let warnings = reply_service::merge_warnings(warnings.iter().map(String::as_str));
+        output.reply = Some(ReplyOutputFields::from_context(&ctx, warnings));
+        output
+    } else {
+        let params = draft_service::DraftNewParams {
+            to: to_override.unwrap_or_default(),
+            cc: cc_override.unwrap_or_default(),
+            subject: input.subject.clone().unwrap_or_default(),
+            body: user_body.unwrap_or_default(),
+            html: input.html,
+            attachments: input.attach.clone(),
+            in_reply_to: None,
+            references: Vec::new(),
+        };
+        // 本地校验/附件读取/MIME 构造在取密码前完成。
+        let prepared = draft_service::prepare_new(&store, local.id, &account.email, &params)?;
+        let (_source, password) = keychain::resolve_password(&account.email)?;
+        let transport = Transport::new(TransportConfig::from_account(account, &password));
+        let outcome = draft_service::execute_new(&store, &transport, &prepared, &sync_options)?;
+        DraftNewOutput::from_outcome(&outcome)
+    };
     if json {
         Ok(format!("{}\n", to_json(&output)?))
     } else {
@@ -3504,9 +4096,17 @@ fn execute_draft_edit(config_path: &Path, input: &DraftEditInput, json: bool) ->
     } else {
         None
     };
+    let edit_to = match &input.to {
+        Some(values) => Some(reply_service::parse_explicit_addresses("--to", values)?),
+        None => None,
+    };
+    let edit_cc = match &input.cc {
+        Some(values) => Some(reply_service::parse_explicit_addresses("--cc", values)?),
+        None => None,
+    };
     let params = draft_service::DraftEditParams {
-        to: input.to.as_ref().map(|values| split_addresses(values)),
-        cc: input.cc.as_ref().map(|values| split_addresses(values)),
+        to: edit_to,
+        cc: edit_cc,
         subject: input.subject.clone(),
         body,
         html,
@@ -3568,7 +4168,7 @@ fn execute_draft_send(config_path: &Path, input: &DraftSendInput, json: bool) ->
         &account.email,
         &input.target,
         input.by_id,
-        split_addresses(&input.bcc),
+        reply_service::parse_explicit_addresses("--bcc", &input.bcc)?,
     )?;
     if input.dry_run {
         let output = DraftSendOutput::from_plan(&plan, mode);
@@ -4342,6 +4942,10 @@ mod tests {
             has_attachments: false,
             smime: None,
             attachments: vec![],
+            internet_message_id: None,
+            in_reply_to: None,
+            references_header: None,
+            reply_to_addr: None,
         }
     }
 
@@ -5797,8 +6401,8 @@ mod tests {
                 dry_run,
                 ..
             } => {
-                assert_eq!(to, vec!["a@example.com", "b@example.com", "c@example.com"]);
-                assert_eq!(subject, "s");
+                assert_eq!(to, vec!["a@example.com,b@example.com", "c@example.com"]);
+                assert_eq!(subject.as_deref(), Some("s"));
                 assert_eq!(body.as_deref(), Some("hi"));
                 assert!(!dry_run);
             }
@@ -5833,7 +6437,7 @@ mod tests {
             to: vec!["bob@example.com".to_string()],
             cc: vec!["carol@example.com".to_string()],
             bcc: vec!["hidden-bcc@example.com".to_string()],
-            subject: "eas-cli 测试".to_string(),
+            subject: Some("eas-cli 测试".to_string()),
             body: Some("hello from rust".to_string()),
             body_file: None,
             html: false,
@@ -5868,7 +6472,7 @@ mod tests {
             to: vec!["bob@example.com".to_string()],
             cc: Vec::new(),
             bcc: vec!["hidden-bcc@example.com".to_string()],
-            subject: "测试".to_string(),
+            subject: Some("测试".to_string()),
             body: Some("body".to_string()),
             body_file: None,
             html: true,
@@ -5918,6 +6522,7 @@ mod tests {
             mode: None,
             headers: None,
             mime_bytes: None,
+            reply: None,
         };
         let text = format_send_output(&output);
         assert_eq!(text, "sent: 1 message (to 3 recipients)\n");
@@ -5935,6 +6540,8 @@ mod tests {
             body: "body".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let prepared = send_service::dry_run(&params).expect("dry run");
         let headers = crate::mime::parse_headers(&prepared.raw_mime);
@@ -5951,7 +6558,7 @@ mod tests {
         let dir = path.parent().unwrap().to_path_buf();
         let input = SendInput {
             to: vec!["bob@example.com".to_string()],
-            subject: "s".to_string(),
+            subject: Some("s".to_string()),
             dry_run: true,
             ..SendInput::default()
         };
@@ -5976,7 +6583,7 @@ mod tests {
             to: vec!["bob@example.com".to_string()],
             cc: Vec::new(),
             bcc: vec!["hidden-bcc@example.com".to_string()],
-            subject: "中文 S/MIME".to_string(),
+            subject: Some("中文 S/MIME".to_string()),
             body: Some("hello".to_string()),
             dry_run: true,
             ..SendInput::default()
@@ -6039,6 +6646,9 @@ mod tests {
             cc: input.cc.clone(),
             bcc: input.bcc.clone(),
             subject: input.subject.clone(),
+            reply_to: input.reply_to.clone(),
+            all: input.all,
+            no_quote: input.no_quote,
             body: input.body.clone(),
             body_file: input.body_file.clone(),
             html: input.html,
@@ -6058,7 +6668,7 @@ mod tests {
         let dir = path.parent().unwrap().to_path_buf();
         let input = SendInput {
             to: vec!["bob@example.com".to_string()],
-            subject: "s".to_string(),
+            subject: Some("s".to_string()),
             body_file: Some(PathBuf::from("-")),
             dry_run: true,
             sign: true,
@@ -6080,7 +6690,7 @@ mod tests {
         for (dry_run, sign) in [(true, false), (false, false), (true, true)] {
             let input = SendInput {
                 to: vec!["bob@example.com".to_string()],
-                subject: "s".to_string(),
+                subject: Some("s".to_string()),
                 body: Some("hello".to_string()),
                 dry_run,
                 sign,
@@ -6751,6 +7361,9 @@ mod tests {
                         to,
                         cc,
                         bcc,
+                        reply_to,
+                        all,
+                        no_quote,
                         subject,
                         body,
                         body_file,
@@ -6758,8 +7371,17 @@ mod tests {
                         attach,
                     },
             } => {
-                assert_eq!(to, vec!["a@example.com", "b@example.com", "c@example.com"]);
-                assert_eq!(cc, vec!["d@example.com"]);
+                assert_eq!(
+                    to,
+                    vec![
+                        "a@example.com,b@example.com".to_string(),
+                        "c@example.com".to_string()
+                    ]
+                );
+                assert_eq!(cc, vec!["d@example.com".to_string()]);
+                assert!(reply_to.is_none());
+                assert!(!all);
+                assert!(!no_quote);
                 assert!(bcc.is_empty());
                 assert_eq!(subject.as_deref(), Some("s"));
                 assert_eq!(body.as_deref(), Some("hi"));
@@ -6853,7 +7475,10 @@ mod tests {
                     },
             } => {
                 assert_eq!(target, "3");
-                assert_eq!(bcc, vec!["secret1@example.com", "secret2@example.com"]);
+                assert_eq!(
+                    bcc,
+                    vec!["secret1@example.com,secret2@example.com".to_string()]
+                );
                 assert!(sign);
                 assert!(encrypt);
                 assert_eq!(pfx, Some(PathBuf::from("/tmp/id.pfx")));
@@ -7017,6 +7642,8 @@ mod tests {
             warning: Some(
                 "new draft saved but deleting old draft failed; old draft remains".to_string(),
             ),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let output = DraftEditOutput::from_outcome(&edit_outcome);
         let json = to_json(&output).expect("edit json");
@@ -7149,6 +7776,8 @@ mod tests {
             local_removed: false,
             sync_key: Some("sk-send".to_string()),
             warning: Some(warning.to_string()),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let output = DraftSendOutput::from_outcome(&outcome);
         let json = to_json(&output).expect("send outcome json");
@@ -7206,6 +7835,8 @@ mod tests {
                  do not re-run `draft send`. Run `eas-cli draft delete 2:msg31 --id --local` to purge the stale local row."
                     .to_string(),
             ),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let output = DraftSendOutput::from_outcome(&outcome);
         let json = to_json(&output).expect("local cleanup json");
@@ -7278,6 +7909,8 @@ mod tests {
             attachments: Vec::new(),
             sync_key: Some("sk-edit".to_string()),
             warning: Some("new draft created locally failed; Do not retry".to_string()),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let output = DraftEditOutput::from_outcome(&edit_outcome);
         let value: serde_json::Value =
@@ -7310,5 +7943,272 @@ mod tests {
         assert!(human.contains("deleted=false"), "{human}");
         assert!(human.contains("local_removed=true"), "{human}");
         assert!(human.contains("warning: "), "{human}");
+    }
+
+    fn sample_reply_fields() -> ReplyOutputFields {
+        ReplyOutputFields {
+            reply_to_id: Some(4),
+            original_server_id: Some("1:tieB".to_string()),
+            original_message_id: Some("<orig@example.com>".to_string()),
+            in_reply_to: Some("<orig@example.com>".to_string()),
+            references: vec![
+                "<root@example.com>".to_string(),
+                "<orig@example.com>".to_string(),
+            ],
+            threading_unavailable: false,
+            warnings: vec!["derived warning".to_string()],
+        }
+    }
+
+    fn assert_reply_fields(value: &serde_json::Value, expected_id: Option<i64>) {
+        for key in [
+            "reply_to_id",
+            "original_server_id",
+            "original_message_id",
+            "in_reply_to",
+            "references",
+            "threading_unavailable",
+            "warnings",
+        ] {
+            assert!(
+                value.as_object().unwrap().contains_key(key),
+                "missing {key}: {value}"
+            );
+        }
+        assert_eq!(
+            value["reply_to_id"],
+            expected_id.map_or(serde_json::Value::Null, |id| id.into())
+        );
+    }
+
+    fn assert_no_reply_fields(value: &serde_json::Value) {
+        for key in [
+            "reply_to_id",
+            "original_server_id",
+            "original_message_id",
+            "in_reply_to",
+            "references",
+            "threading_unavailable",
+            "warnings",
+        ] {
+            assert!(
+                !value.as_object().unwrap().contains_key(key),
+                "unexpected {key}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn send_output_serializes_reply_fields_only_when_reply_context_is_present() {
+        let base = SendOutput {
+            sent: false,
+            dry_run: true,
+            to: vec!["bob@example.com".to_string()],
+            cc: Vec::new(),
+            bcc_count: 0,
+            subject: "Re: Hello".to_string(),
+            attachments: Vec::new(),
+            mode: None,
+            headers: None,
+            mime_bytes: None,
+            reply: None,
+        };
+        let ordinary: serde_json::Value =
+            serde_json::from_str(&to_json(&base).expect("json")).expect("parse");
+        assert_no_reply_fields(&ordinary);
+        assert!(ordinary.get("warning").is_none());
+
+        let mut reply_output = base;
+        reply_output.reply = Some(sample_reply_fields());
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&reply_output).expect("json")).expect("parse");
+        assert_reply_fields(&value, Some(4));
+        assert_eq!(value["original_server_id"], "1:tieB");
+        assert_eq!(value["original_message_id"], "<orig@example.com>");
+        assert_eq!(value["in_reply_to"], "<orig@example.com>");
+        assert_eq!(
+            value["references"],
+            serde_json::json!(["<root@example.com>", "<orig@example.com>"])
+        );
+        assert_eq!(value["threading_unavailable"], false);
+        assert_eq!(value["warnings"], serde_json::json!(["derived warning"]));
+        assert!(value.get("warning").is_none());
+
+        let human = format_send_output(&reply_output);
+        assert!(human.contains("warning: derived warning"), "{human}");
+        assert_eq!(
+            human.matches("warning: derived warning").count(),
+            1,
+            "{human}"
+        );
+        assert!(!human.contains("threading unavailable"), "{human}");
+    }
+
+    #[test]
+    fn reply_human_output_prints_threading_unavailable_and_warnings_without_duplicates() {
+        let mut reply = sample_reply_fields();
+        reply.threading_unavailable = true;
+        reply.warnings = vec!["same warning".to_string(), "other warning".to_string()];
+        let mut human = String::new();
+        append_reply_human(&mut human, &reply, Some("same warning"));
+        assert!(human.contains("threading unavailable: true\n"), "{human}");
+        assert_eq!(human.matches("warning: same warning").count(), 0, "{human}");
+        assert_eq!(
+            human.matches("warning: other warning").count(),
+            1,
+            "{human}"
+        );
+
+        // 草稿输出已有单数 warning 行，复数 warnings 中同一 warning 不重复打印。
+        let outcome = draft_service::DraftEditOutcome {
+            message_id: Some(7),
+            server_id: "2:add-7".to_string(),
+            old_server_id: "2:old".to_string(),
+            old_draft_deleted: false,
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            subject: "Re: Hello".to_string(),
+            body_is_html: false,
+            attachments: Vec::new(),
+            sync_key: Some("sk".to_string()),
+            warning: Some("old draft delete failed".to_string()),
+            in_reply_to: Some("<orig@example.com>".to_string()),
+            references: vec!["<orig@example.com>".to_string()],
+        };
+        let output = DraftEditOutput::from_outcome(&outcome);
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&output).expect("json")).expect("parse");
+        assert_reply_fields(&value, None);
+        assert!(value["reply_to_id"].is_null());
+        assert!(value["original_server_id"].is_null());
+        assert!(value["original_message_id"].is_null());
+        assert_eq!(value["in_reply_to"], "<orig@example.com>");
+        assert_eq!(
+            value["references"],
+            serde_json::json!(["<orig@example.com>"])
+        );
+        assert_eq!(value["threading_unavailable"], false);
+        assert_eq!(
+            value["warnings"],
+            serde_json::json!(["old draft delete failed"])
+        );
+        assert_eq!(value["warning"], "old draft delete failed");
+        let human = format_draft_edit_output(&output);
+        assert_eq!(
+            human.matches("warning: old draft delete failed").count(),
+            1,
+            "{human}"
+        );
+        assert!(!human.contains("threading unavailable"), "{human}");
+        let no_warning = draft_service::DraftEditOutcome {
+            warning: None,
+            ..outcome.clone()
+        };
+        let value: serde_json::Value = serde_json::from_str(
+            &to_json(&DraftEditOutput::from_outcome(&no_warning)).expect("json"),
+        )
+        .expect("parse");
+        assert_eq!(value["warnings"], serde_json::json!([]));
+        assert!(value.get("warning").is_none());
+    }
+
+    #[test]
+    fn draft_send_and_new_outputs_keep_reply_fields_nullable_and_warning_mapping() {
+        let send_outcome = draft_service::DraftSendOutcome {
+            message_id: 8,
+            server_id: "2:draft".to_string(),
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            to: vec!["bob@example.com".to_string()],
+            cc: Vec::new(),
+            bcc_count: 1,
+            subject: "Re: Hello".to_string(),
+            body_is_html: false,
+            attachments: Vec::new(),
+            mode: None,
+            sent: true,
+            draft_deleted: false,
+            local_removed: false,
+            sync_key: Some("sk".to_string()),
+            warning: Some("draft delete failed".to_string()),
+            in_reply_to: Some("<orig@example.com>".to_string()),
+            references: vec!["<orig@example.com>".to_string()],
+        };
+        let output = DraftSendOutput::from_outcome(&send_outcome);
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&output).expect("json")).expect("parse");
+        assert_reply_fields(&value, None);
+        assert!(value["reply_to_id"].is_null());
+        assert!(value["original_server_id"].is_null());
+        assert!(value["original_message_id"].is_null());
+        assert_eq!(value["threading_unavailable"], false);
+        assert_eq!(
+            value["warnings"],
+            serde_json::json!(["draft delete failed"])
+        );
+        assert_eq!(value["warning"], "draft delete failed");
+        assert_eq!(value["bcc_count"], 1);
+        assert!(!value.to_string().contains("bcc@example.com"));
+        let human = format_draft_send_output(&output);
+        assert_eq!(
+            human.matches("warning: draft delete failed").count(),
+            1,
+            "{human}"
+        );
+
+        let ordinary_send = draft_service::DraftSendOutcome {
+            in_reply_to: None,
+            references: Vec::new(),
+            warning: None,
+            ..send_outcome
+        };
+        let value: serde_json::Value = serde_json::from_str(
+            &to_json(&DraftSendOutput::from_outcome(&ordinary_send)).expect("json"),
+        )
+        .expect("parse");
+        assert_no_reply_fields(&value);
+
+        let new_outcome = draft_service::DraftNewOutcome {
+            message_id: Some(9),
+            server_id: "2:new".to_string(),
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            subject: "Plain".to_string(),
+            body_is_html: false,
+            attachments: Vec::new(),
+            sync_key: None,
+            warning: Some("readback failed".to_string()),
+        };
+        let output = DraftNewOutput::from_outcome(&new_outcome);
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&output).expect("json")).expect("parse");
+        assert_no_reply_fields(&value);
+        assert_eq!(value["warning"], "readback failed");
+        let human = format_draft_new_output(&output);
+        assert_eq!(
+            human.matches("warning: readback failed").count(),
+            1,
+            "{human}"
+        );
+
+        // draft new --reply-to 的 7 字段由上下文填充，而非草稿 outcome。
+        let mut reply_new = output;
+        reply_new.reply = Some(ReplyOutputFields {
+            reply_to_id: Some(4),
+            original_server_id: Some("1:tieB".to_string()),
+            original_message_id: Some("<orig@example.com>".to_string()),
+            in_reply_to: Some("<orig@example.com>".to_string()),
+            references: vec!["<orig@example.com>".to_string()],
+            threading_unavailable: false,
+            warnings: vec!["from context".to_string()],
+        });
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&reply_new).expect("json")).expect("parse");
+        assert_reply_fields(&value, Some(4));
+        assert_eq!(value["warnings"], serde_json::json!(["from context"]));
+        assert_eq!(value["warning"], "readback failed");
+        let human = format_draft_new_output(&reply_new);
+        assert!(human.contains("warning: readback failed"), "{human}");
+        assert!(human.contains("warning: from context"), "{human}");
     }
 }

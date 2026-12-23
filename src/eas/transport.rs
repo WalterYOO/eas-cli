@@ -20,6 +20,8 @@ use crate::error::{Error, Result};
 
 pub const EAS_URI_PATH: &str = "/Microsoft-Server-ActiveSync";
 pub const PROTOCOL_VERSION: &str = "12.0";
+/// P14 MIME Fetch 响应原始字节上限（64 MiB，与 `item_ops::MAX_MIME_FETCH_BYTES` 同值）。
+pub const MAX_MIME_FETCH_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// EAS 命令传输抽象：service 层只依赖此 trait，便于离线 mock 测试。
 pub trait CommandTransport {
@@ -39,6 +41,27 @@ pub trait CommandTransport {
     ) -> Result<Vec<u8>> {
         self.post(cmd, body, idempotent)
     }
+
+    /// POST 一个响应体有上限的 EAS 命令（P14 MIME Fetch）。
+    ///
+    /// `Transport` 覆盖实现会在读取 body 前预检 `Content-Length` 并限长读取；
+    /// 默认实现回退到 [`post`](Self::post) 后检查长度，便于现有 mock 直接沿用。
+    /// 超限返回致命 [`Error::Protocol`]（不重试）。
+    fn post_limited(
+        &self,
+        cmd: &str,
+        body: &[u8],
+        idempotent: bool,
+        max_response_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let response = self.post(cmd, body, idempotent)?;
+        if response.len() > max_response_bytes {
+            return Err(Error::Protocol(format!(
+                "HTTP response exceeds maximum allowed size of {max_response_bytes} bytes"
+            )));
+        }
+        Ok(response)
+    }
 }
 
 impl CommandTransport for Transport {
@@ -53,6 +76,16 @@ impl CommandTransport for Transport {
         idempotent: bool,
     ) -> Result<Vec<u8>> {
         Transport::post_without_response_snippet(self, cmd, body, idempotent)
+    }
+
+    fn post_limited(
+        &self,
+        cmd: &str,
+        body: &[u8],
+        idempotent: bool,
+        max_response_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        Transport::post_limited(self, cmd, body, idempotent, max_response_bytes)
     }
 }
 
@@ -262,6 +295,116 @@ impl Transport {
         idempotent: bool,
     ) -> Result<Vec<u8>> {
         self.post_inner(cmd, body, idempotent, false)
+    }
+
+    /// 同 [`post`](Self::post)，但限制成功响应体最大字节数。
+    ///
+    /// 成功响应读取前先检查 `Content-Length`（可解析且超限时立即返回致命
+    /// [`Error::Protocol`]，不读取 body、不重试）；读取时最多读 `max + 1` 字节，
+    /// 超过上限返回致命 [`Error::Protocol`]（不重试、错误不含响应内容/头值）。
+    /// 轮询/幂等重试与错误分类语义与 `post` 一致；错误响应不含响应体摘要。
+    pub fn post_limited(
+        &self,
+        cmd: &str,
+        body: &[u8],
+        idempotent: bool,
+        max_response_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let url = self.post_url(cmd);
+        let authorization = self.authorization_header();
+        let attempts = if idempotent {
+            self.config.max_retries.saturating_add(1)
+        } else {
+            1
+        };
+        let mut last_error: Option<Error> = None;
+        for attempt in 0..attempts {
+            match self.attempt_post_limited(&url, &authorization, body, max_response_bytes) {
+                Ok(response_body) => return Ok(response_body),
+                Err(AttemptError::Fatal(err)) => return Err(err),
+                Err(AttemptError::Retryable(err)) => {
+                    last_error = Some(err);
+                    if attempt + 1 < attempts {
+                        sleep_backoff(self.config.retry_backoff, attempt);
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::Network("HTTP request failed".to_string())))
+    }
+
+    fn attempt_post_limited(
+        &self,
+        url: &str,
+        authorization: &str,
+        body: &[u8],
+        max_response_bytes: usize,
+    ) -> std::result::Result<Vec<u8>, AttemptError> {
+        let secrets = self.secrets(Some(authorization));
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let result = self
+            .agent
+            .post(url)
+            .set("Authorization", authorization)
+            .set("Content-Type", WBXML_CONTENT_TYPE)
+            .set("MS-ASProtocolVersion", PROTOCOL_VERSION)
+            .send_bytes(body);
+
+        match result {
+            Ok(response) => {
+                let status = response.status();
+                if (200..300).contains(&status) {
+                    let too_large = || {
+                        AttemptError::Fatal(Error::Protocol(format!(
+                            "HTTP response exceeds maximum allowed size of {max_response_bytes} bytes"
+                        )))
+                    };
+                    if let Some(length) = response
+                        .header("Content-Length")
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                    {
+                        if length > max_response_bytes as u64 {
+                            return Err(too_large());
+                        }
+                    }
+                    let mut buffer = Vec::new();
+                    let limit = (max_response_bytes as u64).saturating_add(1);
+                    response
+                        .into_reader()
+                        .take(limit)
+                        .read_to_end(&mut buffer)
+                        .map_err(|err| {
+                            AttemptError::Retryable(Error::Network(format!(
+                                "failed to read HTTP response body: {err}"
+                            )))
+                        })?;
+                    if buffer.len() > max_response_bytes {
+                        return Err(too_large());
+                    }
+                    Ok(buffer)
+                } else {
+                    Err(response_to_attempt_error(
+                        status,
+                        response,
+                        &secret_refs,
+                        false,
+                    ))
+                }
+            }
+            Err(ureq::Error::Status(status, response)) => Err(response_to_attempt_error(
+                status,
+                response,
+                &secret_refs,
+                false,
+            )),
+            Err(ureq::Error::Transport(transport)) => {
+                let message =
+                    sanitize_text(&transport.to_string(), &secret_refs, ERROR_SNIPPET_LIMIT);
+                Err(AttemptError::Retryable(Error::Network(format!(
+                    "HTTP request failed: {message}"
+                ))))
+            }
+        }
     }
 
     fn post_inner(
@@ -1600,5 +1743,199 @@ mod tests {
         let err = map_redirect_status(307, None, "body");
         assert!(err.to_string().contains("307"));
         assert!(err.to_string().contains("body"));
+    }
+
+    struct StubLimitedTransport {
+        body: Vec<u8>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CommandTransport for StubLimitedTransport {
+        fn post(&self, _cmd: &str, _body: &[u8], _idempotent: bool) -> Result<Vec<u8>> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.body.clone())
+        }
+    }
+
+    fn raw_http_server(
+        response: Vec<u8>,
+        listen_for: Duration,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind raw server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_for_thread = Arc::clone(&count);
+        let handle = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < listen_for {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        count_for_thread.fetch_add(1, Ordering::Relaxed);
+                        let mut request = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    request.extend_from_slice(&buf[..n]);
+                                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (addr.to_string(), count, handle)
+    }
+
+    #[test]
+    fn post_limited_default_fallback_checks_length_and_keeps_post_behavior() {
+        let stub = StubLimitedTransport {
+            body: vec![1, 2, 3, 4],
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert_eq!(
+            CommandTransport::post_limited(&stub, "ItemOperations", b"x", true, 4).unwrap(),
+            vec![1, 2, 3, 4]
+        );
+        let err = CommandTransport::post_limited(&stub, "ItemOperations", b"x", true, 3)
+            .expect_err("over limit");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert_eq!(stub.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // Transport 的实现：普通 post 不受限制，post_limited 上限内成功。
+        let body = vec![7u8; 2048];
+        let server = MockServer::start(vec![
+            MockResponse::ok(body.clone()),
+            MockResponse::ok(body.clone()),
+        ]);
+        let transport = test_transport(&server, Duration::from_secs(2), 1);
+        assert_eq!(
+            transport.post("ItemOperations", b"req", true).unwrap(),
+            body
+        );
+        assert_eq!(
+            transport
+                .post_limited("ItemOperations", b"req", true, body.len())
+                .unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn post_limited_content_length_precheck_is_fatal_without_reading_or_retry() {
+        use std::io::Write;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_thread = std::sync::Arc::clone(&count);
+        let handle = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(350) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        count_thread.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut request = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        use std::io::Read;
+                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => request.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        // 声明超大 Content-Length，但先只发头；若客户端尝试读 body 会等超时。
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let transport = Transport::new(
+            TransportConfig::new(
+                addr.to_string(),
+                TEST_EMAIL,
+                TEST_PASSWORD,
+                TEST_DEVICE_ID,
+                TEST_DEVICE_TYPE,
+            )
+            .with_scheme(Scheme::Http)
+            .with_timeout(Duration::from_secs(2))
+            .with_retry(3, Duration::ZERO),
+        );
+        let started = std::time::Instant::now();
+        let err = transport
+            .post_limited("ItemOperations", b"req", true, 16)
+            .expect_err("precheck must reject");
+        let elapsed = started.elapsed();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(
+            !err.to_string().contains("999999"),
+            "must not echo header value: {err}"
+        );
+        assert!(elapsed < Duration::from_millis(250), "elapsed={elapsed:?}");
+        let _ = handle.join();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn post_limited_streaming_over_limit_without_content_length_is_fatal_no_retry() {
+        let sentinel = "STREAMING_SENTINEL_BODY";
+        let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend_from_slice(sentinel.as_bytes());
+        response.extend(std::iter::repeat_n(b'x', 8192));
+        let (host, count, handle) = raw_http_server(response, Duration::from_millis(300));
+        let transport = Transport::new(
+            TransportConfig::new(
+                host,
+                TEST_EMAIL,
+                TEST_PASSWORD,
+                TEST_DEVICE_ID,
+                TEST_DEVICE_TYPE,
+            )
+            .with_scheme(Scheme::Http)
+            .with_timeout(Duration::from_secs(2))
+            .with_retry(3, Duration::ZERO),
+        );
+        let err = transport
+            .post_limited("ItemOperations", b"req", true, 1024)
+            .expect_err("streaming limit must reject");
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(!err.to_string().contains(sentinel), "{err}");
+        let _ = handle.join();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        const { assert!(MAX_MIME_FETCH_RESPONSE_BYTES == 64 * 1024 * 1024) };
     }
 }

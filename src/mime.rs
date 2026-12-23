@@ -56,7 +56,20 @@ pub struct OutgoingMail {
     /// `true` 时正文用 `text/html`，否则 `text/plain`。
     pub html: bool,
     pub attachments: Vec<MimeAttachment>,
+    /// 回复线程头 `In-Reply-To`（canonical `<...>`）；`None` 不写该头。
+    pub in_reply_to: Option<String>,
+    /// 回复线程头 `References`（canonical `<...>` 列表）；空不写该头。
+    pub references: Vec<String>,
 }
+
+/// MIME 头块最大字节数（入站解析，防超大/恶意头）。
+pub const MAX_HEADER_BLOCK_BYTES: usize = 256 * 1024;
+/// 入站 Message-ID token 内容长度上限（尖括号内字符数）。
+pub const MAX_INBOUND_MESSAGE_ID_TOKEN_CHARS: usize = 998;
+/// 出站 Message-ID token 内容长度上限（尖括号内字符数；预留给头名与折行）。
+pub const MAX_OUTBOUND_MESSAGE_ID_TOKEN_CHARS: usize = 920;
+/// 入站 `References` 最多保留的 token 数。
+pub const MAX_REFERENCES_TOKENS: usize = 256;
 
 static MESSAGE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -152,11 +165,18 @@ fn build_mail_at_with(
         // 用户可见输出由调用方脱敏为仅数量（不打印地址）。
         builder = builder.bcc(address_list(&mail.bcc));
     }
-    let builder = builder
+    let references_value = (!mail.references.is_empty()).then(|| mail.references.join(" "));
+    let mut builder = builder
         .subject(mail.subject.as_str())
         .date(Date::new(date.timestamp()))
-        .message_id(MessageId::new(message_id_bare))
-        .body(root);
+        .message_id(MessageId::new(message_id_bare));
+    if let Some(token) = mail.in_reply_to.as_deref() {
+        builder = builder.header("In-Reply-To", HeaderType::from(Raw::new(token)));
+    }
+    if let Some(value) = references_value.as_deref() {
+        builder = builder.header("References", HeaderType::from(Raw::new(value)));
+    }
+    let builder = builder.body(root);
 
     let raw = builder.write_to_vec()?;
     Ok(raw)
@@ -239,11 +259,18 @@ pub(crate) fn build_smime_outer(
     if !mail.bcc.is_empty() {
         builder = builder.bcc(address_list(&mail.bcc));
     }
-    let builder = builder
+    let references_value = (!mail.references.is_empty()).then(|| mail.references.join(" "));
+    let mut builder = builder
         .subject(mail.subject.as_str())
         .date(Date::new(now.timestamp()))
-        .message_id(MessageId::new(message_id_bare))
-        .body(part);
+        .message_id(MessageId::new(message_id_bare));
+    if let Some(token) = mail.in_reply_to.as_deref() {
+        builder = builder.header("In-Reply-To", HeaderType::from(Raw::new(token)));
+    }
+    if let Some(value) = references_value.as_deref() {
+        builder = builder.header("References", HeaderType::from(Raw::new(value)));
+    }
+    let builder = builder.body(part);
     let raw = builder.write_to_vec()?;
     Ok(raw)
 }
@@ -347,6 +374,12 @@ fn validate_mail_with(mail: &OutgoingMail, allow_empty_recipients: bool) -> Resu
             "subject contains forbidden control character (CR/LF/NUL)".to_string(),
         ));
     }
+    if let Some(token) = &mail.in_reply_to {
+        validate_outbound_message_id_token("In-Reply-To", token)?;
+    }
+    for token in &mail.references {
+        validate_outbound_message_id_token("References", token)?;
+    }
     for attachment in &mail.attachments {
         validate_attachment(attachment)?;
     }
@@ -445,7 +478,7 @@ fn mailbox_parts(raw: &str) -> Option<(Option<&str>, &str)> {
     }
 }
 
-fn validate_bare_address(field: &str, address: &str) -> Result<()> {
+pub(crate) fn validate_bare_address(field: &str, address: &str) -> Result<()> {
     if address.is_empty() {
         return Err(Error::InvalidInput(format!(
             "{field} address must not be empty"
@@ -543,6 +576,245 @@ fn normalize_message_id(message_id: &str) -> Result<String> {
         ));
     }
     Ok(bare.to_string())
+}
+
+fn validate_outbound_message_id_token(header: &str, token: &str) -> Result<()> {
+    let Some(content) = token
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+    else {
+        return Err(Error::InvalidInput(format!(
+            "invalid {header} header: expected a single <...> Message-ID token"
+        )));
+    };
+    let valid = !content.is_empty()
+        && content.len() <= MAX_OUTBOUND_MESSAGE_ID_TOKEN_CHARS
+        && content
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'<' && byte != b'>');
+    if !valid {
+        return Err(Error::InvalidInput(format!(
+            "invalid {header} header: expected a single <...> Message-ID token with at most {MAX_OUTBOUND_MESSAGE_ID_TOKEN_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+/// 从原始 MIME 头块解析出的线程头（入站，P14）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThreadingHeaders {
+    /// 第一个合法 Message-ID（canonical `<...>`）；缺失/非法在解析时即报协议错误。
+    pub message_id: String,
+    /// 第一个合法 In-Reply-To（canonical `<...>`）。
+    pub in_reply_to: Option<String>,
+    /// 按出现顺序去重保序的 References token（canonical `<...>`）。
+    pub references: Vec<String>,
+    /// Reply-To 头里恰好一个合法地址的裸 addr-spec；0 个/多个/含非法均 `None`。
+    pub reply_to_addr: Option<String>,
+    /// MIME From 头里第一个合法地址的裸 addr-spec（仅本次解析使用，不写 schema）。
+    pub from_addr: Option<String>,
+}
+
+/// 解析原始 MIME 的头块并提取线程头（纯函数，DESIGN.md §7.3）。
+///
+/// 兼容 CRLF/LF、RFC 5322 折叠续行、头名大小写不敏感与重复头。错误信息只包含
+/// 结构/上限上下文，不包含服务器头值或正文。
+pub fn parse_threading_headers(raw: &str) -> Result<ThreadingHeaders> {
+    let header_block = extract_header_block(raw)?;
+    if header_block.len() > MAX_HEADER_BLOCK_BYTES {
+        return Err(Error::Protocol(
+            "MIME header block exceeds maximum allowed size".to_string(),
+        ));
+    }
+    if header_block
+        .chars()
+        .any(|ch| (ch.is_control() && ch != '\r' && ch != '\n' && ch != '\t') || ch == '\u{7f}')
+    {
+        return Err(Error::Protocol(
+            "MIME header block contains forbidden control character".to_string(),
+        ));
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for raw_line in header_block.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.contains('\r') {
+            return Err(Error::Protocol(
+                "MIME header block contains invalid line ending".to_string(),
+            ));
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let Some((_, value)) = headers.last_mut() else {
+                return Err(Error::Protocol(
+                    "MIME header block starts with a folded continuation line".to_string(),
+                ));
+            };
+            value.push(' ');
+            value.push_str(line.trim());
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(Error::Protocol(
+                "MIME header block contains a malformed header line".to_string(),
+            ));
+        };
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b':')
+        {
+            return Err(Error::Protocol(
+                "MIME header block contains an invalid header name".to_string(),
+            ));
+        }
+        headers.push((name.to_ascii_lowercase(), value.trim().to_string()));
+    }
+
+    let values = |name: &str| -> Vec<&str> {
+        headers
+            .iter()
+            .filter(|(header_name, _)| header_name == name)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    };
+
+    let mut message_ids = Vec::new();
+    for value in values("message-id") {
+        message_ids.extend(scan_angle_tokens(value)?);
+    }
+    let message_id = message_ids.into_iter().next().ok_or_else(|| {
+        Error::Protocol("MIME message is missing a valid Message-ID header".to_string())
+    })?;
+
+    let in_reply_to = values("in-reply-to")
+        .into_iter()
+        .map(scan_angle_tokens)
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .next();
+
+    let mut references = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut reference_count = 0usize;
+    for value in values("references") {
+        for token in scan_angle_tokens(value)? {
+            reference_count += 1;
+            if reference_count > MAX_REFERENCES_TOKENS {
+                return Err(Error::Protocol(
+                    "MIME References header has too many tokens".to_string(),
+                ));
+            }
+            if seen.insert(token.clone()) {
+                references.push(token);
+            }
+        }
+    }
+
+    let reply_to_values = values("reply-to");
+    let reply_to_addr = if reply_to_values.is_empty() {
+        None
+    } else {
+        let joined = reply_to_values.join(", ");
+        let parsed = crate::address::parse_address_list(&joined);
+        if parsed.invalid.is_empty() && parsed.addresses.len() == 1 {
+            Some(parsed.addresses[0].clone())
+        } else {
+            None
+        }
+    };
+
+    let from_values = values("from");
+    let from_addr = if from_values.is_empty() {
+        None
+    } else {
+        let joined = from_values.join(", ");
+        crate::address::parse_address_list(&joined)
+            .addresses
+            .into_iter()
+            .next()
+    };
+
+    Ok(ThreadingHeaders {
+        message_id,
+        in_reply_to,
+        references,
+        reply_to_addr,
+        from_addr,
+    })
+}
+
+fn extract_header_block(raw: &str) -> Result<&str> {
+    let crlf = raw.find("\r\n\r\n");
+    let lf = raw.find("\n\n");
+    let end = match (crlf, lf) {
+        (Some(a), Some(b)) if a <= b => a,
+        (Some(_), Some(b)) => b,
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => {
+            return Err(Error::Protocol(
+                "MIME message is missing header/body separator".to_string(),
+            ));
+        }
+    };
+    Ok(&raw[..end])
+}
+
+/// 扫描头值中的 `<...>` token；非法字符/空内容的 token 忽略，超长 token 报协议错误。
+fn scan_angle_tokens(value: &str) -> Result<Vec<String>> {
+    let chars: Vec<(usize, char)> = value.char_indices().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index].1 != '<' {
+            index += 1;
+            continue;
+        }
+        let start_byte = chars[index].0;
+        let mut cursor = index + 1;
+        let mut nested = false;
+        let mut close_index = None;
+        while cursor < chars.len() {
+            match chars[cursor].1 {
+                '>' => {
+                    close_index = Some(cursor);
+                    break;
+                }
+                '<' => {
+                    nested = true;
+                    break;
+                }
+                _ => cursor += 1,
+            }
+        }
+        if nested {
+            index = cursor;
+            continue;
+        }
+        let Some(close) = close_index else {
+            break;
+        };
+        let end_byte = chars[close].0;
+        let content = &value[start_byte + 1..end_byte];
+        if content.chars().count() > MAX_INBOUND_MESSAGE_ID_TOKEN_CHARS {
+            return Err(Error::Protocol(
+                "MIME Message-ID token exceeds maximum allowed length".to_string(),
+            ));
+        }
+        let valid = !content.is_empty()
+            && content
+                .bytes()
+                .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b'<' && byte != b'>');
+        if valid {
+            tokens.push(format!("<{content}>"));
+        }
+        index = close + 1;
+    }
+    Ok(tokens)
 }
 
 fn generate_message_id(from: &str, timestamp: i64) -> String {
@@ -702,6 +974,8 @@ mod tests {
             body: "line1\nline2".to_string(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         }
     }
 
@@ -1374,6 +1648,8 @@ mod tests {
             body: String::new(),
             html: false,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let raw = build_draft_mail(&mail).expect("build draft mail");
         assert_crlf_only(&raw);
@@ -1407,6 +1683,8 @@ mod tests {
             body: "<b>hello</b>".to_string(),
             html: true,
             attachments: Vec::new(),
+            in_reply_to: None,
+            references: Vec::new(),
         };
         let raw = build_draft_mail(&mail).expect("build html draft");
         assert_crlf_only(&raw);
@@ -1437,6 +1715,8 @@ mod tests {
             subject: "files".to_string(),
             body: "see attached".to_string(),
             html: false,
+            in_reply_to: None,
+            references: Vec::new(),
             attachments: vec![MimeAttachment {
                 file_name: "note.txt".to_string(),
                 content_type: None,
@@ -1542,5 +1822,301 @@ mod tests {
                 .contains("content-disposition: attachment"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn parse_threading_headers_handles_folding_case_duplicates_and_reply_to_uniqueness() {
+        let raw = concat!(
+            "From: Alice <alice@example.com>, Bob <bob@example.com>\r\n",
+            "MESSAGE-ID: <first@example.com>\r\n",
+            "message-id: <second@example.com>\r\n",
+            "In-Reply-To: <parent@example.com>\r\n",
+            "IN-REPLY-TO: <ignored@example.com>\r\n",
+            "References: <r1@example.com> <bad space>\r\n",
+            " <r2@example.com>\r\n",
+            "\t<r1@example.com> <r3@example.com>\r\n",
+            "Reply-To: \"Doe, John\" <John.Doe@Example.com>\r\n",
+            "\r\n",
+            "body"
+        );
+        let parsed = parse_threading_headers(raw).expect("parse headers");
+        assert_eq!(parsed.message_id, "<first@example.com>");
+        assert_eq!(parsed.in_reply_to.as_deref(), Some("<parent@example.com>"));
+        assert_eq!(
+            parsed.references,
+            vec![
+                "<r1@example.com>".to_string(),
+                "<r2@example.com>".to_string(),
+                "<r3@example.com>".to_string()
+            ]
+        );
+        assert_eq!(
+            parsed.reply_to_addr.as_deref(),
+            Some("John.Doe@Example.com")
+        );
+        assert_eq!(parsed.from_addr.as_deref(), Some("alice@example.com"));
+
+        // LF-only 与无 Reply-To / From / In-Reply-To。
+        let parsed =
+            parse_threading_headers("message-id: <m@example.com>\n\nbody").expect("lf headers");
+        assert_eq!(parsed.message_id, "<m@example.com>");
+        assert_eq!(parsed.in_reply_to, None);
+        assert!(parsed.references.is_empty());
+        assert_eq!(parsed.reply_to_addr, None);
+        assert_eq!(parsed.from_addr, None);
+
+        // Reply-To 多个 / 含非法项 / 0 个均 None（不取第一个）。
+        for value in [
+            "a@example.com, b@example.com",
+            "a@example.com, bad@",
+            "group: a@example.com;",
+        ] {
+            let raw = format!("Message-ID: <m@example.com>\r\nReply-To: {value}\r\n\r\nbody");
+            let parsed = parse_threading_headers(&raw).expect("parse reply-to");
+            assert_eq!(parsed.reply_to_addr, None, "value={value}");
+        }
+        // From 取第一个合法地址（后续非法项忽略）。
+        let parsed = parse_threading_headers(
+            "Message-ID: <m@example.com>\r\nFrom: Bob <bob@example.com>, bad@\r\n\r\nbody",
+        )
+        .unwrap();
+        assert_eq!(parsed.from_addr.as_deref(), Some("bob@example.com"));
+    }
+
+    #[test]
+    fn parse_threading_headers_skips_invalid_tokens_and_requires_valid_message_id() {
+        let parsed = parse_threading_headers(
+            "Message-ID: junk <bad token> <ok@example.com>\r\nIn-Reply-To: bad <>\r\nReferences: <>\r\n\r\nbody",
+        )
+        .unwrap();
+        assert_eq!(parsed.message_id, "<ok@example.com>");
+        // 非法 token 忽略，结果为空。
+        assert_eq!(parsed.in_reply_to, None);
+        assert!(parsed.references.is_empty());
+
+        for raw in [
+            "Subject: no id\r\n\r\nbody",
+            "Message-ID: \r\n\r\nbody",
+            "Message-ID: <bad space@example.com>\r\n\r\nbody",
+            "Message-ID: <>\r\n\r\nbody",
+            "Message-ID: <a@example.com>\r\n\r\nbody",
+            "Message-ID: <a@example.com>",
+        ] {
+            if raw == "Message-ID: <a@example.com>\r\n\r\nbody" {
+                continue; // 正常情况由上面的测试覆盖
+            }
+            let err = parse_threading_headers(raw).expect_err("must reject");
+            assert!(matches!(err, Error::Protocol(_)), "raw={raw:?} err={err:?}");
+            assert!(!err.to_string().contains("a@example.com"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_threading_headers_enforces_size_token_and_control_limits() {
+        // 内容 998 接受，999 拒绝。
+        let ok_content = format!("{}@x", "a".repeat(996));
+        assert_eq!(ok_content.chars().count(), 998);
+        let ok_token = format!("<{ok_content}>");
+        let raw = format!("Message-ID: {ok_token}\r\n\r\nbody");
+        assert_eq!(parse_threading_headers(&raw).unwrap().message_id, ok_token);
+        let too_long = format!("Message-ID: <{}@x>\r\n\r\nbody", "a".repeat(997));
+        let err = parse_threading_headers(&too_long).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert!(!err.to_string().contains("aaaa"), "{err}");
+
+        // References 256 接受，257 拒绝。
+        let refs = (0..MAX_REFERENCES_TOKENS)
+            .map(|i| format!("<r{i}@example.com>"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let raw = format!("Message-ID: <m@example.com>\r\nReferences: {refs}\r\n\r\nbody");
+        assert_eq!(
+            parse_threading_headers(&raw).unwrap().references.len(),
+            MAX_REFERENCES_TOKENS
+        );
+        let refs = (0..MAX_REFERENCES_TOKENS + 1)
+            .map(|i| format!("<r{i}@example.com>"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let raw = format!("Message-ID: <m@example.com>\r\nReferences: {refs}\r\n\r\nbody");
+        let err = parse_threading_headers(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+
+        // 头块 >256 KiB 拒绝。
+        let padding = "x".repeat(MAX_HEADER_BLOCK_BYTES);
+        let raw = format!("Message-ID: <m@example.com>\r\nX-Pad: {padding}\r\n\r\nbody");
+        let err = parse_threading_headers(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+
+        // NUL/控制字符与非法行拒绝，错误不含值。
+        for raw in [
+            "Message-ID: <m@example.com>\r\nX: a\0b\r\n\r\nbody",
+            "Message-ID: <m@example.com>\r\nX: a\x01b\r\n\r\nbody",
+            " Message-ID: <m@example.com>\r\n\r\nbody",
+            "not a header\r\n\r\nbody",
+            "Message-ID: <m@example.com>\r\nX: a\rb\r\n\r\nbody",
+        ] {
+            let err = parse_threading_headers(raw).expect_err("must reject");
+            assert!(matches!(err, Error::Protocol(_)), "raw={raw:?} err={err:?}");
+            assert!(!err.to_string().contains("m@example.com"), "{err}");
+        }
+    }
+
+    fn assert_physical_lines_within_limit(raw: &[u8]) {
+        assert_crlf_only(raw);
+        let text = std::str::from_utf8(raw).expect("mime ascii/utf8");
+        for line in text.split("\r\n") {
+            assert!(
+                line.len() <= 998,
+                "header line exceeds 998 chars: len={} line={:?}",
+                line.len(),
+                &line[..line.len().min(80)]
+            );
+        }
+    }
+
+    #[test]
+    fn outbound_threading_headers_are_written_only_when_present_in_all_builders() {
+        let mut mail = base_mail();
+        let references = vec![
+            "<r1@example.com>".to_string(),
+            "<r2@example.com>".to_string(),
+        ];
+        mail.in_reply_to = Some("<parent@example.com>".to_string());
+        mail.references = references.clone();
+
+        let plain = build_fixed(&mail);
+        assert_crlf_only(&plain);
+        assert_eq!(
+            get_header(&plain, "In-Reply-To").as_deref(),
+            Some("<parent@example.com>")
+        );
+        assert_eq!(
+            get_header(&plain, "References").as_deref(),
+            Some("<r1@example.com> <r2@example.com>")
+        );
+
+        let draft = build_draft_mail(&mail).expect("draft");
+        assert_eq!(
+            get_header(&draft, "In-Reply-To").as_deref(),
+            Some("<parent@example.com>")
+        );
+        assert_eq!(
+            get_header(&draft, "References").as_deref(),
+            Some("<r1@example.com> <r2@example.com>")
+        );
+
+        let inner = build_smime_inner_mail(&mail).expect("inner");
+        assert_eq!(
+            get_header(&inner, "In-Reply-To").as_deref(),
+            Some("<parent@example.com>")
+        );
+        assert_eq!(
+            get_header(&inner, "References").as_deref(),
+            Some("<r1@example.com> <r2@example.com>")
+        );
+
+        let outer =
+            build_smime_outer(&mail, b"payload", "signed-data", "smime.p7s").expect("outer");
+        assert_eq!(
+            get_header(&outer, "In-Reply-To").as_deref(),
+            Some("<parent@example.com>")
+        );
+        assert_eq!(
+            get_header(&outer, "References").as_deref(),
+            Some("<r1@example.com> <r2@example.com>")
+        );
+
+        // 无字段时不写头。
+        let plain_absent = base_mail();
+        for raw in [
+            build_fixed(&plain_absent),
+            build_draft_mail(&plain_absent).unwrap(),
+            build_smime_inner_mail(&plain_absent).unwrap(),
+            build_smime_outer(&plain_absent, b"p", "signed-data", "smime.p7s").unwrap(),
+        ] {
+            assert!(get_header(&raw, "In-Reply-To").is_none());
+            assert!(get_header(&raw, "References").is_none());
+        }
+    }
+
+    #[test]
+    fn outbound_threading_header_validation_and_920_boundary() {
+        let max_content = "a".repeat(MAX_OUTBOUND_MESSAGE_ID_TOKEN_CHARS);
+        let max_token = format!("<{max_content}>");
+        let mut mail = base_mail();
+        mail.in_reply_to = Some(max_token.clone());
+        let raw = try_build_fixed(&mail).expect("920 accepted");
+        assert_eq!(
+            get_header(&raw, "In-Reply-To").as_deref(),
+            Some(max_token.as_str())
+        );
+        assert_physical_lines_within_limit(&raw);
+
+        let too_long = format!("<{}>", "a".repeat(MAX_OUTBOUND_MESSAGE_ID_TOKEN_CHARS + 1));
+        for bad in [
+            too_long,
+            "no-brackets".to_string(),
+            "<a@example.com> <b@example.com>".to_string(),
+            "<a@example.com>\r\nX-Injected: 1".to_string(),
+            "<a\0b>".to_string(),
+            "<a b>".to_string(),
+            "<a<b>".to_string(),
+            "<>".to_string(),
+            " <a@example.com>".to_string(),
+        ] {
+            let mut mail = base_mail();
+            mail.in_reply_to = Some(bad.clone());
+            let err = try_build_fixed(&mail).expect_err("invalid In-Reply-To");
+            assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+            assert!(!err.to_string().contains("X-Injected"), "{err}");
+            assert!(!err.to_string().contains("a@example.com"), "{err}");
+
+            let mut mail = base_mail();
+            mail.references = vec!["<ok@example.com>".to_string(), bad.clone()];
+            let err = try_build_fixed(&mail).expect_err("invalid References token");
+            assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn outbound_references_fold_without_splitting_tokens_or_exceeding_998() {
+        // 多个长 token，总长度远超 76 列，验证 mail-builder Raw 折行保留完整 token。
+        let tokens: Vec<String> = (0..40)
+            .map(|i| format!("<{}-{i}@example.com>", "x".repeat(200)))
+            .collect();
+        let mut mail = base_mail();
+        mail.in_reply_to = Some(format!("<{}@example.com>", "y".repeat(400)));
+        mail.references = tokens.clone();
+        let raw = try_build_fixed(&mail).expect("folded headers");
+        assert_physical_lines_within_limit(&raw);
+        let references = get_header(&raw, "References").expect("References header");
+        let unfolded: Vec<&str> = references.split_whitespace().collect();
+        assert_eq!(
+            unfolded,
+            tokens.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        // 确认确实发生了折行。
+        let text = std::str::from_utf8(&raw).unwrap();
+        let references_start = text.find("References:").expect("References position");
+        let references_end = text[references_start..]
+            .find("\r\n\r\n")
+            .map(|offset| references_start + offset)
+            .unwrap_or(text.len());
+        let block = &text[references_start..references_end];
+        assert!(block.contains("\r\n\t"), "expected folding: {block:?}");
+
+        // 单 token 接近 920 上限时物理行仍 ≤998。
+        let mut mail = base_mail();
+        mail.in_reply_to = Some(max_token_920());
+        let raw = try_build_fixed(&mail).expect("max token");
+        assert_physical_lines_within_limit(&raw);
+    }
+
+    fn max_token_920() -> String {
+        format!(
+            "<{}@example.com>",
+            "a".repeat(MAX_OUTBOUND_MESSAGE_ID_TOKEN_CHARS - "@example.com".len())
+        )
     }
 }

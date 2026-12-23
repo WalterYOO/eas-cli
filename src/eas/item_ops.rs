@@ -51,6 +51,10 @@ pub const BODY_TYPE_MIME: u8 = 4;
 pub const RAW_MIME_TRUNCATION_SIZE: u32 = 10_000_000;
 /// `AirSync:MIMESupport=2`：请求服务器返回原始 MIME。
 pub const MIME_SUPPORT_FULL: u8 = 2;
+/// P14 取回复线程头 MIME 的固定 `TruncationSize`（仅用于请求体；服务器不截断 MIME）。
+pub const DEFAULT_FETCH_MIME_TRUNCATION_SIZE: u32 = 500_000;
+/// P14 解码后 MIME Data 的最大字节数（64 MiB，防御性校验）。
+pub const MAX_MIME_FETCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// 按指定 `AirSyncBase:BodyPreference/Type` 构造取正文的 ItemOperations Fetch 请求（WBXML bytes）。
 pub fn build_fetch_body_request_with_type(
@@ -366,6 +370,132 @@ pub fn build_fetch_raw_mime_request(folder_id: &str, server_id: &str) -> Result<
     let fetch = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Fetch", fetch_children);
     let root = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "ItemOperations", vec![fetch]);
     Ok(encode(&root)?)
+}
+
+/// 构造 P14 取回复线程头的原始 MIME Fetch 请求（`MIMESupport=2` + `Type=4`）。
+///
+/// 与 P12 的 [`build_fetch_raw_mime_request`] 独立：固定使用
+/// [`DEFAULT_FETCH_MIME_TRUNCATION_SIZE`]（500000），不用于普通 `sync`。
+pub fn build_fetch_mime_request(folder_id: &str, server_id: &str) -> Result<Vec<u8>> {
+    let fetch_children = vec![
+        WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Store", "Mailbox"),
+        WbxmlNode::text(PAGE_AIRSYNC, "CollectionId", folder_id),
+        WbxmlNode::text(PAGE_AIRSYNC, "ServerId", server_id),
+        WbxmlNode::with_children(
+            PAGE_ITEM_OPERATIONS,
+            "Options",
+            vec![
+                WbxmlNode::text(PAGE_AIRSYNC, "MIMESupport", MIME_SUPPORT_FULL.to_string()),
+                WbxmlNode::with_children(
+                    PAGE_AIRSYNC_BASE,
+                    "BodyPreference",
+                    vec![
+                        WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", BODY_TYPE_MIME.to_string()),
+                        WbxmlNode::text(
+                            PAGE_AIRSYNC_BASE,
+                            "TruncationSize",
+                            DEFAULT_FETCH_MIME_TRUNCATION_SIZE.to_string(),
+                        ),
+                        WbxmlNode::text(PAGE_AIRSYNC_BASE, "AllOrNone", "0"),
+                    ],
+                ),
+            ],
+        ),
+    ];
+    let fetch = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Fetch", fetch_children);
+    let root = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "ItemOperations", vec![fetch]);
+    Ok(encode(&root)?)
+}
+
+/// 解析 P14 取回复线程头的 MIME Fetch 响应，返回原始 MIME 文本（严格 UTF-8）。
+///
+/// - 顶层 `ItemOperations:Status` 必须存在且为 1；`Response/Fetch:Status` 若存在必须为 1；
+/// - `Properties/AirSyncBase:Body` 与 `Data` 必须存在且非空；`Body/Type` 若存在必须为 4；
+/// - `Data` 的 `Text` 与 `Opaque` 均按严格 UTF-8 解码（非法 UTF-8 → [`Error::Protocol`]）；
+/// - 长度不超过 [`MAX_MIME_FETCH_BYTES`]，且必须包含头/正文分隔（`\r\n\r\n` 或 `\n\n`）；
+/// - 允许 `Truncated=1`（只取开头头块）。错误信息不含 MIME 内容或头值。
+pub fn parse_fetch_mime_response(bytes: &[u8]) -> Result<String> {
+    if bytes.is_empty() {
+        return Err(protocol_error(
+            "ItemOperations Fetch MIME response is empty",
+        ));
+    }
+    if bytes.len() > MAX_MIME_FETCH_BYTES {
+        return Err(protocol_error(format!(
+            "ItemOperations Fetch MIME response exceeds maximum size of {MAX_MIME_FETCH_BYTES} bytes"
+        )));
+    }
+    let nodes = decode_strict(bytes).map_err(|err| {
+        protocol_error(format!("invalid ItemOperations WBXML MIME response: {err}"))
+    })?;
+    let root = nodes
+        .iter()
+        .find(|node| node.page == PAGE_ITEM_OPERATIONS && node.name == Some("ItemOperations"))
+        .ok_or_else(|| protocol_error("ItemOperations response missing ItemOperations element"))?;
+    let top_status_node = root
+        .child_named(PAGE_ITEM_OPERATIONS, "Status")
+        .ok_or_else(|| protocol_error("ItemOperations response missing Status"))?;
+    let top_status_text = require_text_only(top_status_node, "ItemOperations Status")?;
+    let top_status = parse_status_code(top_status_text, "ItemOperations Status")?;
+    status::ensure_success("ItemOperations", top_status)?;
+
+    let fetch = root
+        .child_named(PAGE_ITEM_OPERATIONS, "Response")
+        .and_then(|response| response.child_named(PAGE_ITEM_OPERATIONS, "Fetch"))
+        .ok_or_else(|| protocol_error("ItemOperations response missing Response/Fetch"))?;
+    if let Some(fetch_status_node) = fetch.child_named(PAGE_ITEM_OPERATIONS, "Status") {
+        let fetch_status_text =
+            require_text_only(fetch_status_node, "ItemOperations Fetch Status")?;
+        let code = parse_status_code(fetch_status_text, "ItemOperations Fetch Status")?;
+        status::ensure_success("ItemOperations Fetch", code)?;
+    }
+    let properties = fetch
+        .child_named(PAGE_ITEM_OPERATIONS, "Properties")
+        .ok_or_else(|| protocol_error("ItemOperations Fetch response missing Properties"))?;
+    let body = properties
+        .child_named(PAGE_AIRSYNC_BASE, "Body")
+        .ok_or_else(|| protocol_error("ItemOperations Fetch response missing AirSyncBase:Body"))?;
+    if let Some(type_node) = body.child_named(PAGE_AIRSYNC_BASE, "Type") {
+        let type_text = require_text_only(type_node, "AirSyncBase:Body Type")?;
+        let body_type = type_text.trim().parse::<u8>().map_err(|_| {
+            protocol_error("AirSyncBase:Body has invalid Type (expected raw MIME Type=4)")
+        })?;
+        if body_type != BODY_TYPE_MIME {
+            return Err(protocol_error(format!(
+                "AirSyncBase:Body Type is {body_type}, expected raw MIME Type={BODY_TYPE_MIME}"
+            )));
+        }
+    }
+    let data_node = body
+        .child_named(PAGE_AIRSYNC_BASE, "Data")
+        .ok_or_else(|| protocol_error("AirSyncBase:Body missing Data"))?;
+    if !data_node.children.is_empty() {
+        return Err(protocol_error(
+            "AirSyncBase:Body Data contains child elements",
+        ));
+    }
+    let mime = match &data_node.value {
+        WbxmlValue::Text(text) => text.clone(),
+        WbxmlValue::Opaque(raw) => String::from_utf8(raw.clone())
+            .map_err(|_| protocol_error("AirSyncBase:Body Data is not valid UTF-8 MIME text"))?,
+        WbxmlValue::None => {
+            return Err(protocol_error("AirSyncBase:Body Data is empty"));
+        }
+    };
+    if mime.is_empty() {
+        return Err(protocol_error("AirSyncBase:Body Data is empty"));
+    }
+    if mime.len() > MAX_MIME_FETCH_BYTES {
+        return Err(protocol_error(format!(
+            "AirSyncBase:Body Data exceeds maximum size of {MAX_MIME_FETCH_BYTES} bytes"
+        )));
+    }
+    if !mime.contains("\r\n\r\n") && !mime.contains("\n\n") {
+        return Err(protocol_error(
+            "AirSyncBase:Body Data is missing header/body separator",
+        ));
+    }
+    Ok(mime)
 }
 
 fn protocol_error(message: impl Into<String>) -> Error {
@@ -1501,5 +1631,207 @@ mod tests {
         assert_eq!(BODY_TYPE_MIME, 4);
         assert_eq!(RAW_MIME_TRUNCATION_SIZE, 10_000_000);
         assert_eq!(MIME_SUPPORT_FULL, 2);
+        assert_eq!(DEFAULT_FETCH_MIME_TRUNCATION_SIZE, 500_000);
+        assert_eq!(MAX_MIME_FETCH_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn p14_fetch_mime_request_matches_golden_and_differs_from_p12() {
+        let expected = vec![
+            0x03, 0x01, 0x6A, 0x00, // header
+            0x00, 0x14, // SWITCH_PAGE ItemOperations (20)
+            0x45, // ItemOperations
+            0x46, // Fetch
+            0x47, 0x03, b'M', b'a', b'i', b'l', b'b', b'o', b'x', 0x00, 0x01, // Store Mailbox
+            0x00, 0x00, // SWITCH_PAGE AirSync (0)
+            0x52, 0x03, b'1', 0x00, 0x01, // CollectionId "1"
+            0x4D, 0x03, b'a', b'b', b'c', 0x00, 0x01, // ServerId "abc"
+            0x00, 0x14, // SWITCH_PAGE ItemOperations (20)
+            0x48, // Options
+            0x00, 0x00, // SWITCH_PAGE AirSync (0)
+            0x62, 0x03, b'2', 0x00, 0x01, // MIMESupport "2"
+            0x00, 0x11, // SWITCH_PAGE AirSyncBase (17)
+            0x45, // BodyPreference
+            0x46, 0x03, b'4', 0x00, 0x01, // Type "4"
+            0x47, 0x03, b'5', b'0', b'0', b'0', b'0', b'0', 0x00,
+            0x01, // TruncationSize 500000
+            0x48, 0x03, b'0', 0x00, 0x01, // AllOrNone "0"
+            0x01, // END BodyPreference
+            0x01, // END Options
+            0x01, // END Fetch
+            0x01, // END ItemOperations
+        ];
+        let built = build_fetch_mime_request("1", "abc").expect("build P14 request");
+        assert_eq!(built, expected);
+        assert_ne!(
+            built,
+            build_fetch_raw_mime_request("1", "abc").expect("build P12 request")
+        );
+        // 严格请求结构：Options 同时含 MIMESupport=2 与 Type=4/500000/0。
+        let nodes = crate::wbxml::decode(&built).expect("decode P14 request");
+        let options = nodes[0]
+            .find(PAGE_ITEM_OPERATIONS, "Options")
+            .expect("Options");
+        let names: Vec<(&str, Option<&str>)> = options
+            .children
+            .iter()
+            .map(|node| (node.name.unwrap_or(""), node.text_value()))
+            .collect();
+        assert_eq!(names[0], ("MIMESupport", Some("2")));
+        assert_eq!(
+            options
+                .find(PAGE_AIRSYNC_BASE, "TruncationSize")
+                .and_then(WbxmlNode::text_value),
+            Some("500000")
+        );
+        assert_eq!(
+            options
+                .find(PAGE_AIRSYNC_BASE, "Type")
+                .and_then(WbxmlNode::text_value),
+            Some("4")
+        );
+    }
+
+    fn p14_body_response(
+        top_status: &str,
+        fetch_status: Option<&str>,
+        body: Option<WbxmlNode>,
+    ) -> Vec<u8> {
+        let properties = body
+            .map(|body| WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Properties", vec![body]));
+        fetch_response(top_status, fetch_status, properties)
+    }
+
+    fn p14_data_body(data: WbxmlNode) -> WbxmlNode {
+        WbxmlNode::with_children(
+            PAGE_AIRSYNC_BASE,
+            "Body",
+            vec![WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", "4"), data],
+        )
+    }
+
+    #[test]
+    fn parses_p14_mime_response_text_opaque_and_allows_truncated() {
+        let mime = "Message-ID: <m1@example.com>\r\nSubject: 测试\r\n\r\nbody";
+        for data in [
+            WbxmlNode::text(PAGE_AIRSYNC_BASE, "Data", mime),
+            WbxmlNode::opaque(PAGE_AIRSYNC_BASE, "Data", mime.as_bytes().to_vec()),
+        ] {
+            let raw = p14_body_response("1", Some("1"), Some(p14_data_body(data)));
+            assert_eq!(parse_fetch_mime_response(&raw).expect("parse"), mime);
+        }
+        // LF-only 分隔也可；Truncated=1 允许只要头块完整。
+        let lf_mime = "Message-ID: <m2@example.com>\nSubject: x\n\nbody";
+        let body = WbxmlNode::with_children(
+            PAGE_AIRSYNC_BASE,
+            "Body",
+            vec![
+                WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", "4"),
+                WbxmlNode::text(PAGE_AIRSYNC_BASE, "Truncated", "1"),
+                WbxmlNode::text(PAGE_AIRSYNC_BASE, "Data", lf_mime),
+            ],
+        );
+        let raw = p14_body_response("1", None, Some(body));
+        assert_eq!(parse_fetch_mime_response(&raw).expect("parse"), lf_mime);
+        // Type 缺失时按规范可接受（只要求 Data 有效）。
+        let body = WbxmlNode::with_children(
+            PAGE_AIRSYNC_BASE,
+            "Body",
+            vec![WbxmlNode::text(PAGE_AIRSYNC_BASE, "Data", mime)],
+        );
+        let raw = p14_body_response("1", Some("1"), Some(body));
+        assert_eq!(parse_fetch_mime_response(&raw).expect("parse"), mime);
+    }
+
+    #[test]
+    fn p14_mime_response_rejects_status_type_utf8_and_missing_framing() {
+        let mime = "Message-ID: <m1@example.com>\r\n\r\nbody";
+        let sentinel = "P14_SENTINEL_HEADER_VALUE";
+        let valid_data = || WbxmlNode::text(PAGE_AIRSYNC_BASE, "Data", mime);
+        let cases: Vec<Vec<u8>> = vec![
+            p14_body_response("5", Some("1"), Some(p14_data_body(valid_data()))),
+            p14_body_response("1", Some("5"), Some(p14_data_body(valid_data()))),
+            p14_body_response(
+                "1",
+                Some("1"),
+                Some({
+                    let mut b = p14_data_body(valid_data());
+                    b.children[0] = WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", "1");
+                    b
+                }),
+            ),
+            p14_body_response(
+                "1",
+                Some("1"),
+                Some({
+                    let mut b = p14_data_body(valid_data());
+                    b.children[0] = WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", "x");
+                    b
+                }),
+            ),
+            p14_body_response(
+                "1",
+                Some("1"),
+                Some(p14_data_body(WbxmlNode::new(PAGE_AIRSYNC_BASE, "Data"))),
+            ),
+            p14_body_response(
+                "1",
+                Some("1"),
+                Some(p14_data_body(WbxmlNode::text(
+                    PAGE_AIRSYNC_BASE,
+                    "Data",
+                    "",
+                ))),
+            ),
+            p14_body_response(
+                "1",
+                Some("1"),
+                Some(p14_data_body(WbxmlNode::opaque(
+                    PAGE_AIRSYNC_BASE,
+                    "Data",
+                    vec![0xff, 0xfe],
+                ))),
+            ),
+            p14_body_response(
+                "1",
+                Some("1"),
+                Some(p14_data_body(WbxmlNode::text(
+                    PAGE_AIRSYNC_BASE,
+                    "Data",
+                    "no separator",
+                ))),
+            ),
+            p14_body_response("1", Some("1"), None),
+            // 缺少 Body.Type / 顶层 Status / Response 等结构错误。
+            encode_response(WbxmlNode::with_children(
+                PAGE_ITEM_OPERATIONS,
+                "ItemOperations",
+                vec![WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Status", "1")],
+            )),
+            encode_response(WbxmlNode::with_children(
+                PAGE_ITEM_OPERATIONS,
+                "ItemOperations",
+                vec![],
+            )),
+            Vec::new(),
+            b"not wbxml".to_vec(),
+        ];
+        for raw in cases {
+            let err = parse_fetch_mime_response(&raw).expect_err("must reject");
+            assert!(matches!(err, Error::Protocol(_)), "err={err:?}");
+            assert!(!err.to_string().contains(sentinel), "{err}");
+            assert!(!err.to_string().contains("Message-ID"), "{err}");
+            assert!(!err.to_string().contains(mime), "{err}");
+        }
+
+        // Data 带子元素 / 超长防御（构造接近上限不现实，直接检查常量与空响应错误）。
+        let nested = WbxmlNode::with_children(
+            PAGE_AIRSYNC_BASE,
+            "Data",
+            vec![WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", "4")],
+        );
+        let raw = p14_body_response("1", Some("1"), Some(p14_data_body(nested)));
+        let err = parse_fetch_mime_response(&raw).expect_err("nested data");
+        assert!(matches!(err, Error::Protocol(_)), "{err}");
     }
 }

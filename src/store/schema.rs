@@ -13,8 +13,9 @@ use crate::error::{Error, Result};
 ///
 /// - v1：初始 schema；
 /// - v2：`message` 增加 `body_html` / `html_state`（HTML 读信缓存）；
-/// - v3：`message` 增加 `body_is_html`（草稿原生正文类型标记）。
-pub const SCHEMA_VERSION: i64 = 3;
+/// - v3：`message` 增加 `body_is_html`（草稿原生正文类型标记）；
+/// - v4：`message` 增加 4 个可空线程头缓存列（P14 回复）。
+pub const SCHEMA_VERSION: i64 = 4;
 /// 数据目录名：macOS 为 `~/Library/Application Support/eas-cli`，
 /// Windows 为 `%LOCALAPPDATA%\eas-cli`。
 pub const DATA_DIR_NAME: &str = "eas-cli";
@@ -63,6 +64,19 @@ fn migrate(conn: &Connection, from_version: i64) -> Result<()> {
             conn.execute_batch(
                 "ALTER TABLE message ADD COLUMN body_is_html INTEGER NOT NULL DEFAULT 0;",
             )?;
+        }
+    }
+    if from_version < 4 {
+        // v3 -> v4：message 增加 4 个可空线程头缓存列（旧行默认 NULL）。
+        for column in [
+            "internet_message_id",
+            "in_reply_to",
+            "references_header",
+            "reply_to_addr",
+        ] {
+            if !message_has_column(conn, column)? {
+                conn.execute_batch(&format!("ALTER TABLE message ADD COLUMN {column} TEXT;"))?;
+            }
         }
     }
     Ok(())
@@ -150,6 +164,10 @@ CREATE TABLE IF NOT EXISTS message (
     body_html       TEXT,
     html_state      TEXT NOT NULL DEFAULT 'missing',
     body_is_html    INTEGER NOT NULL DEFAULT 0,
+    internet_message_id TEXT,
+    in_reply_to         TEXT,
+    references_header   TEXT,
+    reply_to_addr       TEXT,
     has_attachments INTEGER NOT NULL DEFAULT 0,
     smime           TEXT,
     UNIQUE(folder_id, server_id)
