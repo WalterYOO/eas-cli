@@ -5,6 +5,9 @@ mod cli;
 mod config;
 mod eas;
 mod error;
+// P15b 独立模块：解析入口由后续 15c–15f 接入，当前仅单测使用。
+#[allow(dead_code)]
+mod html_doc;
 mod html_text;
 mod keychain;
 mod mime;
@@ -1162,6 +1165,7 @@ fn process_smime_for_message(
                     account.email
                 )),
                 body_authoritative: false,
+                inner: None,
             },
             fetched: false,
         }),
@@ -5240,6 +5244,7 @@ mod tests {
             warning: Some("certificate chain was not verified".to_string()),
             error: None,
             body_authoritative: false,
+            inner: None,
         };
         let detail = format_message_detail_with_smime(&message, hint, Some(&result));
         assert!(detail.contains("ID: 8 (ServerId: 1:msg8)"));
@@ -5263,6 +5268,7 @@ mod tests {
             warning: None,
             error: Some("failed to decrypt: keychain locked".to_string()),
             body_authoritative: false,
+            inner: None,
         };
         let detail = format_message_detail_with_smime(&message, hint, Some(&failed));
         assert!(detail.contains("S/MIME: encrypted; unverified"));
@@ -5293,6 +5299,7 @@ mod tests {
             warning: None,
             error: None,
             body_authoritative: true,
+            inner: None,
         };
         let detail = format_message_detail_with_smime(&message, hint, Some(&authoritative));
         assert!(
@@ -5348,6 +5355,7 @@ mod tests {
             warning: None,
             error: None,
             body_authoritative: true,
+            inner: None,
         };
         let detail = format_message_detail_with_smime(&message, hint, Some(&authoritative));
         assert!(
@@ -5383,6 +5391,7 @@ mod tests {
             warning: None,
             error: None,
             body_authoritative: false,
+            inner: None,
         };
         assert_eq!(
             format_smime_status_line(&base),
@@ -6229,6 +6238,7 @@ mod tests {
             warning: None,
             error: None,
             body_authoritative: false,
+            inner: None,
         };
         let detail =
             format_html_message_detail(&message, Some("S/MIME encrypted message"), Some(&smime));
@@ -6248,6 +6258,7 @@ mod tests {
             warning: Some("certificate chain was not verified".to_string()),
             error: None,
             body_authoritative: false,
+            inner: None,
         };
         let output = ReadOutput {
             message: &message,

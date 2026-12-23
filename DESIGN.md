@@ -844,7 +844,7 @@ S/MIME（P8）
 - HTML 解析：使用 HTML5 DOM 解析器（`html5ever` 或等价，见 §3.2），UTF-8；不靠正则；缺失/畸形标签容错。
 - 表格：按 `<tr>/<td>/<th>` 构造网格；`rowspan`/`colspan` 展开为矩形网格（合并单元格内容重复填到覆盖到的格，并在 table block 的 `spans` 中保留源单元格 `{row,col,rowspan,colspan}` 以便追溯归属）；单元格内 `<br>`/`<p>` 归一为空格，空白归一。
   - `spans` 坐标语义：`row`、`col` 均为 **0-based**，相对于最终输出的数据网格（`rows`，已剔除表头行），指向合并源单元格左上角；仅输出 `rowspan>1 || colspan>1` 且源单元格落在数据行内的 span；覆盖到的格重复填同一文本；表头行内的合并已展开到 `headers`，不列入 `spans`。span 超出表边界时按实际剩余行列截断；非法/0 的 span 按 1 处理；单个 span 值 > `MAX_SPAN` 时截断为 `MAX_SPAN` 并记录 warning。
-  - **健壮性上限**：`MAX_TABLE_ROWS=2000`、`MAX_TABLE_COLS=200`、`MAX_TABLE_CELLS=100_000`、`MAX_SPAN=200`；单元格数按展开后的矩形网格 `rows * cols` 计；超过任一行/列/单元格上限时不建大网格，整表降级为顺序文本 blocks 并记录 warning（不得内存膨胀）。
+  - **健壮性上限**：`MAX_TABLE_ROWS=2000`、`MAX_TABLE_COLS=200`、`MAX_TABLE_CELLS=100_000`、`MAX_SPAN=200`、`MAX_TABLE_EXPANDED_TEXT_BYTES=16 MiB`；单元格数按展开后的矩形网格 `rows * cols` 计；合并单元格展开重复填入的文本与嵌套表展平/降级路径共用累计文本字节预算（按展开/复制前后的累计口径检查，在追加或克隆前计入），超过任一上限时不建大网格，整表降级为顺序文本 blocks 并记录 warning，降级路径同样受该预算约束（不得内存膨胀）。
   - 嵌套表格：`MAX_TABLE_NEST_DEPTH=3`（顶层表深度 0）；深度 ≤ 3 的嵌套表扁平化进外层单元格文本（按行拼接，行内单元格以空格连接，不生成嵌套 table block）；深度 > 3 或嵌套表自身超过上限时，该嵌套表按纯文本摊平进父单元格并记录 warning，外层表仍正常构建。
 - 表头判定（确定性优先级，仅用 DOM 结构与行内样式）：`<thead>` → 首行全部 `<th>` → 首行所有单元格全部为 `<b>/<strong>` 包裹或行内 `font-weight:bold`，或首行单元格具有统一的行内 `background-color` → 判为 `headers`。仅由 class/`<style>` 定义的表头样式不参与判定；未命中则 `headers=[]`，首行也保留在 `rows` 中。若 `<thead>` 含多行，先按上述网格展开，再对每列把自上而下的非空单元格文本按序去重（相邻/完全相同只保留一次）后用 `" / "` 连接为单行 `headers`；其余数据行进入 `rows`。测试需覆盖 class 样式表头（预期 `headers=[]`）、多行 `<thead>`、空单元格、合并单元格、大跨度超限与嵌套表格（含深度超限）。
 - 引用历史：识别常见引用容器/分隔（`-----原始邮件-----`、`blockquote`、Outlook/Coremail 引用块）并标记 `quoted: true`，便于 agent 区分新内容与旧上下文；无法可靠识别时保持原样不强行切分。

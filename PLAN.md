@@ -891,7 +891,7 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 ## P15 · 读信展示双模式（human / `--agent`）+ `--open` 可视化预览
 
 设计依据：[DESIGN.md](DESIGN.md) §6.1（read 双模式与 `--open`）、§6.1.6（S/MIME 内层 MIME）、§8.1、§3.1/§3.2（模块与依赖）、§2（正文承载格式抽样）。
-状态：**设计已定并经七轮 Codex 审查（2026-12-23）；15a/15b 开始实现**。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
+状态：**设计已定并经七轮 Codex 审查（2026-12-23）；15a/15b 已完成并合并；15c–15f 实现中**。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
 历史清理边界：真实 spike 邮件主题片段已从工作树移除（DESIGN §8.1 改为 `<redacted-subject>`，自 `aae4bee` 起生效），但其原文仍存在于 main 基线 `3ddf584` 及更早历史，以及本 P15 分支脱敏前提交 `e5db62d`、`efc5a51`、`d94a06a` 的 DESIGN.md 历史中。本轮按约定不重写历史；彻底清除需用户批准并重写所有受影响历史及引用，本文不复述主题内容。
 
 实现前置（协调者，联网）：
@@ -901,24 +901,24 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 ### 15a S/MIME 内层 MIME 保留（`smime.rs` 扩展；前置，先做）
 
 任务：
-- [ ] 解密（enveloped-data）与验签（signed-data / signed inner）成功后返回 `InnerMime { html, text, inline_parts, attachments, warnings }` 与 `InnerPart { content_id, filename, mime, size, data }`；`InnerPart.data` 始终在内存 `Vec<u8>` 持有（受 `MAX_MIME_TOTAL_BYTES=64 MiB` 限制），命令结束即释放，不落临时文件；不把解密明文写回 DB/日志。
-- [ ] MIME 树递归算法（复用 `MAX_MIME_DEPTH=16`，新增 `MAX_MIME_PARTS=1000`、`MAX_MIME_TOTAL_BYTES=64 MiB`，超限停止收集保留已有结果并 warning）：
+- [x] 解密（enveloped-data）与验签（signed-data / signed inner）成功后返回 `InnerMime { html, text, inline_parts, attachments, warnings }` 与 `InnerPart { content_id, filename, mime, size, data }`；`InnerPart.data` 始终在内存 `Vec<u8>` 持有（受 `MAX_MIME_TOTAL_BYTES=64 MiB` 限制），命令结束即释放，不落临时文件；不把解密明文写回 DB/日志。
+- [x] MIME 树递归算法（复用 `MAX_MIME_DEPTH=16`，新增 `MAX_MIME_PARTS=1000`、`MAX_MIME_TOTAL_BYTES=64 MiB`，超限停止收集保留已有结果并 warning）：
   - 叶子：`text/html`→`html`（首个非空）、`text/plain`→`text`（首个非空）、`image/*` 或带 `Content-ID`/`Content-Disposition: inline`→`inline_parts`、其余→`attachments`；`filename` 可空。
   - `multipart/alternative`：递归全部子 part，`html`/`text` 各取首个非空；`inline_parts`/`attachments` 合并并按 `(content_id,size,filename)` 去重；旧 `body_text` 仍 plain 优先。
   - `multipart/related`：`start` 参数指定 Content-ID 优先（大小写不敏感、去尖括号）否则第一个子 part 为正文；其余带 Content-ID → `inline_parts`，无 Content-ID → `attachments`。
   - `multipart/mixed`：首个能产生正文的子 part 为正文容器递归；其余按叶子归类；第二份 HTML/文本按附件并 warning。
   - 解密/验签后内层 MIME 中的 `multipart/signed`、opaque signedData（解出 eContent 后）递归视为权威内层；顶层 opaque signedData（结构内含 eContent，文件名可能是 smime.p7s）同样走权威内层；`enveloped-data` 解密后递归；仅无内嵌 eContent 的顶层 detached 签名走外层正文（不经过 `InnerMime` 路径）；`alternative(plain, related(html, cid))` 嵌套树由上述规则覆盖。
   - 只有纯文本时 `html=None` 并标注；只有 HTML 时 `text=None`；CID 去尖括号/空白后精确匹配，未命中做一次 ASCII 大小写不敏感匹配；不回退外层缓存正文/HTML。
-- [ ] 旧 `smime` JSON 与 `read --html` 加密行为保持兼容；内层附件在 `--agent` 以统一附件对象字段（`id:null`、`source:"smime_inner"`、`index` 0-based）暴露、在 `--open` 写入预览目录安全文件名（`InnerPart.mime`+扩展名+魔数三者一致且为 png/jpg/jpeg/gif/webp 光栅类型时 `attachment-<n>.<ext>` 并允许头栏链接，否则 `.bin` 且无 `a href`）；`download` 不扩展内层附件寻址（文档说明通过预览目录获取）。
-- [ ] 离线测试：加密 HTML+CID 图片+普通附件、纯文本加密、signed inner、验签失败但正文可读、`alternative(plain, related(html, cid))` 嵌套、related 无 CID 附件、mixed 多正文、part/字节上限、CID 大小写/未命中、旧 JSON/HTML 回归。
+- [x] 旧 `smime` JSON 与 `read --html` 加密行为保持兼容；内层附件在 `--agent` 以统一附件对象字段（`id:null`、`source:"smime_inner"`、`index` 0-based）暴露、在 `--open` 写入预览目录安全文件名（`InnerPart.mime`+扩展名+魔数三者一致且为 png/jpg/jpeg/gif/webp 光栅类型时 `attachment-<n>.<ext>` 并允许头栏链接，否则 `.bin` 且无 `a href`）；`download` 不扩展内层附件寻址（文档说明通过预览目录获取）。
+- [x] 离线测试：加密 HTML+CID 图片+普通附件、纯文本加密、signed inner、验签失败但正文可读、`alternative(plain, related(html, cid))` 嵌套、related 无 CID 附件、mixed 多正文、part/字节上限、CID 大小写/未命中、旧 JSON/HTML 回归。
 
 ### 15b HTML 文档 AST 与表格/文本规则（`html_doc.rs`，纯函数）
 
 任务：
-- [ ] 用 HTML5 DOM 解析器（非正则）实现内部 `DocAst`/`DocBlock`（不叫 `eas-doc-v1`，对外序列化仅在 `render/agent.rs` 为 `eas-blocks-v1`）：段落、列表、链接、强调/颜色摘要、内嵌图片（`cid:`/`content_id`/alt/文件名）、表格、`code`、引用标记 `quoted`；剥离 `<style>`/class/`<script>`/注释/隐藏 preheader；不解析外部/内嵌样式表。
-- [ ] 表格：`<tr>/<td>/<th>` 建网格；`rowspan`/`colspan` 展开重复填充并在 table block 附 `spans` 源单元格 `{row,col,rowspan,colspan}`（`row`/`col` 0-based，相对剔除表头后的 `rows` 数据网格；仅数据行内 `rowspan>1||colspan>1` 源单元格；表头合并展开进 `headers` 不列 spans；越界截断、非法/0 按 1、>MAX_SPAN 截断并 warning）；上限 `MAX_TABLE_ROWS=2000`/`MAX_TABLE_COLS=200`/`MAX_TABLE_CELLS=100_000`（按展开后网格）/`MAX_SPAN=200`，超限整表降级顺序文本块+warning；嵌套表扁平化进外层单元格文本，`MAX_TABLE_NEST_DEPTH=3`，超深/嵌套表超限按纯文本摊平进父单元格+warning；表头判定优先级 `<thead>` → 首行全 `<th>` → 首行全部 `<b>/<strong>` 或行内 bold 或统一行内背景色，多行 `<thead>` 展开后按列去重非空文本以 `" / "` 连接为单行 `headers`；仅 class/`<style>` 表头样式不参与（预期 `headers=[]`，首行保留 `rows`）。
-- [ ] 引用历史识别（`-----原始邮件-----`、`blockquote`、常见客户端引用容器）+ `quoted: true`；解析失败/空 HTML 回退 `html_text::html_to_text`；纯文本生成段落/`code`；共享文本净化清理 C0/C1（保留 `\n`/`\t`）。
-- [ ] 单测：CJK、合并单元格（含 spans 0-based 坐标）、大跨度超限、空单元格、嵌套表（含深度超限）、多行 `<thead>`、class 样式表头、实体/畸形 HTML、引用识别、控制字符。
+- [x] 用 HTML5 DOM 解析器（非正则）实现内部 `DocAst`/`DocBlock`（不叫 `eas-doc-v1`，对外序列化仅在 `render/agent.rs` 为 `eas-blocks-v1`）：段落、列表、链接、强调/颜色摘要、内嵌图片（`cid:`/`content_id`/alt/文件名）、表格、`code`、引用标记 `quoted`；剥离 `<style>`/class/`<script>`/注释/隐藏 preheader；不解析外部/内嵌样式表。
+- [x] 表格：`<tr>/<td>/<th>` 建网格；`rowspan`/`colspan` 展开重复填充并在 table block 附 `spans` 源单元格 `{row,col,rowspan,colspan}`（`row`/`col` 0-based，相对剔除表头后的 `rows` 数据网格；仅数据行内 `rowspan>1||colspan>1` 源单元格；表头合并展开进 `headers` 不列 spans；越界截断、非法/0 按 1、>MAX_SPAN 截断并 warning）；上限 `MAX_TABLE_ROWS=2000`/`MAX_TABLE_COLS=200`/`MAX_TABLE_CELLS=100_000`（按展开后网格）/`MAX_SPAN=200`/`MAX_TABLE_EXPANDED_TEXT_BYTES=16 MiB`（合并展开文本与嵌套表展平/降级累计字节预算，追加/克隆前检查），超限整表降级顺序文本块+warning，降级路径同受预算约束；嵌套表扁平化进外层单元格文本，`MAX_TABLE_NEST_DEPTH=3`，超深/嵌套表超限按纯文本摊平进父单元格+warning；表头判定优先级 `<thead>` → 首行全 `<th>` → 首行全部 `<b>/<strong>` 或行内 bold 或统一行内背景色，多行 `<thead>` 展开后按列去重非空文本以 `" / "` 连接为单行 `headers`；仅 class/`<style>` 表头样式不参与（预期 `headers=[]`，首行保留 `rows`）。
+- [x] 引用历史识别（`-----原始邮件-----`、`blockquote`、常见客户端引用容器）+ `quoted: true`；解析失败/空 HTML 回退 `html_text::html_to_text`；纯文本生成段落/`code`；共享文本净化清理 C0/C1（保留 `\n`/`\t`）。
+- [x] 单测：CJK、合并单元格（含 spans 0-based 坐标）、大跨度超限、空单元格、嵌套表（含深度超限）、多行 `<thead>`、class 样式表头、实体/畸形 HTML、引用识别、控制字符。
 
 ### 15c 读信 Fetch 策略、CLI 模式与兼容矩阵（`service/read.rs`、`cli.rs`、`main.rs`）
 
