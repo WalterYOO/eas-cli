@@ -27,6 +27,7 @@
 
 ### 验证
 
+- 2026-12-23 真实环境验收（P11c，自发自收）：`draft new` 纯文本/HTML、替换式 `draft edit`、`draft send`（收件箱收到、草稿删除、永久清理测试信）、`draft delete`（含短正文 `"x"` 与 HTML 草稿）全链通过；草稿箱基线 7 封且 server_id 集合不变，Drafts/Inbox/Sent/Trash 无 `P11c` 测试残留；`draft` 子命令帮助与 `skills/eas-cli/SKILL.md`、`skills/eas-cli/references/commands.md` 一致。可选 `--sign/--encrypt` 未实测（未配置 S/MIME 身份），详见 `docs/eas-notes.md`。
 - 2026-12-23 离线（P11b，五轮审查整改后；合并 main 的 P12b 后复跑）：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（P11b 分支单元 625 + CLI 12；合并后单元 667 + CLI 19 通过）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
 
 ## [0.1.2] - 2026-12-23
