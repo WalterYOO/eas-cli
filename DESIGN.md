@@ -639,7 +639,7 @@ cert_thumbprint  = "AABB..."              # 可选（Windows）；指定 Current
 - `eas-cli login` 交互输入（不回显）→ 写系统凭据存储；`--password-stdin` 供自动化
 - 环境变量 `EAS_PASSWORD` 可覆盖（测试/脚本用，文档中注明不安全）
 - 密码永不写入 config/db/日志；错误输出里对 Authorization 与密码做脱敏
-- 密码来源（一次性引导）：Obsidian 笔记 `个人/账号/邮箱.md` 里的「Mac 专用密码」；客户端运行时不依赖 Obsidian
+- 密码来源（一次性引导）：密码管理器笔记中的「Mac 专用密码」（仅手动查阅）；客户端运行时不依赖该笔记
 
 ---
 
@@ -827,7 +827,7 @@ S/MIME（P8）
   - **头信息栏（受信任外壳）**：主题、From、To、Cc、时间、S/MIME 状态（明文/签名/加密 + 验签结果）、附件列表（文件名、大小、内嵌/普通标记）、warnings；所有头栏动态文本必须做 HTML 转义；头栏由 CLI 生成、不经正文 allowlist，但头栏中的本地链接只能由 CLI 按本地 `message_id`/`attachment_id` 从 DB 解析路径生成，不接受邮件内容提供的任意路径或 URL（这是头栏与正文 allowlist 的明确边界）。
   - **正文区**：**净化后的原 HTML DOM**（保留原排版/样式/表格/颜色；不是 `html_doc` 的 AST），纯文本邮件用严格转义的 `<pre>` 等宽显示，写入独立文件 `body.html`。
   - **内嵌图片**：把正文引用的 `cid:` 内嵌附件取回（本地 `local_path` 优先，否则幂等 ItemOperations Fetch），仅当附件声明/嗅探为光栅类型（png/jpeg/gif/webp，校验魔数）时改写 `cid:` 为 `data:image/(png|jpeg|gif|webp);base64,...` 内嵌 URI（不写 `file:` 路径，避免 CSP 需要放开任意本地文件）；SVG 或非光栅类型不内嵌，显示占位并记 warning。
-  - **普通附件与 S/MIME 内层附件**：普通附件只列清单，不自动下载全部内容；给出 `eas-cli download --id <message_id> <attach-id>` 提示（带 `--id` 避免 seq 漂移）。头栏本地打开链接必须同时满足：实际文件已本地缓存、声明 MIME（普通附件来自 DB 元数据，内层来自 `InnerPart.mime`）与规范化扩展名一致、且文件头魔数匹配 `PREVIEW_OPENABLE_EXTS={png,jpg,jpeg,gif,webp}` 中的光栅类型（三者一致；路径由 DB 或预览目录解析，不信任邮件文件名）。任一不符/未知/非光栅类型一律不生成 `a href`：普通附件只显示文件名/大小与下载提示；S/MIME 内层附件写入预览目录安全文件名 `attachment-<n>.<ext>`（仅验证通过的光栅类型用对应扩展名，其余一律 `.bin`），头栏只显示文件名/大小与所在预览目录。HTML/XHTML/SVG/XML/JS/宏文档/PDF 等主动内容类型一律不进入可点击白名单；声明与内容不符的伪装文件同样不入白名单。离线测试覆盖伪装 `.txt` 实为 HTML、扩展名/MIME/魔数不一致、PDF/SVG/JS/宏文档及内层主动附件均无 `a href` 且落盘 `.bin`。
+  - **普通附件与 S/MIME 内层附件**：普通附件只列清单，不自动下载全部内容；给出 `eas-cli download --id <message_id> <attach-id>` 提示（带 `--id` 避免 seq 漂移）。当前 DB attachment 表与 `Attachment` 模型没有 MIME 字段（`parse_attachment` 也未解析 `ContentType`），且 P12 不新增 SQLite schema，因此普通附件一律 fail-closed：即使本地已缓存也不生成头栏 `a href`，只保留原缓存路径、显示文件名/大小与下载提示，不复制为 `.bin`。S/MIME 内层附件有 `InnerPart.mime`：仅当 `InnerPart.mime`、规范化扩展名与文件头魔数三者一致且属于 `PREVIEW_OPENABLE_EXTS={png,jpg,jpeg,gif,webp}` 光栅类型时，写入 `attachment-<n>.<ext>` 并在头栏提供 `file://` 链接；否则写入 `attachment-<n>.bin` 且不生成 `a href`，只显示文件名/大小与所在预览目录（后续若为 schema 增加 `content_type`，才可按同样规则启用普通附件链接）。HTML/XHTML/SVG/XML/JS/宏文档/PDF 等主动内容类型一律不可点击；声明与内容不符的伪装文件同样不入白名单。离线测试覆盖普通附件全部无 `a href` 且不产生 `.bin`，以及内层伪装 `.txt` 实为 HTML、扩展名/MIME/魔数不一致、PDF/SVG/JS/宏文档及主动内容附件均无 `a href` 且落盘 `.bin`。
 - **正文净化（allowlist，基于 DOM 解析器，不用 blocklist/正则）**：
   - 仅允许安全标签白名单（结构/排版/表格/链接/图片/列表/引用/`style` 等）；剥离 `script`、`iframe`、`frame`、`object`、`embed`、`form`/输入控件、`base`、`meta`（含 http-equiv=refresh）、`link`、`svg`、`math`、`template`、`noscript` 等危险/外部加载标签及未知标签（可保留其安全文本）；
   - 仅允许安全属性白名单（`style`、`href`、`src`、`alt`、`title`、`width`、`height`、`colspan`、`rowspan`、`dir`、`lang`、`class` 等）；剥离所有 `on*` 事件、`srcdoc`、`srcset`、`formaction`、`ping`、`background` 及 `javascript:`/`vbscript:`/`data:text/html` 等危险 URL；`a href` 仅允许 `http`/`https`/`mailto` 并加 `rel="noopener noreferrer"`；`img src` 仅允许光栅图片 `data:image/(png|jpeg|gif|webp)`（`cid:` 已改写为 data URI；远程 https 图片经 `--allow-remote` 单独恢复），禁止任意 `file:` 路径（正文中不出现任何本地文件链接）；
@@ -837,7 +837,7 @@ S/MIME（P8）
 - **预览文件管理**：
   - 根路径 `<数据目录>/preview/<account_hash>/`；最终目录 `<message_id>-<server_id_hash>/`；构建临时目录 `.tmp-<message_id>-<server_id_hash>-<pid>-<nonce>/`；替换备份 `.old-<message_id>-<server_id_hash>-<nonce>/`；锁文件 `<数据目录>/preview/<account_hash>/.locks/<message_id>-<server_id_hash>.lock`（持久零字节文件，Unix 0600 / Windows 受保护 DACL；启动清理不删除锁文件，避免 unlink/recreate 竞态；`account_hash`/`server_id_hash` 为稳定哈希，避免跨账号/ID 复用冲突）。最终目录含 marker `.eas-cli-preview.json`（`version`、`tool:"eas-cli-preview"`、`account_hash`、`folder_id`、`message_id`、`server_id`、`server_id_hash`、`created_at`）、`index.html`、`body.html` 与 S/MIME 内层附件安全文件（`attachment-<n>.<ext>`，仅校验通过的光栅类型用扩展名，其他 `.bin`）；marker 最后写入并在替换前校验字段与目录名一致。
   - Unix 0700 目录 / 0600 文件；Windows 用 `secure_fs` 受保护 DACL 并拒绝 symlink/junction/reparse point；持锁后在同级临时目录构建；**替换协议**：若最终目录存在，先 rename 为 `.old-*` → rename 临时目录为最终目录 → 删除 `.old-*`；若第二次 rename 失败则把 `.old-*` 还原为最终目录、删除临时目录并保留旧预览；若还原也失败，留待下次启动按 `.old-*` 规则恢复。备份 `.old-*` 恢复前必须校验其 marker 的 `tool/account_hash/message_id/server_id_hash` 与 `.old` 目录名及父 `account_hash` 一致；marker 无效/不匹配的 `.old-*` 不恢复也不删除。
-  - **锁与崩溃恢复**：使用 OS 级排他文件锁（Rust std `File::try_lock`，Unix flock / Windows LockFileEx；无需新增 crate），进程崩溃或退出时由内核自动释放，不存在陈旧锁或基于删除/owner token 的 TOCTOU 竞态。获取：open/create 锁文件后 `try_lock`；失败时每 100ms 轮询最多 `PREVIEW_LOCK_TIMEOUT_SECS=30`，超时报错（exit 1）且不破坏已有最终目录。建临时目录、替换、回滚及启动清理的条目操作都必须在持有对应 key 排他锁时进行；启动清理对候选 `.tmp`/`.old`/超期最终目录先 `try_lock`，拿不到（有活动进程）跳过；拿到后在锁内重新校验条目存在与名称格式再操作。`--open` 启动清理只作用于 `<数据目录>/preview/<account_hash>/` 下本工具命名格式的条目：删除无活动锁的 `.tmp-*`；`.old-*` 在最终目录缺失且 marker 校验一致时恢复为最终目录，最终已存在且 marker 校验一致则删除；无法占锁或 marker 无效的条目跳过。
+  - **锁与崩溃恢复**：使用 OS 级排他文件锁（Rust std `File::try_lock`，Unix flock / Windows LockFileEx；无需新增 crate），进程崩溃或退出时由内核自动释放，不存在陈旧锁或基于删除/owner token 的 TOCTOU 竞态。获取：open/create 锁文件后 `try_lock`；失败时每 100ms 轮询最多 `PREVIEW_LOCK_TIMEOUT_SECS=30`，超时报错（exit 1）且不破坏已有最终目录。建临时目录、替换、回滚及启动清理的条目操作都必须在持有对应 key 排他锁时进行；启动清理对候选 `.tmp`/`.old`/超期最终目录先 `try_lock`，拿不到（有活动进程）跳过；拿到后在锁内重新校验条目存在与名称格式再操作。`--open` 启动清理只作用于 `<数据目录>/preview/<account_hash>/` 下本工具命名格式的条目：取得对应 key 排他锁后，在锁内复核并删除 `.tmp-*`；`.old-*` 在最终目录缺失且 marker 校验一致时恢复为最终目录，最终已存在且 marker 校验一致则在锁内删除；无法占锁或 marker 无效的条目跳过。
   - 保留期固定常量 `PREVIEW_RETENTION_DAYS=7`；同封重开替换旧目录；启动清理仅删除持锁且 marker 校验通过（工具标识、account_hash、message_id/server_id_hash 与目录名一致）且 `created_at` 超过保留期的最终目录，marker 无效/不匹配的目录不碰；不碰其它目录/文件；不把解密明文/预览内容写回 SQLite。
 - **浏览器启动与输出**：macOS `open <file>`；Windows `ShellExecuteW`（`windows-sys` 增补 `Win32_UI_Shell`）；Linux 尝试 `xdg-open`（best-effort、不在 P12 验收范围）。启动失败仍输出 `preview: <绝对路径>` + warning，退出码 0；启动成功输出 `opened: <绝对路径>`。为脚本提供 `--open --print-path`：生成预览但不启动浏览器，stdout 仅输出一行绝对路径（无其它装饰，便于稳定解析）；测试通过可注入 launcher 断言路径/内容，不实际拉起浏览器。
 - **降级与退出码**：无 HTML 的纯文本邮件生成 `<pre>` 页面；S/MIME 解密/验签失败沿用现有 `read` 行为（展示错误/warning 且 exit 0，不崩溃）；单个内嵌图片取回失败在该位置占位并在头栏 warning，页面仍生成（exit 0）；正文 Fetch/认证/网络失败沿用 `read` 既有非零错误码。
@@ -859,7 +859,7 @@ S/MIME（P8）
   - CID 匹配：`Content-ID` 与 `cid:` 引用均去掉尖括号与首尾空白后精确匹配；未命中时做一次 ASCII 大小写不敏感匹配；仍未命中则显示占位 + warning。文件名先做安全清理，预览落盘使用内部安全名（§6.1.5）。
 - **内层附件与输出**：
   - `read --agent` 把它们列入 `attachments`（`source:"smime_inner", id:null, index:<0-based>`，字段见 §6.1.4）与 `inline_images`（正文引用到的）；不新增数据库行、不分配 DB attachment id；
-  - `read --open` 把内层附件（含普通附件与内嵌图片）写入预览目录的内部安全文件名并在头栏列出/链接；`download` 子命令本阶段不扩展寻址内层附件（它们不在 DB，文档说明可通过 `--open` 预览目录获取）；
+  - `read --open` 把内层附件（含普通附件与内嵌图片）写入预览目录的内部安全文件名并在头栏列出；仅校验通过的光栅类型（`InnerPart.mime`+扩展名+魔数一致）提供可点击链接，其余只显示文件名/大小/目录位置（不生成 `a href`，详见 §6.1.5）；`download` 子命令本阶段不扩展寻址内层附件（它们不在 DB，文档说明可通过 `--open` 预览目录获取）；
   - 既有 `--html` / `--json` 行为保持兼容：`--html` 对加密邮件继续沿用现有“跳过外层 body fetch + S/MIME 提示/不输出外层 HTML”的语义（不因 P12 改成解密 HTML），`--json` 的 `smime` 结构不变；P12 新模式（默认 human/`--agent`/`--open`）使用 `InnerMime`。
 - **生命周期与安全**：`InnerPart.data`/`InnerMime` 仅在内存或 0700/0600 临时文件存活于命令执行期间，结束即清理（Windows 受保护 DACL）；不把解密明文写回 SQLite/日志；预览页只写入用户显式 `--open` 的预览目录并按 §6.1.5 生命周期清理；错误信息仍脱敏。
 - **测试**：合成样本覆盖加密含 HTML+CID 图片+普通附件、纯文本加密、signed inner、验签失败但正文可读、`alternative(plain, related(html, cid))` 嵌套树、related 无 CID 附件、mixed 多正文、part/字节上限、CID 大小写/未命中、`--json`/`--html` 旧兼容、`--agent`/`--open` 新路径。

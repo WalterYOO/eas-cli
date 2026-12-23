@@ -77,7 +77,7 @@
 
 ## P11a 草稿实测（2026-12-23）
 
-测试脚本（仅本地 scratch，不入库）：`~/scratch/2026-12-21-eas-spike/spike8_draft.py`、`spike8_probe.py`、`spike8_mime.py`、`spike8_change.py`、`spike8_change2.py`、`spike8_incr.py`。所有测试项使用合成前缀 `EAS-SPIKE-P11A-*`，测试后全部清理（草稿箱恢复基线 7 封、收件箱/已删除无前缀残留）。
+测试脚本（仅本地 scratch，不入库）：`<local-spike-dir>/spike8_draft.py`、`spike8_probe.py`、`spike8_mime.py`、`spike8_change.py`、`spike8_change2.py`、`spike8_incr.py`。所有测试项使用合成前缀 `EAS-SPIKE-P11A-*`，测试后全部清理（草稿箱恢复基线 7 封、收件箱/已删除无前缀残留）。
 
 - **文件夹**：Drafts `id=2`（type=3）、Inbox `id=1`（type=2）、Trash `id=4`（type=4）。
 - **Drafts Sync 过滤**：同一账号草稿箱共 7 封（DateReceived 2025-03-22 ～ 2026-12-08，其中 1 封带附件）。`FilterType=0` 返回 7 封；`FilterType=6` 只返回 2 封（2026-10-14 ～ 2026-12-08）。→ 草稿箱同步必须 `FilterType=0`。
