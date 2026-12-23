@@ -2135,4 +2135,71 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
             .unwrap_or_default()
             .contains("<p>Wrapped</p>"));
     }
+
+    #[test]
+    fn signed_mime_wrapped_opaque_p7s_conflicting_smime_type_uses_der_oid() {
+        let opaque_content =
+            b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>Authoritative OID</p>\r\n";
+        let der = opaque_signed_p7s(opaque_content);
+        let wrapped = {
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&der);
+            format!(
+                "Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
+            )
+        };
+        let (db, store, folder_id) = setup("signed_wrapped_conflicting_smime_type");
+        let p7s_path = db.dir.join("smime.p7s");
+        fs::write(&p7s_path, wrapped.as_bytes()).unwrap();
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:signed-wrapped-conflicting",
+            Some("stale external body"),
+            Some("signed"),
+            vec![attachment(
+                "smime.p7s",
+                "ref-p7s",
+                Some(wrapped.len() as u32),
+            )],
+        );
+        mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
+        let message = store.get_message(id).unwrap().unwrap();
+        let runner = MockRunner::new(|_program, args| {
+            if args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=CA\n".to_vec(),
+                ));
+            }
+            assert!(
+                !args.iter().any(|arg| arg == "-content"),
+                "must use opaque verification, args={args:?}"
+            );
+            assert!(args.iter().any(|arg| arg == "-verify"), "args={args:?}");
+            fs::write(arg_value(args, "-out").unwrap(), opaque_content).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let transport = MockTransport::new(vec![]);
+        let outcome = decrypt_message(
+            &store,
+            &identity_for_message(&store, id),
+            &transport,
+            &message,
+            &openssl_verify_config(),
+            &runner,
+        )
+        .expect("verify wrapped conflicting opaque");
+        assert_eq!(outcome.result.status, SmimeStatus::Verified);
+        assert!(outcome.result.body_authoritative);
+        assert_eq!(
+            outcome.result.body_text.as_deref().map(str::trim),
+            Some("Authoritative OID")
+        );
+        let inner = outcome.result.inner_mime().expect("inner mime");
+        assert_eq!(
+            inner.html.as_deref().map(str::trim),
+            Some("<p>Authoritative OID</p>")
+        );
+    }
 }

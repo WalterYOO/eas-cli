@@ -1435,24 +1435,36 @@ pub(crate) fn top_level_opaque_signed_data_der(bytes: &[u8]) -> Option<Vec<u8>> 
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !(smime_type.is_empty() || smime_type == "signed-data") {
-        return None;
-    }
     let der = decode_cte(
-        &entity.body,
+        entity.body,
         header_value(&entity.headers, "content-transfer-encoding"),
     )
     .ok()
     .and_then(|raw| normalize_der_bytes(&raw).ok())?;
-    signed_data_has_embedded_content(&der).then_some(der)
+    match cms_content_info_kind(&der) {
+        Some(CmsContentKind::SignedData) => {
+            return signed_data_has_embedded_content(&der).then_some(der)
+        }
+        Some(CmsContentKind::EnvelopedData) => return None,
+        None => {}
+    }
+    if smime_type.is_empty() || smime_type == "signed-data" {
+        signed_data_has_embedded_content(&der).then_some(der)
+    } else {
+        None
+    }
 }
 
 fn normalize_der_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    normalize_der_vec(bytes.to_vec())
+}
+
+fn normalize_der_vec(bytes: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
     if bytes.is_empty() {
         return Err("signature data is empty".to_string());
     }
     if bytes.first() == Some(&0x30) {
-        return Ok(bytes.to_vec());
+        return Ok(bytes);
     }
     let cleaned: Vec<u8> = bytes
         .iter()
@@ -1489,13 +1501,23 @@ pub fn verify_detached_p7s_candidates(
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
 ) -> VerifyOutcome {
+    let refs: Vec<&[u8]> = candidates.iter().map(Vec::as_slice).collect();
+    verify_detached_p7s_slices(sig_der, &refs, config, runner)
+}
+
+fn verify_detached_p7s_slices(
+    sig_der: &[u8],
+    candidates: &[&[u8]],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+) -> VerifyOutcome {
     let der = match normalize_der_bytes(sig_der) {
         Ok(der) => der,
         Err(message) => return VerifyOutcome::error(SmimeVerifyStatus::Unverified, message),
     };
     #[cfg(windows)]
     if config.pfx_path.is_none() {
-        return crate::smime_windows::verify_detached_native(&der, candidates, config);
+        return crate::smime_windows::verify_detached_slices_native(&der, candidates, config);
     }
     let signer = extract_signer_info(&der, runner);
 
@@ -1825,9 +1847,9 @@ pub(crate) fn verify_opaque_signed_data(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MimeEntity {
+struct MimeEntity<'a> {
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    body: &'a [u8],
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1877,38 +1899,64 @@ fn sniff_mime_headers(raw: &[u8]) -> bool {
     if raw.iter().take(4096).any(|byte| *byte == 0) {
         return false;
     }
-    let text = String::from_utf8_lossy(raw);
     let mut first = true;
-    for line in text.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.trim().is_empty() {
+    let mut pos = 0;
+    while pos < raw.len() {
+        let (line, next) = line_slice(raw, pos);
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             break;
         }
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if matches!(line.first(), Some(b' ' | b'\t')) {
             if first {
                 return false;
             }
+            pos = next;
             continue;
         }
-        let Some(name) = header_name(line) else {
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
             if first {
                 return false;
             }
+            pos = next;
             continue;
         };
+        let raw_name = &line[..colon];
+        let mut start = 0;
+        while start < raw_name.len() && raw_name[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        let mut end = raw_name.len();
+        while end > start && raw_name[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let name = &raw_name[start..end];
+        if name.is_empty()
+            || !name
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
+        {
+            if first {
+                return false;
+            }
+            pos = next;
+            continue;
+        }
         first = false;
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "content-type"
-                | "mime-version"
-                | "content-transfer-encoding"
-                | "content-disposition"
-                | "content-id"
-                | "content-description"
-        ) {
+        const KNOWN: [&[u8]; 6] = [
+            b"content-type",
+            b"mime-version",
+            b"content-transfer-encoding",
+            b"content-disposition",
+            b"content-id",
+            b"content-description",
+        ];
+        if KNOWN
+            .iter()
+            .any(|known| name.len() == known.len() && name.eq_ignore_ascii_case(known))
+        {
             return true;
         }
+        pos = next;
     }
     false
 }
@@ -1969,21 +2017,18 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
-fn parse_entity(bytes: &[u8]) -> std::result::Result<MimeEntity, String> {
+fn parse_entity<'a>(bytes: &'a [u8]) -> std::result::Result<MimeEntity<'a>, String> {
     if looks_like_mime(bytes) {
         let (header_bytes, body) = match split_header_body(bytes) {
             Some((headers, body)) => (headers, body),
             None => (bytes, &[][..]),
         };
         let headers = parse_headers(header_bytes)?;
-        Ok(MimeEntity {
-            headers,
-            body: body.to_vec(),
-        })
+        Ok(MimeEntity { headers, body })
     } else {
         Ok(MimeEntity {
             headers: Vec::new(),
-            body: bytes.to_vec(),
+            body: bytes,
         })
     }
 }
@@ -2317,7 +2362,7 @@ fn decode_body_text(entity: &MimeEntity) -> std::result::Result<String, String> 
     let (_, params) = parse_content_type(content_type);
     let charset = param_value(&params, "charset");
     let encoding = header_value(&entity.headers, "content-transfer-encoding");
-    let decoded = decode_cte(&entity.body, encoding)?;
+    let decoded = decode_cte(entity.body, encoding)?;
     Ok(decode_charset(&decoded, charset))
 }
 
@@ -2349,7 +2394,7 @@ fn extract_entity_text(
             )
         };
         if subtype == "alternative" {
-            let mut scanner = MultipartParts::new(&entity.body, boundary);
+            let mut scanner = MultipartParts::new(entity.body, boundary);
             while let Some(raw) = scanner.next_part() {
                 let part = parse_entity(raw)?;
                 if child_type(&part) == "text/plain" {
@@ -2362,7 +2407,7 @@ fn extract_entity_text(
                 }
             }
             scanner.status()?;
-            let mut scanner = MultipartParts::new(&entity.body, boundary);
+            let mut scanner = MultipartParts::new(entity.body, boundary);
             while let Some(raw) = scanner.next_part() {
                 let part = parse_entity(raw)?;
                 if child_type(&part) == "text/html" {
@@ -2377,7 +2422,7 @@ fn extract_entity_text(
             scanner.status()?;
         }
         let mut fallback: Option<String> = None;
-        let mut scanner = MultipartParts::new(&entity.body, boundary);
+        let mut scanner = MultipartParts::new(entity.body, boundary);
         while let Some(raw) = scanner.next_part() {
             let part = parse_entity(raw)?;
             if is_signature_part(&part) {
@@ -2434,9 +2479,11 @@ pub(crate) fn body_text_from_content(bytes: &[u8]) -> std::result::Result<Option
     }
 }
 
-fn parse_multipart_signed_parts(
-    entity: &MimeEntity,
-) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
+/// 借用输入切片返回 `multipart/signed` 的第一个（正文）与第二个（签名）part；
+/// 扫描过程不复制 part body，调用方必须先检查预算再解码/验签。
+fn parse_multipart_signed_parts<'data>(
+    entity: &MimeEntity<'data>,
+) -> std::result::Result<(&'data [u8], &'data [u8]), String> {
     let content_type = header_value(&entity.headers, "content-type").unwrap_or("");
     let (mime, params) = parse_content_type(content_type);
     if mime != "multipart/signed" {
@@ -2445,7 +2492,7 @@ fn parse_multipart_signed_parts(
     let boundary = param_value(&params, "boundary")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "multipart/signed missing boundary parameter".to_string())?;
-    let mut scanner = MultipartParts::new(&entity.body, boundary);
+    let mut scanner = MultipartParts::new(entity.body, boundary);
     let first = match scanner.next_part() {
         Some(part) => part,
         None => {
@@ -2466,29 +2513,18 @@ fn parse_multipart_signed_parts(
     };
     while scanner.next_part().is_some() {}
     scanner.status()?;
-    let content = first.to_vec();
-    let signature_entity = parse_entity(second)?;
-    let sig_raw = decode_cte(
-        &signature_entity.body,
-        header_value(&signature_entity.headers, "content-transfer-encoding"),
-    )?;
-    let sig_der = normalize_der_bytes(&sig_raw)?;
-    Ok((content, sig_der))
+    Ok((first, second))
 }
 
-fn body_candidates_for_multipart_signed(content: &[u8]) -> Vec<Vec<u8>> {
-    let mut candidates = vec![content.to_vec()];
-    if !content.ends_with(b"\r\n") {
-        let mut with_crlf = content.to_vec();
-        with_crlf.extend_from_slice(b"\r\n");
-        candidates.push(with_crlf);
+/// 最多构造一个换行变体：原文以 CRLF 结尾时不再构造；否则仅追加一个 CRLF 变体。
+fn signed_newline_variant(content: &[u8]) -> Option<Vec<u8>> {
+    if content.ends_with(b"\r\n") {
+        return None;
     }
-    if !content.ends_with(b"\n") {
-        let mut with_lf = content.to_vec();
-        with_lf.push(b'\n');
-        candidates.push(with_lf);
-    }
-    candidates
+    let mut variant = Vec::with_capacity(content.len() + 2);
+    variant.extend_from_slice(content);
+    variant.extend_from_slice(b"\r\n");
+    Some(variant)
 }
 
 // ---------------------------------------------------------------------------
@@ -2611,7 +2647,7 @@ fn multipart_scanner<'b>(
     let boundary = param_value(params, "boundary")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("multipart entity ({mime}) missing boundary parameter"))?;
-    Ok(MultipartParts::new(&entity.body, boundary))
+    Ok(MultipartParts::new(entity.body, boundary))
 }
 
 fn raw_part_headers(raw: &[u8]) -> Option<Vec<(String, String)>> {
@@ -2645,6 +2681,11 @@ fn estimate_decoded_len(body: &[u8], encoding: Option<&str>) -> usize {
     } else {
         body.len()
     }
+}
+
+struct SignedInnerOutcome {
+    verify: Option<VerifyOutcome>,
+    parse_error: Option<String>,
 }
 
 struct InnerMimeParser<'a> {
@@ -2759,15 +2800,113 @@ impl<'a> InnerMimeParser<'a> {
         out: &mut InnerMime,
     ) -> std::result::Result<Option<Vec<u8>>, String> {
         let encoding = header_value(&entity.headers, "content-transfer-encoding");
-        let estimate = estimate_decoded_len(&entity.body, encoding);
+        let estimate = estimate_decoded_len(entity.body, encoding);
         if !self.ensure_decoded_budget(estimate, out) {
             return Ok(None);
         }
-        let bytes = decode_cte(&entity.body, encoding)?;
+        let bytes = decode_cte(entity.body, encoding)?;
         if !self.charge_decoded(bytes.len(), out) {
             return Ok(None);
         }
         Ok(Some(bytes))
+    }
+
+    fn process_raw_text_bytes(
+        &mut self,
+        bytes: &[u8],
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        if bytes.is_empty() || self.stopped {
+            return Ok(());
+        }
+        // from_utf8_lossy 最坏情况下每个非法字节变成 3 字节 U+FFFD；先按上界检查，
+        // 预算不足时不在堆上分配完整 String。
+        let upper = bytes.len().saturating_mul(3);
+        if !self.ensure_decoded_budget(upper, out) {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        if !text.is_empty() && self.charge_decoded(text.len(), out) && out.text.is_none() {
+            out.text = Some(text);
+        }
+        Ok(())
+    }
+
+    fn decode_signed_signature_part(
+        &mut self,
+        raw_signature_part: &[u8],
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        if self.stopped {
+            return Ok(None);
+        }
+        if !self.enter_part(out, depth) {
+            return Ok(None);
+        }
+        // 在解析签名头与解码 body 前先按整个签名 part 的原始长度检查字节预算。
+        if !self.ensure_decoded_budget(raw_signature_part.len(), out) {
+            return Ok(None);
+        }
+        let signature_entity = parse_entity(raw_signature_part)?;
+        let encoding = header_value(&signature_entity.headers, "content-transfer-encoding");
+        let estimate = estimate_decoded_len(signature_entity.body, encoding);
+        if !self.ensure_decoded_budget(estimate, out) {
+            return Ok(None);
+        }
+        let sig_raw = decode_cte(signature_entity.body, encoding)?;
+        let sig_der = normalize_der_vec(sig_raw)?;
+        if !self.charge_decoded(sig_der.len(), out) {
+            return Ok(None);
+        }
+        Ok(Some(sig_der))
+    }
+
+    fn verify_signed_detached(&self, content: &[u8], sig_der: &[u8]) -> VerifyOutcome {
+        let remaining = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
+        let variant = signed_newline_variant(content).filter(|variant| variant.len() <= remaining);
+        let mut candidates: Vec<&[u8]> = Vec::with_capacity(2);
+        candidates.push(content);
+        if let Some(variant) = variant.as_deref() {
+            candidates.push(variant);
+        }
+        verify_detached_p7s_slices(sig_der, &candidates, self.config, self.runner)
+    }
+
+    fn process_multipart_signed_content(
+        &mut self,
+        entity: &MimeEntity,
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<SignedInnerOutcome, String> {
+        let (content, raw_signature) = parse_multipart_signed_parts(entity)?;
+        let sig_der = match self.decode_signed_signature_part(raw_signature, depth + 1, out)? {
+            Some(sig_der) => sig_der,
+            None => {
+                return Ok(SignedInnerOutcome {
+                    verify: None,
+                    parse_error: None,
+                })
+            }
+        };
+        if !self.enter_part(out, depth + 1) {
+            return Ok(SignedInnerOutcome {
+                verify: None,
+                parse_error: None,
+            });
+        }
+        let parsed = self.parse_bytes_as_mime_entered(content, depth + 1, out);
+        if self.stopped {
+            return Ok(SignedInnerOutcome {
+                verify: None,
+                parse_error: parsed.err(),
+            });
+        }
+        let outcome = self.verify_signed_detached(content, &sig_der);
+        Ok(SignedInnerOutcome {
+            verify: Some(outcome),
+            parse_error: parsed.err(),
+        })
     }
 
     fn handle_child_parse_failure(
@@ -2864,12 +3003,6 @@ impl<'a> InnerMimeParser<'a> {
         if decrypted.bytes.is_empty() {
             return Ok(());
         }
-        if !self.ensure_decoded_budget(decrypted.bytes.len(), out) {
-            return Ok(());
-        }
-        if !self.charge_decoded(decrypted.bytes.len(), out) {
-            return Ok(());
-        }
         if let Err(message) = self.parse_bytes_as_mime(&decrypted.bytes, depth + 1, out) {
             push_inner_warning(
                 out,
@@ -2901,7 +3034,7 @@ impl<'a> InnerMimeParser<'a> {
                 .trim()
                 .to_ascii_lowercase();
             let decoded = decode_cte(
-                &entity.body,
+                entity.body,
                 header_value(&entity.headers, "content-transfer-encoding"),
             )
             .and_then(|raw| normalize_der_bytes(&raw));
@@ -3398,15 +3531,14 @@ impl<'a> InnerMimeParser<'a> {
         depth: usize,
         out: &mut InnerMime,
     ) -> std::result::Result<(), String> {
-        match parse_multipart_signed_parts(entity) {
-            Ok((content, sig_der)) => {
-                let candidates = body_candidates_for_multipart_signed(&content);
-                let outcome =
-                    verify_detached_p7s_candidates(&sig_der, &candidates, self.config, self.runner);
-                if self.verify.is_none() {
-                    self.verify = Some(outcome);
+        match self.process_multipart_signed_content(entity, depth, out) {
+            Ok(outcome) => {
+                if let Some(outcome) = outcome.verify {
+                    if self.verify.is_none() {
+                        self.verify = Some(outcome);
+                    }
                 }
-                if let Err(message) = self.parse_bytes_as_mime(&content, depth + 1, out) {
+                if let Some(message) = outcome.parse_error {
                     push_inner_warning(
                         out,
                         format!("failed to parse signed MIME content: {message}"),
@@ -3496,18 +3628,36 @@ impl<'a> InnerMimeParser<'a> {
             return self.process_opaque_signed_der(bytes, depth, out);
         }
         if !looks_like_mime(bytes) {
-            let text = String::from_utf8_lossy(bytes).into_owned();
-            if !text.is_empty()
-                && self.ensure_decoded_budget(text.len(), out)
-                && self.charge_decoded(text.len(), out)
-                && out.text.is_none()
-            {
-                out.text = Some(text);
-            }
-            return Ok(());
+            return self.process_raw_text_bytes(bytes, out);
         }
         let entity = parse_entity(bytes)?;
         self.parse_entity_into(&entity, depth, out)
+    }
+
+    fn parse_bytes_as_mime_entered(
+        &mut self,
+        bytes: &[u8],
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        if bytes.is_empty() || self.stopped {
+            return Ok(());
+        }
+        if depth > self.limits.max_depth {
+            self.note_depth_limit(out);
+            return Ok(());
+        }
+        if is_der_enveloped_data(bytes) {
+            return self.process_enveloped_der(bytes, depth, out);
+        }
+        if is_der_signed_data(bytes) {
+            return self.process_opaque_signed_der(bytes, depth, out);
+        }
+        if !looks_like_mime(bytes) {
+            return self.process_raw_text_bytes(bytes, out);
+        }
+        let entity = parse_entity(bytes)?;
+        self.process_entered_entity(&entity, depth, out)
     }
 }
 
@@ -3580,12 +3730,8 @@ fn inspect_enveloped_payload(
     let mut inner = InnerMime::default();
     let parsed = if decrypted.bytes.is_empty() {
         Ok(())
-    } else if parser.ensure_decoded_budget(decrypted.bytes.len(), &mut inner)
-        && parser.charge_decoded(decrypted.bytes.len(), &mut inner)
-    {
-        parser.parse_bytes_as_mime(&decrypted.bytes, 0, &mut inner)
     } else {
-        Ok(())
+        parser.parse_bytes_as_mime(&decrypted.bytes, 0, &mut inner)
     };
     finalize_inner(&mut inner);
     let (body_text, warning) = match parsed {
@@ -3663,15 +3809,9 @@ fn inspect_decrypted_payload_with_limits(
     }
 
     if !looks_like_mime(decrypted) {
-        let text = String::from_utf8_lossy(decrypted).into_owned();
         let mut parser = InnerMimeParser::new(config, runner, limits);
         let mut inner = InnerMime::default();
-        if !text.is_empty()
-            && parser.ensure_decoded_budget(text.len(), &mut inner)
-            && parser.charge_decoded(text.len(), &mut inner)
-        {
-            inner.text = Some(text.clone());
-        }
+        let _ = parser.process_raw_text_bytes(decrypted, &mut inner);
         finalize_inner(&mut inner);
         return InspectedPayload {
             body_text: inner_body_text(&inner),
@@ -3700,38 +3840,43 @@ fn inspect_decrypted_payload_with_limits(
     let (mime, params) = parse_content_type(content_type);
 
     if mime == "multipart/signed" {
-        return match parse_multipart_signed_parts(&entity) {
-            Ok((content, sig_der)) => {
-                let candidates = body_candidates_for_multipart_signed(&content);
-                let verify = verify_detached_p7s_candidates(&sig_der, &candidates, config, runner);
-                let mut parser = InnerMimeParser::new(config, runner, limits);
-                let mut inner = InnerMime::default();
-                let parsed = parser.parse_bytes_as_mime(&content, 0, &mut inner);
+        let mut parser = InnerMimeParser::new(config, runner, limits);
+        let mut inner = InnerMime::default();
+        if !parser.enter_part(&mut inner, 0) {
+            finalize_inner(&mut inner);
+            return InspectedPayload {
+                body_text: inner_body_text(&inner),
+                body_authoritative: true,
+                verify: None,
+                warning: None,
+                error: None,
+                inner: Some(inner),
+            };
+        }
+        return match parser.process_multipart_signed_content(&entity, 0, &mut inner) {
+            Ok(outcome) => {
+                let warning = outcome
+                    .parse_error
+                    .map(|message| format!("failed to parse signed MIME content: {message}"));
                 finalize_inner(&mut inner);
-                let (body_text, warning) = match parsed {
-                    Ok(()) => (inner_body_text(&inner), None),
-                    Err(message) => (
-                        None,
-                        Some(format!("failed to parse signed MIME content: {message}")),
-                    ),
+                let body_text = if warning.is_some() {
+                    None
+                } else {
+                    inner_body_text(&inner)
                 };
                 InspectedPayload {
                     body_text,
                     body_authoritative: true,
-                    verify: Some(verify),
+                    verify: outcome.verify,
                     warning,
                     error: None,
                     inner: Some(inner),
                 }
             }
             Err(message) => {
-                let body = extract_entity_text(&entity, 0).ok().flatten();
-                let mut parser = InnerMimeParser::new(config, runner, limits);
-                let mut inner = InnerMime::default();
-                let _ = parser.process_children_ignoring_signature(&entity, &params, 0, &mut inner);
                 finalize_inner(&mut inner);
                 InspectedPayload {
-                    body_text: body,
+                    body_text: None,
                     body_authoritative: true,
                     verify: None,
                     warning: None,
@@ -3748,7 +3893,7 @@ fn inspect_decrypted_payload_with_limits(
             .trim()
             .to_ascii_lowercase();
         let decoded = decode_cte(
-            &entity.body,
+            entity.body,
             header_value(&entity.headers, "content-transfer-encoding"),
         )
         .and_then(|raw| normalize_der_bytes(&raw));
@@ -4620,8 +4765,15 @@ Content-Transfer-Encoding: base64\r\n\
 --sig--\r\n"
         );
         let entity = parse_entity(raw.as_bytes()).unwrap();
-        let (content, sig) = parse_multipart_signed_parts(&entity).unwrap();
-        assert!(String::from_utf8_lossy(&content).contains("Hello signed"));
+        let (content, sig_part) = parse_multipart_signed_parts(&entity).unwrap();
+        assert!(String::from_utf8_lossy(content).contains("Hello signed"));
+        let sig_entity = parse_entity(sig_part).unwrap();
+        let sig_raw = decode_cte(
+            sig_entity.body,
+            header_value(&sig_entity.headers, "content-transfer-encoding"),
+        )
+        .unwrap();
+        let sig = normalize_der_bytes(&sig_raw).unwrap();
         assert_eq!(sig, vec![0x30, 0x03, 0x02, 0x01, 0x00]);
 
         let bad = parse_entity(
@@ -7116,5 +7268,343 @@ Content-Transfer-Encoding: base64\r\n\r\n\
 
         let _ = fs::remove_dir_all(&dir);
         std::env::remove_var(env_name);
+    }
+
+    fn embedded_signed_data_der(content: &[u8]) -> Vec<u8> {
+        fn node(tag: u8, value: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if value.len() < 0x80 {
+                out.push(value.len() as u8);
+            } else {
+                let bytes = value.len().to_be_bytes();
+                let first = bytes
+                    .iter()
+                    .position(|byte| *byte != 0)
+                    .unwrap_or(bytes.len() - 1);
+                let significant = &bytes[first..];
+                out.push(0x80 | significant.len() as u8);
+                out.extend_from_slice(significant);
+            }
+            out.extend_from_slice(value);
+            out
+        }
+        let encap_oid = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ];
+        let econtent = node(0xa0, &node(0x04, content));
+        let mut encap_body = encap_oid.to_vec();
+        encap_body.extend_from_slice(&econtent);
+        let encap = node(0x30, &encap_body);
+        let mut signed_data_body = vec![0x02, 0x01, 0x01, 0x31, 0x00];
+        signed_data_body.extend_from_slice(&encap);
+        signed_data_body.extend_from_slice(&[0x31, 0x00]);
+        let explicit = node(0xa0, &node(0x30, &signed_data_body));
+        let mut content_info_body = DER_SIGNED_DATA_OID.to_vec();
+        content_info_body.extend_from_slice(&explicit);
+        node(0x30, &content_info_body)
+    }
+
+    #[test]
+    fn inner_signed_budget_checks_before_verify_and_counts_signature_part() {
+        let sig_b64 =
+            base64::engine::general_purpose::STANDARD.encode([0x30, 0x03, 0x02, 0x01, 0x00]);
+        let big = "x".repeat(512);
+        let raw = format!(
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\n\
+Content-Type: text/plain\r\n\r\n\
+{big}\r\n\
+--s\r\n\
+Content-Type: application/pkcs7-signature\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{sig_b64}\r\n\
+--s--\r\n"
+        );
+
+        // 正文超出字节预算：在复制/验签前停止，外部命令一次也不运行。
+        let runner = no_command_runner();
+        let inspected = inspect_decrypted_payload_with_limits(
+            raw.as_bytes(),
+            &openssl_verify_config(None),
+            &runner,
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 256,
+            },
+        );
+        assert!(runner.calls().is_empty(), "calls={:?}", runner.calls());
+        assert!(inspected.verify.is_none());
+        assert!(inspected.body_text.is_none());
+        let inner = inspected.inner.expect("inner");
+        assert!(inner.text.is_none());
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (256 bytes)")));
+
+        // 签名 part 自身超出字节预算：同样在解码/验签前停止。
+        let runner = no_command_runner();
+        let inspected = inspect_decrypted_payload_with_limits(
+            raw.as_bytes(),
+            &openssl_verify_config(None),
+            &runner,
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 32,
+            },
+        );
+        assert!(runner.calls().is_empty(), "calls={:?}", runner.calls());
+        assert!(inspected.verify.is_none());
+        let inner = inspected.inner.expect("inner");
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (32 bytes)")));
+
+        // part 上限必须把签名 part 单独计入：根 signed(1)+签名(2) 后正文被拒。
+        let small = b"Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\n\
+Content-Type: text/plain\r\n\r\n\
+Hello\r\n\
+--s\r\n\
+Content-Type: application/pkcs7-signature\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+MAMCAQA=\r\n\
+--s--\r\n";
+        let runner = no_command_runner();
+        let inspected = inspect_decrypted_payload_with_limits(
+            small,
+            &openssl_verify_config(None),
+            &runner,
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: 2,
+                max_total_bytes: MAX_MIME_TOTAL_BYTES,
+            },
+        );
+        assert!(runner.calls().is_empty(), "calls={:?}", runner.calls());
+        assert!(inspected.verify.is_none());
+        let inner = inspected.inner.expect("inner");
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME part limit (2)")));
+    }
+
+    #[test]
+    fn signed_newline_fallback_builds_at_most_one_variant() {
+        assert_eq!(signed_newline_variant(b"abc"), Some(b"abc\r\n".to_vec()));
+        assert_eq!(signed_newline_variant(b"abc\r\n"), None);
+
+        let raw = b"Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\n\
+Content-Type: text/plain\r\n\r\n\
+Hello\r\n\
+--s\r\n\
+Content-Type: application/pkcs7-signature\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+MAMCAQA=\r\n\
+--s--\r\n";
+        let runner = MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=Test CA\n".to_vec(),
+                ));
+            }
+            Ok(CommandOutput::failure(
+                1,
+                b"detached verification failed".to_vec(),
+            ))
+        });
+        let inspected = inspect_decrypted_payload(raw, &openssl_verify_config(None), &runner);
+        assert!(inspected.verify.is_some());
+        let verify_calls = runner
+            .calls()
+            .iter()
+            .filter(|call| {
+                call.args.first().map(String::as_str) == Some("cms")
+                    && call.args.iter().any(|arg| arg == "-verify")
+            })
+            .count();
+        assert_eq!(verify_calls, 2, "calls={:?}", runner.calls());
+    }
+
+    #[test]
+    fn inner_mime_single_part_over_budget_does_not_decode_body() {
+        let raw = b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>Too big</p>";
+        let inspected = inspect_decrypted_payload_with_limits(
+            raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 4,
+            },
+        );
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert!(inspected.body_text.is_none());
+        let inner = inspected.inner.expect("inner");
+        assert!(inner.html.is_none());
+        assert!(inner.text.is_none());
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (4 bytes)")));
+    }
+
+    #[test]
+    fn malformed_multipart_signed_failure_returns_no_body_even_over_budget() {
+        let big = "x".repeat(512);
+        let raw = format!(
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\n\
+Content-Type: text/plain\r\n\r\n\
+{big}\r\n\
+--s--\r\n"
+        );
+        let inspected = inspect_decrypted_payload_with_limits(
+            raw.as_bytes(),
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 16,
+            },
+        );
+        assert!(inspected.body_text.is_none());
+        assert!(inspected.verify.is_none());
+        let error = inspected.error.expect("error");
+        assert!(
+            error.contains("invalid multipart/signed content"),
+            "error={error}"
+        );
+        let inner = inspected.inner.expect("inner");
+        assert!(inner.html.is_none());
+        assert!(inner.text.is_none());
+        assert!(inner.attachments.is_empty());
+    }
+
+    #[test]
+    fn direct_signed_enveloped_budget_accounting_is_consistent() {
+        let limits = InnerMimeLimits {
+            max_depth: MAX_MIME_DEPTH,
+            max_parts: MAX_MIME_PARTS,
+            max_total_bytes: 60,
+        };
+        let direct = b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>Same</p>";
+        let inspected = inspect_decrypted_payload_with_limits(
+            direct,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            limits,
+        );
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert_eq!(
+            inspected.inner.expect("direct inner").html.as_deref(),
+            Some("<p>Same</p>")
+        );
+
+        let signed = b"Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Same</p>\r\n\
+--s\r\n\
+Content-Type: application/pkcs7-signature\r\n\r\n\
+MAMCAQA=\r\n\
+--s--\r\n";
+        let inspected = inspect_decrypted_payload_with_limits(
+            signed,
+            &openssl_verify_config(None),
+            &verify_ok_runner(),
+            limits,
+        );
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        let signed_inner = inspected.inner.expect("signed inner");
+        assert_eq!(signed_inner.html.as_deref(), Some("<p>Same</p>"));
+        assert!(
+            signed_inner.warnings.is_empty(),
+            "warnings={:?}",
+            signed_inner.warnings
+        );
+        assert!(inspected.verify.is_some());
+
+        let env_name = "EAS_TEST_PFX_PW_BUDGET_CONSISTENCY_ENV";
+        let (config, dir) = pfx_mock_config("budget-consistency", env_name);
+        // 解密后的 MIME 容器本身超过 60 字节，但最终保留的正文只有 11 字节；
+        // 瞬态容器不应与叶子重复计费。
+        let decrypted = b"Content-Type: text/html; charset=utf-8\r\n\
+X-Pad: 012345678901234567890123456789\r\n\r\n\
+<p>Same</p>"
+            .to_vec();
+        assert!(decrypted.len() > limits.max_total_bytes);
+        let runner = pfx_decrypt_runner(decrypted, false);
+        let inspected = inspect_decrypted_payload_with_limits(
+            &enveloped_data_content_info_der(),
+            &config,
+            &runner,
+            limits,
+        );
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert!(
+            inspected.warning.is_none(),
+            "warning={:?}",
+            inspected.warning
+        );
+        let enveloped_inner = inspected.inner.expect("enveloped inner");
+        assert_eq!(enveloped_inner.html.as_deref(), Some("<p>Same</p>"));
+        assert!(
+            enveloped_inner.warnings.is_empty(),
+            "warnings={:?}",
+            enveloped_inner.warnings
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        std::env::remove_var(env_name);
+    }
+
+    #[test]
+    fn top_level_opaque_signed_data_der_prefers_der_oid_over_smime_type() {
+        let embedded = embedded_signed_data_der(b"hello");
+        assert_eq!(
+            top_level_opaque_signed_data_der(&embedded),
+            Some(embedded.clone())
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&embedded);
+        for label in ["enveloped-data", "signed-data", "unknown-type"] {
+            let raw = format!(
+                "Content-Type: application/pkcs7-mime; smime-type={label}; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{encoded}\r\n"
+            );
+            assert_eq!(
+                top_level_opaque_signed_data_der(raw.as_bytes()),
+                Some(embedded.clone()),
+                "label={label}"
+            );
+        }
+
+        // DER OID 为 envelopedData 时，即使 smime-type 标成 signed-data 也不能当 opaque signedData。
+        let enveloped = enveloped_data_content_info_der();
+        let enveloped_b64 = base64::engine::general_purpose::STANDARD.encode(&enveloped);
+        let raw = format!(
+            "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{enveloped_b64}\r\n"
+        );
+        assert_eq!(top_level_opaque_signed_data_der(raw.as_bytes()), None);
+
+        // signedData 结构没有 eContent 时仍视为 detached，避免误当 opaque。
+        let detached =
+            base64::engine::general_purpose::STANDARD.encode(signed_data_content_info_der());
+        let raw = format!(
+            "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{detached}\r\n"
+        );
+        assert_eq!(top_level_opaque_signed_data_der(raw.as_bytes()), None);
     }
 }
