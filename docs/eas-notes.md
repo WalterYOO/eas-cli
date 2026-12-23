@@ -122,3 +122,16 @@
   - `MIMETruncation=0` → `Truncated=1`、无 Data；`MIMETruncation=6` → `Truncated=1`、Data 51199 字符。
   - 本次探针的 `SyncKey=0` 请求带特定 Options 组合（`FilterType=6`/`MIMESupport=2`/`MIMETruncation`/`BodyPreference Type=4`）时，WBXML 响应仅含顶层 `Sync/Status=5`、无 `Collection/Commands`（不是 HTTP 空 body，也无邮件数据）；不能泛化为「握手不能带 Options」——现有 Sync 初始同步带 Options（`MIMESupport=0`）正常，P12 不改 Sync。已有增量 key 只返回变化邮件，不适合导出旧信；因此 P12 用逐封 Fetch。
 - **清理**：未创建/删除/修改任何服务器邮件；探针仅 Fetch/Sync（推进了 spike 设备的 SyncKey，无邮件变更）。
+
+## P14a 回复线程头实测（2026-12-23）
+
+目的：确认 EAS 12.0 能否取得回复所需的原邮件 `Message-ID`/`In-Reply-To`/`References`/`Reply-To`/`From`，以及按需 MIME Fetch 的成本。全部为只读 ItemOperations Fetch/Sync（未改任何邮件），探针脚本与响应仅在本地 scratch，真实邮件内容不入库。
+
+- **Sync Email 字段不含线程头**：已验证字段列表没有 `Message-ID`/`In-Reply-To`/`References`；本地 schema 也没有这些字段。构造标准回复头必须按需取原始 MIME。
+- **ItemOperations Fetch 可取到完整 MIME 头**：
+  - 请求 `Options` 同时带 `AirSync:MIMESupport=2` 与 `AirSyncBase:BodyPreference{Type=4, TruncationSize, AllOrNone=0}` → `Response/Fetch/Properties/AirSyncBase:Body/Data` 返回完整 RFC822 MIME，包含 `Message-ID`/`In-Reply-To`/`References`/`Reply-To`/`From` 等头。
+  - 只给 `BodyPreference Type=4` 但不带 `MIMESupport=2` → 服务器退回纯文本内容（不是 MIME）。
+  - `TruncationSize` 对 MIME Fetch **不生效**：实测 1 / 1024 / 4096 / 50000 均返回完整 MIME（示例约 250KB，含附件/内联内容）。因此回复只在动作需要时按需 Fetch 单封并缓存 4 个线程头列，绝不能把 MIME 模式用于普通全量 `sync`。
+  - 响应 `Body/Type=4`；`Data` 可能为 `STR_I` 文本或 `OPAQUE`，P14 按严格 UTF-8 处理（非法 UTF-8 报 `Protocol`；不复用旧正文 Fetch 的 `from_utf8_lossy`）。`Truncated=1` 不阻止读取开头头块，但必须能解析出头/正文分隔。
+- **结论**：P14 采用按需单封 MIME Fetch + schema v4 缓存线程头；传输层加 64 MiB 限长响应读取（`post_limited`），不在普通 `sync` 启用 MIME 模式。
+- **清理**：未创建/删除/修改任何服务器邮件；探针仅 Fetch/Sync（只读）。

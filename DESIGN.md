@@ -65,6 +65,7 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 | S/MIME | 部分邮件正文为空（`EstimatedDataSize=0`）+ 附件 `smime.p7m`（加密）；`security find-identity -v -p smime` 有 2 个有效身份 |
 | 收件人证书 | `ResolveRecipients` + `CertificateRetrieval` 可从公司 GAL 取到 DER 证书：实测 `alice@example.com`、`bob@example.com`、`carol@example.com` 各返回 1 张（EXAMPLE-CA 签发、EKU 含 E-mail Protection、KeyUsage 含 Key Encipherment，有效期 2030/2031）；外部地址 `test@example.com` 无 Response 项。**每个收件人必须是一个单独的 `<To>` 元素**（把多个地址拼进一个 `<To>` 字符串时服务器只回 `Status=1`、没有 Response） |
 | EML / 原始 MIME（P12 实测 2026-12-23） | `ItemOperations Fetch` 的 Options **同时**带 `AirSyncBase:BodyPreference{Type=4, TruncationSize, AllOrNone=0}` 与 `AirSync:MIMESupport=2` 时，返回 `AirSyncBase.Body{Type=4, Data=<完整原始 RFC822 MIME，CRLF>}`（WBXML `STR_I` 文本，`EstimatedDataSize` 与实际长度一致）。样本：普通纯文本 217525 字符（`multipart/mixed`）、S/MIME 签名 169785 字符（`multipart/signed`，导出后 `openssl cms -verify -inform SMIME -noverify` 的 CMS 签名完整性验证成功，未校验证书链）、S/MIME 加密 483228 字符（`application/pkcs7-mime` base64）、带附件 262075 字符（`multipart/related`）。**只给 Type=4 不带 `MIMESupport=2`，或 `MIMESupport=1`** → 服务器静默回退 `Body.Type=1` 纯文本（加密信 Data 为空）；Fetch 忽略 `TruncationSize=1000` 与 `MIMETruncation=0/1`，不返回 `Truncated`。`Sync` 路径在 `MIMESupport=2` 且 `MIMETruncation` 省略/`8` 时也内联 `Body.Type=4` 原始 MIME（278KB 样本完整）；`MIMETruncation=0` → `Truncated=1` 无 Data，`6` → 截断约 51199 字符；本次探针的 `SyncKey=0` 请求带特定 Options 组合（`FilterType=6`/`MIMESupport=2`/`MIMETruncation`/`BodyPreference Type=4`）时返回 WBXML 仅含顶层 `Sync/Status=5`、无 `Collection/Commands`（不是 HTTP 空 body，也无邮件数据），不能泛化为「握手不能带 Options」——现有 Sync 初始同步带 Options（`MIMESupport=0`）正常，P12 不改 Sync。详见 `docs/eas-notes.md`「P12 EML 原始 MIME 实测」 |
+| 回复线程头（P14a 实测 2026-12-23） | 本地 `Sync` 的 Email 字段**不含** `Message-ID`/`In-Reply-To`/`References`；按需对单封邮件做 `ItemOperations Fetch`（`Options` 同时带 `AirSync:MIMESupport=2` 与 `AirSyncBase:BodyPreference{Type=4, TruncationSize, AllOrNone=0}`）可从 `Response/Fetch/Properties/AirSyncBase:Body/Data` 取到完整 RFC822 MIME，其中包含 `Message-ID`/`In-Reply-To`/`References`/`Reply-To`/`From` 等头。只给 `Type=4` 不带 `MIMESupport=2` 时服务器退回纯文本（不是 MIME）；`TruncationSize` 对 MIME Fetch 不生效（实测 1/1024/4096/50000 均返回完整 MIME，示例约数百 KB）。因此回复只在动作需要时按需 Fetch 单封并缓存 4 个线程头字段，**不把 MIME 模式用于普通全量 `sync`**；详见 `docs/eas-notes.md`「P14a 回复线程头实测」 |
 | 其它观察 | 部分邮件正文是 HTML-only（text body 为空的情况需处理，见 §10 风险）；`DateReceived` 为 ISO-8601 UTC 字符串 |
 
 > 抓包与最小实现：`~/scratch/2026-12-21-eas-spike/spike.py` ~ `spike5.py`，响应样本在 `responses/*.wbxml` / `*.json`。这些文件含真实邮件内容，仅作本地参考，不进 git。
@@ -128,10 +129,10 @@ eas-cli/
     │   └── reader.rs         # WBXMLReader → 通用 DOM
     ├── eas/
     │   ├── mod.rs
-    │   ├── transport.rs      # POST/OPTIONS、headers、重试、状态码
+    │   ├── transport.rs      # POST/OPTIONS、headers、重试、状态码；P14 限长响应读取
     │   ├── folder_sync.rs
     │   ├── sync.rs
-    │   ├── item_ops.rs
+    │   ├── item_ops.rs       # （P12/P14）正文/附件/原始 MIME Fetch
     │   ├── send.rs
     │   ├── draft.rs          # （P11）Sync 草稿 Add/Delete 编码与 Responses/Add 解析（Body.Type=4 MIME）
     │   ├── resolve.rs        # （P8）ResolveRecipients：GAL 查收件人证书
@@ -148,10 +149,12 @@ eas-cli/
     │   ├── send.rs           # 发信编排（含签名/加密）
     │   ├── draft.rs          # （P11）草稿创建/替换式编辑/发送/删除编排（草稿箱 type=3）
     │   ├── eml.rs            # （P12）EML 导出编排：原始 MIME Fetch、路径/权限、原子写
+    │   ├── reply.rs          # （P14）回复上下文、strict 正文 Fetch、收件人/主题/引用与 reply 编排
     │   ├── watch.rs          # Ping 长轮询编排 + 变化文件夹增量 sync + 事件输出
     │   └── certs.rs          # （P8）收件人证书查找/校验/缓存
+    ├── address.rs            # （P14）共享 RFC 地址列表解析（显示名/引号逗号）
     ├── html_text.rs          # 纯函数 HTML → 可读文本
-    ├── mime.rs               # 用 mail-builder 构建 MIME
+    ├── mime.rs               # 用 mail-builder 构建 MIME（P14 线程头解析/构造）
     ├── smime.rs              # （P8）S/MIME 检测、解密/验签、签名、加密
     └── smime_windows.rs      # （P10）Windows 原生证书库 CMS 后端（CryptoAPI 薄封装）
 ```
@@ -212,6 +215,8 @@ Body: 完整 raw MIME（CRLF 换行）
 - 仅对**幂等**命令自动重试：`FolderSync`、`Sync`、`ItemOperations Fetch`、`OPTIONS`（5xx / 网络超时 → 指数退避，最多 3 次）
 - `SendMail`、以及 P6 的 `Change/Delete/MoveItems` **不自动重试**，失败直接把错误返回给用户
 - 超时默认 30s（`Ping` 若做则单独配置）
+
+**限长响应读取（P14）**：`CommandTransport` 新增 `post_limited(cmd, body, idempotent, max_response_bytes)`（默认实现可回退到 `post` 后检查长度）；`Transport` 覆盖实现必须在读取 body 前检查 `Content-Length`、用限长读取（最多 `max_response_bytes + 1` 字节），超限返回致命 `Error::Protocol`（退出 5、不重试、错误不含响应内容/头值），不得先 `read_to_end` 再判断。P14 MIME Fetch 使用 `MAX_MIME_FETCH_RESPONSE_BYTES = 64 MiB`；普通 `post` 行为不变。
 
 **HTTP 错误映射**：
 - 401/403 → 认证失败（提示重新 `login` 或检查专用密码）
@@ -384,6 +389,12 @@ struct WbxmlNode { page: u8, token: u8, name: Option<&'static str>, value: Wbxml
 - `EstimatedDataSize` 校验：必须存在且为合法十进制整数（单位按**字节**），并与 `Data` 实际字节数一致；缺失/非法/不一致、`Truncated=1`/空值/未知值、`Data` 为空均报 `Error::Protocol`。
 - 不改现有 `Sync` 请求（保持 `MIMESupport=0`）和本地 schema：导出按需联网 Fetch，不在本地缓存 raw MIME。`Sync` 路径的 `MIMESupport=2` 行为只作为备选记录（见 §2 与 `docs/eas-notes.md`）；本次探针带特定 Options 的 `SyncKey=0` 返回 `Status=5` 仅作观察，不能泛化为正常 Sync 不能带 Options。
 
+取回复线程头（P14，按需单封 Fetch）：
+- 请求**结构**与 P12 相同（`MIMESupport=2` + `Type=4`），但 P14 使用独立 builder `build_fetch_mime_request(folder_id, server_id)`（固定内部常量 `DEFAULT_FETCH_MIME_TRUNCATION_SIZE=500_000`），不是复用 P12 的 `TruncationSize=10000000` 请求；两阶段测试各自固定 golden WBXML 字节。P14 只需要 MIME 头块，但 `TruncationSize` 对 MIME Fetch 不生效，服务器总是返回完整 MIME（可能数百 KB），因此只对用户触发 `reply`/`send --reply-to`/`draft new --reply-to` 的单封原邮件按需 Fetch，不在普通 `sync` 中启用。
+- 响应解析使用 P14 专用新 parser（不复用 P12 字节导出 parser 或旧正文 Fetch 的 lossy 路径）：严格校验顶层 `ItemOperations:Status=1`、`Response/Fetch/Status=1`（若存在）、`Data` 非空且含头/正文分隔；`Text`/`Opaque` 均按**严格 UTF-8** 解码，非法 UTF-8/超限（`MAX_MIME_FETCH_BYTES = 64 MiB`，按解码后 `Data` 字节计；传输层 `post_limited` 先按原始响应 64 MiB 拦截）→ `Error::Protocol`（退出 5），错误不含内容。允许 `Truncated=1` 只要头块完整。
+- 成功后由 `mime::parse_threading_headers` 提取 `Message-ID`/`In-Reply-To`/`References`/`Reply-To`/`From`，并把原邮件自身的 4 个线程头字段写入 schema v4 缓存列（见 §5.1、§7.3）；缺/非法 `Message-ID` 视为协议错误。
+- `ItemOperations Fetch` 仍为幂等只读，重试语义沿用 §4.1；超限是致命协议错误，不重试。
+
 #### SendMail（12.0）
 
 - 组装 RFC 5322 MIME（`From`/`To`/`Subject`/`Date`/`Message-ID`/`MIME-Version`/`Content-Type`/`Content-Transfer-Encoding`），CRLF 行尾
@@ -484,6 +495,10 @@ struct WbxmlNode { page: u8, token: u8, name: Option<&'static str>, value: Wbxml
 - 远端 Delete 成功但本地删行失败：退出码 0，输出 `deleted=true, local_removed=false` + warning，失效本地缓存正文，提示不要重试远端删除，用 `draft delete <server_id> --id --local` 恢复本地行。
 - `draft delete <TARGET> --local`：只清理本地草稿行/附件（不联网、不取密码、不改 SyncKey），用于远端已删除但本地清理失败的恢复；输出 `deleted=false, local_removed=true` + warning（远端草稿可能仍存在）；本地行不存在或已变化则报错（提示先 sync）。
 
+**回复线程头（P14）**
+- `draft new --reply-to <LOCAL_ID>` 把原邮件线程头（`in_reply_to` / `references_header`）写入本地草稿行，并写入草稿 MIME 的 `In-Reply-To`/`References`；`draft edit` 替换式新行继承旧行线程头（旧行为空保持空）；`draft send` 从本地草稿行读回线程头并写入重建的 MIME（S/MIME 外层与内层都带）。外部客户端创建、本地无线程头缓存的草稿保持空，不强行 Fetch。
+- 现有 P11b 部分失败/读回/回退路径都要保留线程头字段；草稿 MIME 仍不允许 Bcc；线程头构造与校验见 §7.3。
+
 **正文/HTML 读取**
 - 草稿 Sync（`BodyPreference Type=1`）返回纯文本（HTML 草稿会被服务器转换为纯文本，如 `<b>html</b>` → `hello html draft`）；`ItemOperations Fetch`：Type=1 返回纯文本，Type=2 对 HTML 草稿返回原始 HTML，对纯文本草稿返回原文（不包装 HTML）。
 - Sync 的 `Body.Type` 只是请求的偏好类型（请求 Type=2 时纯文本草稿也标 Type=2），不能单独判定原生类型；`body_is_html` 在 CLI 创建/编辑时本地记录；对服务器上已有草稿，可通过比较 Fetch Type=1 与 Type=2 内容判定（不同→HTML），或在 `draft send/edit` 前按需 Fetch 并缓存 `body_html`。
@@ -542,7 +557,7 @@ sync(folder):
 - Linux：`$XDG_DATA_HOME/eas-cli/eas.db`（`dirs::data_dir()`）
 - Windows：`%LOCALAPPDATA%\eas-cli\eas.db`（`dirs::data_local_dir()`；不用 Roaming，避免同步数据库/附件）
 
-schema 版本记在 `PRAGMA user_version`（当前 v3；v1→v2 自动迁移新增 `body_html` / `html_state`，v2→v3 自动迁移新增 `body_is_html`，保留旧数据）。
+schema 版本记在 `PRAGMA user_version`（当前 v4；v1→v2 自动迁移新增 `body_html` / `html_state`，v2→v3 自动迁移新增 `body_is_html`，v3→v4 自动迁移新增 4 个可空线程头缓存列 `internet_message_id` / `in_reply_to` / `references_header` / `reply_to_addr`，保留旧数据；迁移幂等）。
 
 ```sql
 CREATE TABLE IF NOT EXISTS account (
@@ -588,6 +603,10 @@ CREATE TABLE IF NOT EXISTS message (
     body_html       TEXT,                              -- 按需 Fetch 的 HTML 正文（schema v2）
     html_state      TEXT NOT NULL DEFAULT 'missing',   -- missing | partial | full（schema v2）
     body_is_html    INTEGER NOT NULL DEFAULT 0,        -- 正文是否 HTML（CLI 创建草稿时记录；服务器草稿按 Fetch Type 1/2 比较补全；schema v3）
+    internet_message_id TEXT,   -- （schema v4，P14）该邮件自身 Message-ID（canonical <...>）；NULL=未知
+    in_reply_to         TEXT,   -- 该邮件自身 In-Reply-To 头（canonical <...>）；NULL=无/未知
+    references_header   TEXT,   -- 该邮件自身 References 头（canonical 空格分隔 <...> 列表）；NULL/''=无
+    reply_to_addr       TEXT,   -- 该邮件自身 Reply-To 头的唯一裸 addr-spec；NULL=无/未知
     has_attachments INTEGER NOT NULL DEFAULT 0,
     smime           TEXT,            -- NULL | 'encrypted' | 'signed'
     UNIQUE(folder_id, server_id)
@@ -620,6 +639,11 @@ CREATE TABLE IF NOT EXISTS cert_cache (
     UNIQUE(email, cert_der)
 );
 ```
+
+线程头列语义（P14）：
+- 收到的邮件：4 列缓存原邮件自身头，按需 MIME Fetch 后写入（identity-check：Fetch 期间原行被删/改则报错不写）；`internet_message_id IS NOT NULL` 视为线程头缓存完整，且本地 `from_addr` 合法时后续回复不再 Fetch。本地 `from_addr` 无效时仍需按 §4.3 触发 MIME Fetch 取 MIME `From`（该值只用于本次 `ReplyContext`，不写 schema）。
+- CLI 创建的草稿：`in_reply_to` / `references_header` 是草稿/将来发信自己的线程头，`draft new --reply-to` 写入，`draft edit` 继承，`draft send` 读出重建 MIME；`internet_message_id` / `reply_to_addr` 对草稿为空。
+- 同步 upsert 必须保留已有线程头列（Sync 响应没有这些字段，按“未出现字段不覆盖”处理）；`list`/`search`/`show` 现有 JSON 不暴露这 4 列。
 
 搜索：MVP（P7）用 `LIKE`（`--search`）即可；需要 FTS5 时再加 `message_fts` 虚表（rusqlite bundled 支持 FTS5）。
 
@@ -701,13 +725,23 @@ eas-cli [--config PATH] [--json] <command> [args]
                              下载附件（默认存到 attachments 目录）
 
 发信
-  send --to A,B [--cc ...] [--bcc ...] --subject S
+  send [--to A,B] [--cc ...] [--bcc ...] [--subject S]
        [--body TEXT | --body-file F] [--html] [--attach F]...
+       [--reply-to LOCAL_ID] [--all] [--no-quote]
        [--sign] [--encrypt] [--pfx PATH] [--pfx-password-stdin]
        [--dry-run] [--no-save-sent] [--json]
-                             通过 EAS 12.0 SendMail 发送（raw MIME）；可选 S/MIME 签名/加密
+                             通过 EAS 12.0 SendMail 发送（raw MIME）；可选 S/MIME 签名/加密；
+                             --reply-to 时 --to/--cc/--subject/--body/--body-file 可省略并自动推导
   certs <email>... [--refresh] [--json]
                              查询收件人证书（缓存优先，未命中查 GAL 并写 cert_cache）
+
+回复（P14）
+  reply <TARGET> [--id] [-f FOLDER] [--body TEXT | --body-file F] [--html]
+        [--attach F]... [--bcc ADDR]... [--all] [--no-quote]
+        [--sign] [--encrypt] [--pfx PATH] [--pfx-pass-stdin]
+        [--dry-run] [--no-save-sent] [--json]
+                             直接回复并发送（不建草稿）；TARGET 规则同 read/mark；
+                             --no-quote 时必须显式提供 --body/--body-file
 
 EML（P12）
   export <TARGET> [-f FOLDER] [--id] [-o PATH] [--json]
@@ -721,8 +755,10 @@ EML（P12）
 
 草稿（P11）
   draft new [--to A,B] [--cc ...] [--subject S]
-       [--body TEXT | --body-file F] [--html] [--attach F]... [--json]
-                             在草稿箱新建草稿（Sync Add + Body.Type=4 MIME）；字段至少提供一个；支持附件
+       [--body TEXT | --body-file F] [--html] [--attach F]...
+       [--reply-to LOCAL_ID] [--all] [--no-quote] [--json]
+                             在草稿箱新建草稿（Sync Add + Body.Type=4 MIME）；字段至少提供一个
+                             （仅 --reply-to 也算提供一个）；支持附件
   draft edit <TARGET> [--to ...] [--cc ...] [--subject S]
        [--body T | --body-file F] [--html|--text]
        [--attach F]... [--no-attach] [--id] [--json]
@@ -750,6 +786,7 @@ S/MIME（P8）
 - 退出码：0 成功；1 一般/配置/数据库/输入错误；2 用法错误（clap）；3 认证失败；4 网络错误；5 协议/WBXML/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断
 - 全局选项：`--config PATH`、`--json`（错误写 stderr，不污染 stdout）、`-q/--quiet`（作用于 `sync`/`watch`）；`send --html` 表示正文按 text/html 发送（不是渲染选项）
 - 草稿命令固定操作草稿箱（Type=3，不使用 `-f`）：`TARGET` 默认草稿箱内顺序序号（1=最新），`--id` 走既有规则；查看草稿用 `list -f 草稿箱` / `show -f 草稿箱` / `read -f 草稿箱`。`draft new/edit` 不支持 `--bcc`（EAS Sync 不回传 Bcc，无法往返），`--bcc` 仅 `draft send` 本次生效；`draft new/edit` 的 `--body`/`--body-file` 可省略（可只存收件人或主题）；`draft edit` 成功后 ServerId 会变化（替换式 Add+Delete），输出含新/旧 `server_id` 与 `old_draft_deleted`。远端成功但本地写库失败时 `/json` 的 `id` 可为 `null`（human 显示 `(not saved locally)`），输出保留 `server_id` 等远端结果 + warning 且不重试远端变更；`draft delete --local` 可清理远端已删后的陈旧本地行
+- 回复（P14）：新增 `reply <TARGET> [--id] [-f/--folder FOLDER]`，定位规则同 `mark`/`read`（默认收件箱；`--id` 本地 id 或 ServerId 唯一前缀）；支持 `--body/--body-file`（互斥；`-` 读 stdin 且与 `--pfx-pass-stdin` 互斥，沿用 `send` 的 stdin 冲突规则；两者可省略，`--no-quote` 时必须提供）、`--html`、`--attach`、`--bcc`（取消 clap 逗号 delimiter，整串交 §7.3 共享地址解析器，仍支持引号内逗号）、`--all`、`--no-quote`、`--sign/--encrypt/--pfx/--pfx-pass-stdin`、`--dry-run`、`--no-save-sent`、`--json`；不接受 `--to/--cc/--subject`，需要覆写时用 `send --reply-to`。`send --reply-to <LOCAL_ID>` 与 `draft new --reply-to <LOCAL_ID>` 接受本地 `message.id`（正整数，非 seq/ServerId；属于当前账号、非草稿），可省略 `--to/--cc/--subject/--body/--body-file` 并按原邮件自动推导（引用正文/线程头/收件人/主题），显式参数覆盖自动值（含显式空串清空）；`--all`/`--no-quote` 必须配 `--reply-to`（clap `requires`）；`draft new --reply-to <LOCAL_ID>` 本身即满足“至少提供一个字段”，允许不额外给任何字段创建回复草稿。`send` 无 `--reply-to` 时缺正文/主题仍退出 2；`--reply-to --no-quote` 缺正文退出 1；有 `--reply-to` 缺正文允许（引用原文）。`send`/`draft new` 的 `--to/--cc/--bcc` 与 `reply --bcc` 取消 clap 逗号 delimiter，整串交给 §7.3 共享地址解析器（仍支持逗号/带引号逗号显示名、输出保留大小写、显式非法项退出 1）。`draft edit`/`draft send` 保留 reply-origin 草稿的线程头。JSON/human 字段边界见 §7.3；`--dry-run` 不联网、不取密码、不读 pfx、不 Fetch/不写缓存。
 - EML 导出：`export` 的 human 输出一行 `Exported <bytes> bytes to <path>`（只打印路径与字节数；不打印原始 MIME 头/正文）；`--json` 只允许输出本地缓存元数据：`id`（本地数字 id）/ `folder_id`（本地数字 folder id）/ `folder_server_id`（Fetch 使用的文件夹 ServerId）/ `server_id` / `subject`（本地 subject，NULL 时输出 `null`）/ `path`（实际写入的绝对路径）/ `bytes`（实际写入字节数）/ `body_type`（应为 4）/ `truncated`（应为 false）。stdout、stderr 与错误链都不得包含原始 MIME 头/正文或服务器响应片段（`export` 若复用会附带脱敏响应片段的 transport 错误，需屏蔽为仅状态码/上下文；用含敏感哨兵的合成响应测试）。默认文件名使用与附件相同的 sanitize 规则，路径不逃逸数据目录；默认路径为 `<data_dir>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`（`account_id` 为本地 `account.id`，避免清洗后同名账号碰撞），默认文件已存在时原子发布失败并追加 `-2`/`-3`… 不覆盖，`-o` 显式覆盖已有文件走原子替换；`--id` 沿用 `resolve_cli_target`（当前账号范围、忽略 `-f`），`-o` 目标是目录/symlink/junction/reparse point 时报输入错误。导出的是服务器存储的原始 MIME（不重新编码、不改 CRLF、不重新签名/解密）
 - 导出写盘：默认目录逐级校验/用 `secure_fs::create_private_dir`（0700 / Windows 私密 DACL）创建；临时文件用 `secure_fs::write_private_file`（创建即 0600 / Windows 私密 DACL，不覆盖已有；Unix 写入/flush 失败须清理自己创建的临时文件），默认路径用**原子不覆盖发布原语**（已存在则重选 `-2`/`-3`，不能先检查再 rename），`-o` 用 `secure_fs::replace_file` 允许覆盖；失败清理本次临时文件且保留已有目标文件。复用 `Store::open` 既有打开/迁移流程（允许初始化/迁移 schema，不新增 schema 变更），导出过程不写任何业务数据（message/attachment/folder/sync_state 不变）
 - EML 导入（P13，**暂不实现**）：命令与语义见 §7.2，先由协议 spike 决定；P12 不提供 `import` / `send --eml`
@@ -757,7 +794,7 @@ S/MIME（P8）
 
 ---
 
-## 7. MIME 构建（发信）与 EML 导出（P12）
+## 7. MIME 构建（发信）、EML 导出（P12）与回复（P14）
 
 - 用 `mail-builder`：
   - headers：From = 账号邮箱；To/Cc/Bcc 逗号分隔；Subject（库做 RFC 2047 编码）；Date（RFC 2822）；Message-ID（`<uuid@domain>`）；MIME-Version
@@ -814,6 +851,52 @@ S/MIME（P8）
 - Bcc 隐私验证：同一地址同时用作 To/Cc/Bcc 可能被服务器去重/合并，不能独立验证；需使用受控且可区分的自有地址/别名，没有该环境时在结论中记录为未验证
 - 13a 测试需带唯一测试前缀；非幂等请求（Add/SendMail）超时不得自动重放；失败后按测试标识核查服务器残留并清理
 - 13a spike 前不写实现任务书（13b/13c 待定）
+
+### 7.3 回复、线程头与引用（P14）
+
+**MIME 线程头解析（入站，`mime::parse_threading_headers`，纯函数）**
+- 解析原始 MIME 头块（到第一个 `\r\n\r\n` 或 `\n\n`；兼容 CRLF/LF），支持 RFC 5322 折叠续行、头名大小写不敏感、重复头。返回固定字段：`message_id`、`in_reply_to`、`references`、`reply_to_addr`、`from_addr`。
+- token 合法定义：`<` + 1..=998 个 ASCII 可见字符（0x21..=0x7E，不含 `<`/`>`）+ `>`；整个头名/值不含 NUL/其他控制字符（折叠用 HTAB/空格除外）。头块 ≤256 KiB、token 内容 ≤998 字符（**入站解析上限**）、`References` ≤256 个 token；超限 `Error::Protocol`（退出 5），不写缓存、不输出内容。
+- `message_id`：第一个合法 `<...>`；服务器 MIME 缺失/非法 → `Error::Protocol` 5。`in_reply_to`：第一个合法 token，缺失/非法为空。`references`：按出现顺序收集所有合法 token，去重保序，非法 token 忽略。`reply_to_addr`：Reply-To 头中**恰好一个**合法地址的裸 addr-spec（0 个/多个/含非法/解析失败均 None，不取“第一个”，回退 From）。`from_addr`：MIME From 第一个地址的裸 addr-spec（缺失/非法 None），只存在于本次解析/`ReplyContext`，不写 schema。
+- 错误信息不含服务器头值/正文。
+
+**共享地址解析（`src/address.rs`）**
+- `parse_address_list` 解析 `Name <addr>`、`"Doe, John" <addr>`、`<addr>`、裸 `addr`，支持引号内逗号、转义引号、多地址逗号分隔与显示名带逗号；不支持 group/注释语法（按 invalid）。输出裸 addr-spec 并**保留原大小写**；仅去重/自身比较用 `to_ascii_lowercase()`。校验使用大小写保持 helper（`src/mime.rs::validate_address` 抽为 `pub(crate)` 或 `src/address.rs` 等价实现）；现有 `eas::resolve::normalize_email_address` 会整体转小写，只可用于校验判定，不得采用其小写返回值作为输出地址。
+- 自动推导遇非法项跳过并累加 warning；显式 CLI `--to/--cc/--bcc` 任一非法项 → `Error::InvalidInput`（1），不发送/不建草稿。`send`/`draft new` 的 `--to/--cc/--bcc` 与 `reply --bcc` 均取消 clap `value_delimiter=','`，每个 flag 的整串交解析器（仍支持逗号分隔与带引号逗号显示名，输出保留大小写）；输出 MIME 仍用裸 addr-spec。
+- 自身地址取 `config.account.email` 的裸 addr-spec，小写比较；所有自动推导的 To/Cc 排除自身。
+
+**主题与收件人**
+- 主题：显式 `--subject` 原样；否则原主题（None 视为空）去掉前导空白后以大小写不敏感 `re:` 开头保持不变；否则非空 → `Re: {S}`，空 → `Re:`。
+- 主地址 = 原 `Reply-To`（唯一合法；缓存或本次 MIME Fetch）否则 From（本地 `from_addr` 合法优先；否则本次 MIME Fetch 的 `from_addr`；dry-run 不 Fetch，无 MIME From 视为无效）。
+- 单回复：`To=[主地址]`（排除自身）；为空（回复自己发出/主地址是自身）→ 回退原邮件 `To`（解析、排除自身、去重）。`Cc` 默认空；唯一例外：进入 To 回退分支且回退后 `To` 仍空、原 `Cc` 解析可用（排除自身、去重）时 `Cc=原 Cc`。**自动推导**得到的最终 `To`/`Cc` 全空 → `InvalidInput` 1（不发送/不建草稿）；显式空值覆盖的例外见下。
+- `--all`：候选 To = 主地址 + 原 To；候选 Cc = 原 Cc；全部排除自身、按顺序大小写不敏感去重、Cc 移除已在 To 的地址；To 空但 Cc 非空允许；自动推导都空 → `InvalidInput` 1。
+- 显式 `--to`/`--cc`（仅 `send`/`draft new`）覆盖对应自动结果（不参与自身排除/去重），显式 `--to ""`/`--cc ""` 产生空列表并覆盖；`--all` 与显式同时给时未显式的一侧仍自动推导。**显式空覆盖后的收件人校验**：`send`/`reply` 最终无收件人 → `InvalidInput` 1 且不 SendMail；`draft new --reply-to` 允许创建空收件人草稿（即使 `--to ""`/`--cc ""` 把自动结果清空）。自动推导全空仍按上两条拒绝，不能用“draft new 原本允许空字段”绕过自动推导失败。
+
+**引用正文（`service::reply` 纯函数）**
+- 日期 = 原 `received_at` 原文（缺失 `(unknown date)`）；`from` = `ReplyContext.resolved_from`（本地有效 From 否则本次 MIME From；仍缺失 `(unknown sender)`）。
+- 纯文本：头行 `On {date}, {from} wrote:`；原文 CRLF/CR→LF 并去掉末尾所有空行，按 `\n` 拆行，非空行写 `> {line}`，空行写 `>`（无尾随空格）。用户正文非空 → `{规范化正文}\n\n{quote}`；用户正文为空串/未提供 → 只输出 quote；`--no-quote` → 仅用户正文。
+- HTML：与纯文本先执行相同的原文规范化（CRLF/CR→LF，并去掉末尾所有空行），再按 `\n` 拆行；用户正文（原样 HTML，CRLF→LF）后接（有引用时）`<br><br>`；无用户正文/空串直接以引用开头。引用块 `<p>On {escaped_date}, {escaped_from} wrote:</p><blockquote>{escaped_lines}</blockquote>`；每行做 HTML 文本转义（`&`→`&amp;`、`<`→`&lt;`、`>`→`&gt;`、`"`→`&quot;`、`'`→`&#39;`），行间用字面 `<br>` 连接，末尾不追加 `<br>`（尾部空行清理后不会产生拖尾 `<br>`）。`--no-quote` 仅用户正文或空串。
+- 原正文获取必须使用**新的 strict Fetch helper**，禁止直接复用会吞错误的 `ensure_full_body`/`ensure_html_body`：优先本地 full 文本；非 dry-run 时 Fetch Type=1（为空/缺失且需要时再 Fetch Type=2，HTML→文本用现有 `html_text`），严格校验 Status/Type/Data；Auth/Network/Protocol 错误原样传播（3/4/5），绝不转 warning 后继续发送/建草稿；只有合法无正文/空正文、S/MIME 加密不可取、截断无可用文本等可恢复情况返回 None + warning；缓存更新 identity-check。dry-run 不 Fetch、不写缓存，但可使用本地已有 `body_text`（包括 `body_state=partial` 的现有文本）生成引用计划；本地无可用文本时引用部分省略并给 warning。
+- 引用正文不可用且用户正文也缺：`send`/`reply` 最终正文为空 → `InvalidInput`（1），不 SendMail；`draft new` 允许空正文。
+
+**回复头构造与出站（`src/mime.rs`）**
+- `OutgoingMail` 增 `in_reply_to: Option<String>`、`references: Vec<String>`（canonical `<...>`）。`build_mail`/`build_draft_mail`/`build_smime_inner_mail`/`build_smime_outer` 在 MIME 顶层写 `In-Reply-To`/`References`；无对应字段不写头（保持旧输出字节）；S/MIME 外层与内层都带。
+- 算法：`In-Reply-To` = 原 Message-ID；`References` 基链 = 原 `references_header` 列表（**非空时只用它，不再插入原 In-Reply-To**）；否则原 `in_reply_to` 非空 → `[原 in_reply_to]`；否则空；再在末尾追加原 Message-ID（已存在不追加），去重保序。
+- 校验：非 None 的 `in_reply_to` 必须是单个合法 `<...>`；`references` 每个元素同样合法；拒绝 CR/LF/NUL/注入 → `InvalidInput` 1。入站 token 上限 998；**出站安全上限 `MAX_OUTBOUND_MESSAGE_ID_TOKEN_CHARS = 920`（尖括号内内容字符数）**，超限 `InvalidInput` 1（920 预留头名/尖括号与 mail-builder `Raw` 折行前的 76 列最坏前缀）。写入使用 mail-builder `Raw`（`bytes_written >= 76` 的下一空白处折行），保证 In-Reply-To/References 所有物理行（不含 CRLF）≤998 字符且 token 不被截断/改写。
+
+**回复上下文、缓存与输出边界**
+- 缓存命中条件：`internet_message_id IS NOT NULL` 且本地 `from_addr` 可解析为合法裸 addr-spec → 用缓存不 Fetch。否则非 dry-run 按 §4.3 做 MIME Fetch（即使缓存已存在，只要本地 `from_addr` 无效仍需 Fetch 取 MIME From；失败按 3/4/5 且不改动已缓存列）；成功后 identity-check 回写 4 个缓存列；MIME From 不写 schema。dry-run 不 Fetch：无缓存 → `threading_unavailable=true` + warning；缓存存在但本地 `from_addr` 无效 → 保持 `threading_unavailable=false` + MIME From warning。
+- 任何原邮件 Fetch/校验失败必须在 SendMail 或 Sync Add 之前返回，不发送邮件、不 Sync Add/Delete 草稿、不写本地草稿行；允许的副作用仅原邮件行的正文/线程头缓存列 identity-check 更新。dry-run 零网络、零凭据、零缓存写入。
+- 无收件人校验发生在取密码/联网 SendMail 之前；MIME Fetch 本身需要凭据/网络，按其错误码返回。
+- JSON 固定字段（共 **7** 个字段；出现时未知用 null/空数组，不允许省略）：
+  - `reply`：`reply_to_id`（number）、`original_server_id`（string）、`original_message_id`（string；非 dry-run 必有，dry-run 无缓存时 null）、`in_reply_to`（string|null）、`references`（array of string，始终数组，未知/无则 `[]`）、`threading_unavailable`（bool，默认 false）、`warnings`（array of string，始终数组）。
+  - `send --reply-to`（含 `--dry-run`）与 `draft new --reply-to`：同样固定增加这 7 个字段；`reply_to_id` 为 number，`original_server_id` 为 string（本地原行已知），`original_message_id` 为 string|null（非 dry-run 必有；dry-run 无缓存时 null），`in_reply_to` 为 string|null，`references` 为数组，`threading_unavailable` 为 bool，`warnings` 为数组。
+  - reply-origin `draft edit` / `draft send`（本地行 `in_reply_to` 非 NULL 或 `references_header` 非空）：同样固定增加这 7 个字段，其中 `reply_to_id=null`、`original_server_id=null`、`original_message_id=null`（schema 不存原邮件 id），`in_reply_to` 为行内值（string|null），`references` 为行内 `references_header` 拆分数组（无则 `[]`），`threading_unavailable=false`，`warnings` 按下方映射。
+  - `send` 无 `--reply-to`、`draft new` 无 `--reply-to`、普通草稿（两列为 NULL/空）的 `draft edit`/`draft send`：旧 JSON 不新增任何字段，完全保持兼容。
+- 草稿 `warning` / `warnings` 映射：既有单数 `warning: Option<String>`（`None` 时省略）原样保留。`draft new --reply-to`：`warnings` = reply-context warnings 与既有 `warning`（若 `Some`）按出现顺序合并去重；两者皆无则 `[]`。reply-origin `draft edit`/`draft send`：不重新计算 reply context，`warnings` = 既有 `warning` 为 `Some` 时 `[warning]`、否则 `[]`。普通草稿保持旧格式，不新增 `warnings`。
+- human 输出：`threading_unavailable` 与 `warnings` 必须显著打印（如 `threading unavailable: ...` / `warning: ...`）；草稿既有 `warning:` 行保持，额外 reply-context warnings 逐条打印为 `warning:` 行，与既有 `warning` 相同的字符串不重复打印；普通草稿 human 输出完全沿用旧格式。
+- `list`/`search`/`show` 不得因 schema v4 新列暴露字段（使用专用 DTO/`skip_serializing_if` 或不在输出构造器填充）。
+- `reply` 不写本地 message 行（与 `send` 一致，等下次 sync）；`draft new --reply-to` 的线程头写入本地新行，`draft edit` 继承，`draft send` 读出重建 MIME。
 
 ## 8. S/MIME（P8）
 
@@ -952,6 +1035,10 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | 服务器草稿 Bcc 不可往返（MIME Bcc 被接受但 Sync 不返回） | CLI 读回的草稿缺少 Bcc | v1 草稿 `--bcc` 拒绝（`draft new/edit`）；`draft send --bcc` 仅发送时加入 MIME；文档标注；外部客户端草稿如有 Bcc 本 CLI 不感知 |
 | 服务器草稿原生正文类型不可见（Sync Body.Type 仅为偏好） | HTML/纯文本判定错误 | CLI 创建/编辑时本地记录 `body_is_html`；外部草稿用 Fetch Type=1 vs Type=2 内容差异判定；`draft edit/send` 按需 Fetch 全文 |
 | 多客户端/并发编辑同一草稿（EAS 12.0 无版本号） | 后写覆盖先写 | 替换式编辑基于本地缓存重建完整 MIME；建议先 `sync -f 草稿箱`；文档说明 last-write-wins；替换后 ServerId 变化 |
+| 回复需要按需 MIME Fetch（**P14a 已验证 2026-12-23**） | 单封完整 MIME 可能数百 KB；`TruncationSize` 对 MIME Fetch 不生效 | 只在 `reply`/`send --reply-to`/`draft new --reply-to` 时按需 Fetch 单封并缓存 4 个线程头列；不在普通 `sync` 启用 MIME 模式；传输层 `post_limited` 响应上限 64 MiB（`Content-Length` 预检 + 限长读取，超限 `Protocol` 5 不重试、不先 `read_to_end`）；`parse_fetch_mime_response` 严格 UTF-8/长度防御校验，错误不泄露内容 |
+| 长 Message-ID/References 超过 RFC 5322 行上限 | 出站头行超 998 字符或需要折行 | 入站解析 token ≤998，出站校验 `MAX_OUTBOUND_MESSAGE_ID_TOKEN_CHARS=920`（超限 `InvalidInput` 1）；用 mail-builder `Raw` 折行并测试所有物理行 ≤998、token 完整还原 |
+| dry-run 无法解析未缓存的 Reply-To/线程头/引用正文 | 计划与实际发送可能不同 | dry-run 不 Fetch、不联网、不取密码、不写缓存；`threading_unavailable=true` + warning，或缓存存在但本地 `from_addr` 无效时保持 false + MIME From warning；真实验收只核对可离线确定的元数据，引用正文格式由离线测试覆盖 |
+| 草稿不保存原邮件本地 id/ServerId | `draft edit`/`draft send` 无法输出 `reply_to_id`/`original_server_id`/`original_message_id` | schema v4 仅保存 `in_reply_to`/`references_header`；reply-origin 草稿 edit/send 输出上述字段为 null、其余线程头字段来自本地行；普通草稿输出保持旧 JSON |
 | EML 导出原始 MIME 的字节保真（**P12a 部分验证 2026-12-23**） | 导出的 `.eml` 非原始字节 | 实测普通/签名/加密/附件 4 类样本，`Body.Data` 为 CRLF 原文；签名样本导出后 `openssl cms -verify -inform SMIME -noverify` 的 CMS 签名完整性验证成功（`-noverify` 不校验证书链）。`Data` 经 WBXML `STR_I` UTF-8 文本传输，本次样本 MIME 全为 ASCII（因此字符数等于 UTF-8 字节数）；非 UTF-8 的 8bit 历史邮件未测。实现必须走严格解码（非法 UTF-8 报协议错误、`OPAQUE` 保留字节），`Body.Type!=4`/长度不符拒绝写出；验收需用同封独立 Fetch 原始字节比对，不能只靠验签成功推断整封原样 |
 | EML 导出大邮件（50MB 附件未测） | 内存/超时/响应截断 | WBXML 响应整体进内存且无流式；实现必须整体校验 `Truncated`/`EstimatedDataSize` 与实际字节数后再写盘，失败不落半成品；大邮件真实验收按需另做并记录耗时/内存，必要时后续再评估上限提示 |
 | EML 导出依赖服务器存储的 MIME | 与发件人原始字节可能有服务器侧差异 | 导出的是服务器存储的原始 RFC822 MIME；签名样本 CMS 验签成功只说明受保护 MIME 实体完整（不证明外层头与服务器存储版本外的一切）；不承诺修复服务器侧已有改写；文档注明「服务器存储版本」 |

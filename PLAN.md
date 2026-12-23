@@ -24,8 +24,9 @@
 | P11 | 草稿功能（创建/编辑/发送/删除） | 🔄 P11a/P11b 已完成（2026-12-23）；P11c 待验收 | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
 | P12 | EML 导出（原始 MIME） | 🔄 P12a、P12b 已完成（2026-12-23）；P12c 待做 | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
+| P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | 🔄 P14a 协议确认已完成（2026-12-23）；P14b 任务书已就绪，待实现 | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，测试邮件清理无残留 |
 
-> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）且先做 13a spike 再决定是否出 13b/13c；13a 中「用真实 `draft edit/send` 评估重建 MIME 影响」一项依赖 P11b 完成，P11b 未完成前该子项记为待验证，其余 13a 项可先行。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。
+> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）且先做 13a spike 再决定是否出 13b/13c；13a 中「用真实 `draft edit/send` 评估重建 MIME 影响」一项依赖 P11b 完成，P11b 未完成前该子项记为待验证，其余 13a 项可先行。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P14 依赖 P5（发信）、P8（S/MIME）与 P11（草稿基线，尤其 `draft edit/send` 与 P11b 修复）；P14a（只读协议确认）已完成，P14b（开发 worker 离线实现）在 P11b 基线就绪后开始，P14c（主控真实验收）在集成后执行。
 
 ---
 
@@ -834,6 +835,45 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 
 ---
 
+## P14 · 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`）
+
+设计依据：[DESIGN.md](DESIGN.md) §2「回复线程头」、§4.1 限长读取、§4.3「取回复线程头（P14）」/「草稿（P11）回复线程头」、§5.1 schema v4、§6「回复（P14）」、§7.3「回复、线程头与引用（P14）」。
+
+### 14a 协议确认（已完成 2026-12-23；主控只读）
+
+状态：**已完成**；实测记录见 `docs/eas-notes.md`「P14a 回复线程头实测」，设计已回填 DESIGN.md §2/§4.1/§4.3/§5.1/§6/§7.3/§10。
+
+任务：
+- [x] 确认 Sync Email 字段不含 `Message-ID`/`In-Reply-To`/`References`。
+- [x] 只读实测 `ItemOperations Fetch` 同时带 `AirSync:MIMESupport=2` 与 `AirSyncBase:BodyPreference{Type=4, TruncationSize, AllOrNone=0}`：返回完整 RFC822 MIME，包含 `Message-ID`/`In-Reply-To`/`References`/`Reply-To`/`From`；不带 `MIMESupport=2` 时 Type=4 退回纯文本；`TruncationSize` 对 MIME Fetch 不生效（实测 1/1024/4096/50000 均返回完整 MIME，示例约数百 KB）。
+- [x] 结论：回复只在动作需要时按需 Fetch 单封并缓存 4 个线程头列，不把 MIME 模式用于普通 `sync`；不拷贝真实邮件内容/夹具入库。
+
+### 14b 实现（开发 worker；离线；依赖 P11b 基线）
+
+任务：
+- [ ] schema v4：`message` 新增 4 个可空 TEXT 列 `internet_message_id`/`in_reply_to`/`references_header`/`reply_to_addr`；`SCHEMA_VERSION=4`；v3→v4 幂等自动迁移（v1/v2 沿既有迁移链到 v4，保留旧数据）；`StoredMessage`/查询/插入/更新/测试手写 schema 同步；sync upsert 不覆盖已有线程头列；`list/search/show` JSON 不暴露新列。
+- [ ] `eas/transport.rs`：`CommandTransport::post_limited`（默认实现回退 `post`+长度检查，`Transport` 覆盖为 `Content-Length` 预检 + 限长读取），超限致命 `Protocol` 5、不重试、不先 `read_to_end`、不泄露响应内容；普通 `post` 不变；带注入小上限/本地 mock server 测试。
+- [ ] `eas/item_ops.rs`：P14 独立 `build_fetch_mime_request(folder_id, server_id)`（`MIMESupport=2` + `Type=4` + 固定 `DEFAULT_FETCH_MIME_TRUNCATION_SIZE=500_000`，不复用 P12 的 10000000 请求）、`parse_fetch_mime_response`（严格 Status/Data/头体分隔、严格 UTF-8、`MAX_MIME_FETCH_BYTES=64 MiB` 防御校验、错误不含内容）；P14 WBXML golden（与 P12 分开断言）与 Opaque 非法 UTF-8 测试。
+- [ ] `mime.rs` 与 `src/address.rs`：`parse_threading_headers`（折叠头/大小写/重复头/上限/错误码；Reply-To 恰好一个地址否则 None；From 仅本次解析）；`OutgoingMail` 增 `in_reply_to`/`references`，`build_mail`/`build_draft_mail`/`build_smime_inner_mail`/`build_smime_outer` 写回复头（S/MIME 内外层都带；无字段不写）；入站 token ≤998、出站 ≤920，mail-builder `Raw` 折行后所有物理行 ≤998；共享 `parse_address_list`（引号逗号显示名、大小写保持、非法项策略、校验 helper 复用 `mime::validate_address` 或等价）；`send`/`draft new` 的 `--to/--cc/--bcc` 与 `reply --bcc` 取消 delimiter。
+- [ ] `service/reply.rs`：回复上下文（缓存命中条件：`internet_message_id` 非 NULL 且本地 `from_addr` 合法；本地 From 无效时仍 Fetch 取 MIME From；dry-run 不 Fetch但可用本地 `body_text` 含 partial，+ 正确 `threading_unavailable`/warning）；主题/收件人（Reply-To 唯一地址优先、From 回退、自身排除、单回复 To/Cc 回退与例外、Reply-All、显式覆盖/空串与 draft new 空收件人例外）；引用正文纯文本/HTML 精确格式（同样的 LF 规范化与尾部空行清理）；strict 正文 Fetch（不得复用吞错误的 `ensure_full_body`/`ensure_html_body`，Auth/Network/Protocol 3/4/5 传播）；References 算法（原 References 优先，否则原 In-Reply-To，再追加原 Message-ID 去重保序）；identity-check 缓存回写；任何 Fetch/校验失败发生在 SendMail/Sync Add 前；允许副作用仅缓存列更新。
+- [ ] `cli.rs`/`main.rs`/`service/send.rs`/`service/draft.rs`：新增 `reply <TARGET>`（选项按 DESIGN §6；`--body`/`--body-file` 互斥与 stdin 冲突沿用 send；`--no-quote` 缺正文退出 1）；`send --reply-to <LOCAL_ID>`（无 `--reply-to` 缺正文/主题退出 2；`--reply-to --no-quote` 缺正文退出 1；有 `--reply-to` 缺正文允许；`--all`/`--no-quote` requires）；`draft new --reply-to`（`--reply-to` 本身满足至少一字段；`--no-quote` 空正文允许；所有失败/读回/回退路径保留线程头）；`draft edit` 继承、`draft send` 重建 MIME 保留；S/MIME 路径保留线程头；7 个固定 JSON 字段与 `draft edit/send` reply-origin/普通草稿边界、既有 `warning` 与新 `warnings` 映射与 human 展示、Bcc 隐私、敏感值防回显；`--dry-run` 零网络/零凭据/零缓存写入。
+- [ ] 离线验收：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；测试至少覆盖：P14 MIME Fetch 请求 golden/严格解析/Opaque 非法 UTF-8、transport 限长读取（Content-Length 与流式超限）、线程头解析与出站 920/998 折行、地址解析器引号逗号与大小写/非法项策略、Reply-To 唯一性/From 回退/单回复 Cc 例外/Reply-All/显式空覆盖与 draft new 空收件人、引用正文纯文本/HTML 精确格式及 strict Fetch 错误传播、References 算法、schema v4 迁移/upsert/JSON 不泄露、缓存命中/本地 From 无效仍 Fetch/dry-run、`reply`/`send --reply-to`/`draft new --reply-to` 全部 CLI 退出码与 requires、草稿 edit/send 保留与普通草稿兼容、7 字段 JSON 与 warning/warnings 映射、S/MIME 线程头、既有 P11b 不变量回归；不联网、不用真实凭据、不提交真实邮件夹具。
+- [ ] 文档（协调者在集成后更新）：README/skills/CHANGELOG 回复、`--reply-to`、线程头、草稿保留与限制说明；必要时同步 DESIGN 细节。
+
+**验收（离线）**：上述命令全绿且新增测试覆盖；独立审查（review worker，Codex）无 blocker/should-fix 或已复审通过。
+
+### 14c 真实环境验收（主控；联网，仅自发自收）
+
+**验收要求**（严禁向真实同事/外部地址发信；收件人只能当前账号自身或用户明确提供的第二个自有测试身份）：
+- `reply` 自动推导只做 `--dry-run --json`（及 `--html`）元数据核对：TARGET、Subject `Re:`、`mime_bytes`/`mode`/`headers`、`warnings`、`threading_unavailable`（仅按缓存列是否存在判定；缓存存在但本地 from 无效保持 false + MIME From warning）；dry-run 不 Fetch，仅缓存足够时核对 To/Reply-To，否则核对合理 warning；不核对引用正文（离线测试覆盖）。
+- 自发一封带标记的测试邮件 → `sync` → `send --reply-to <本地 id> --to <自身地址>` 或 `draft new --reply-to ... → draft edit → draft send` → `sync -f 收件箱` → 用 `ItemOperations MIME Fetch`（`MIMESupport=2` + `Type=4`）读原始 MIME，断言 `In-Reply-To` 与原 Message-ID 一致、`References` 等于按 §7.3 算法得到的序列；草稿 Add 后、edit/send 后同样断言线程头保留。
+- S/MIME `--sign`/`--encrypt` 自发自收断言线程头保留（解密/验签后检查外层/内层）；若用户提供第二个自有测试地址再执行 `reply` 真发，否则 `reply` 发送路径由离线 mock 测试覆盖。
+- 清理所有测试草稿/测试邮件并确认无残留；记录到 `docs/eas-notes.md` 与 CHANGELOG；独立审查通过。
+
+**验收记录**：待补。
+
+---
+
 ## 不确定点 / 需要验证的清单（按优先级）
 
 1. ~~**HTML-only 邮件正文**（P3）~~ 已验证（2026-12-22）：真实服务器支持 `Type=2` HTML Fetch 并缓存（`read --html`）；纯文本缺失时回退 Fetch HTML 并转文本的路径由离线单测覆盖（真实样本 HTML 为纯图片/仅样式，未触发非空文本转换）；详见 P9「HTML 读信验收记录」与 DESIGN §10
@@ -843,5 +883,6 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 5. ~~**发信签名+加密的互操作**（P8b）~~ 已用真实公司 pfx 经 eas-cli `send --sign --encrypt` 自发自收实测通过（2026-12-22，`decrypted_and_verified` + CA 链校验；测试信已删）；Apple Mail/对方客户端实际打开确认未单独执行
 6. ~~**草稿 Sync Add/Change/Delete 与发送草稿**（P11a）~~ 已验证（2026-12-23）：草稿创建必须 `AirSyncBase.Body{Type=4, Data=<完整 MIME>}`（字段式被忽略）；Sync Change 对草稿内容无效（仅 Read 生效），编辑改为替换式 Add+Delete；Drafts 必须 `FilterType=0`；附件/HTML/长正文/Bcc/SendMail 流程均已实测；详见 `docs/eas-notes.md`「P11a 草稿实测」
 7. ~~**原始 MIME / EML 导出**（P12a）~~ 已验证（2026-12-23）：Fetch 需 `BodyPreference Type=4` + `AirSync:MIMESupport=2`，返回完整原始 MIME（签名样本导出后 `openssl cms -verify -inform SMIME -noverify` 的 CMS 签名完整性验证通过，未校验证书链）；详见 `docs/eas-notes.md`「P12 EML 原始 MIME 实测」
-8. **EML 导入的服务器行为**（P13a，待做）：From 改写/伪造、收件人来源与 Bcc（需可区分地址）、签名实体/加密信透传、P11 draft edit/send 重建 MIME 的影响、大小限制；需用 P12 Type=4 Fetch 比对导入前后原始 MIME；spike 前不实现导入
-9. 以上每项验证完，结果补进 `DESIGN.md` §2 或 `docs/eas-notes.md`
+8. ~~**回复线程头 MIME Fetch**（P14a）~~ 已验证（2026-12-23）：`ItemOperations Fetch` 需同时带 `AirSync:MIMESupport=2` 与 `BodyPreference Type=4`，返回完整原始 MIME（含 `Message-ID`/`In-Reply-To`/`References`/`Reply-To`/`From`）；不带 `MIMESupport=2` 退回纯文本；`TruncationSize` 不生效；详见 `docs/eas-notes.md`「P14a 回复线程头实测」
+9. **EML 导入的服务器行为**（P13a，待做）：From 改写/伪造、收件人来源与 Bcc（需可区分地址）、签名实体/加密信透传、P11 draft edit/send 重建 MIME 的影响、大小限制；需用 P12 Type=4 Fetch 比对导入前后原始 MIME；spike 前不实现导入
+10. 以上每项验证完，结果补进 `DESIGN.md` §2 或 `docs/eas-notes.md`
