@@ -1,6 +1,6 @@
 # eas-cli 设计文档
 
-- 状态：草案 v0.1（2026-12-22）
+- 状态：草案 v0.2（2026-12-23）
 - 配套文档：[PLAN.md](PLAN.md)（开发计划）
 - 协议验证依据：`~/scratch/2026-12-21-eas-spike/`（spike 脚本与抓包响应，2026-12-21 实测）
 
@@ -31,6 +31,7 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 - 本地缓存：SQLite，离线可看已同步内容，本地全文搜索
 - 邮件状态：已读/未读、移动、删除（归档）
 - S/MIME（P8）：收信解密/验签、发信签名+加密（macOS 钥匙串 / Windows 原生证书库；也支持 pfx + openssl）
+- 草稿（P11）：在草稿箱创建、编辑、发送、删除草稿
 
 ### 1.3 非目标
 
@@ -58,6 +59,7 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 | 正文 | `ApplicationData → AirSyncBase.Body { Type, EstimatedDataSize, Truncated, Data }`；截断后可用 `ItemOperations Fetch` + `TruncationSize` 取全文 |
 | 附件 | `AirSyncBase.Attachments.Attachment { DisplayName, FileReference, EstimatedDataSize, IsInline, Method }`；`ItemOperations Fetch` 带 `FileReference` 返回 base64 `Data`（实测解出 2665 字节 PKCS7） |
 | SendMail | 12.0 形态：`Cmd=SendMail&SaveInSentItems=1`，`Content-Type: message/rfc822`，body 为 raw MIME（CRLF）；成功 = HTTP 200 **空 body**；实测投递成功（Inbox Sync 里出现测试信） |
+| 草稿（P11a 实测） | 草稿箱 id=2 type=3；`Sync Add` 只认 `AirSyncBase.Body{Type=4, Data=<完整 raw MIME>}`（单独 Email 字段/Type=1/2 被忽略）；服务器解析 MIME 得到 Subject/To/Cc/From/正文/HTML/附件（附件有 FileReference，Fetch 字节一致）；`Sync Change` 对草稿内容/附件 no-op（仅 Email.Read 生效）；编辑需 Add 新草稿 + Delete 旧草稿；Drafts 需 `FilterType=0`；Sync 不回传 Bcc；草稿默认 Read=1 / MessageClass=IPM.Note |
 | Search | 服务器对 `Search(Store=Mailbox)` 返回 `Status=3`，**不依赖它**；搜索走本地 SQLite |
 | S/MIME | 部分邮件正文为空（`EstimatedDataSize=0`）+ 附件 `smime.p7m`（加密）；`security find-identity -v -p smime` 有 2 个有效身份 |
 | 收件人证书 | `ResolveRecipients` + `CertificateRetrieval` 可从公司 GAL 取到 DER 证书：实测 `alice@example.com`、`bob@example.com`、`carol@example.com` 各返回 1 张（EXAMPLE-CA 签发、EKU 含 E-mail Protection、KeyUsage 含 Key Encipherment，有效期 2030/2031）；外部地址 `test@example.com` 无 Response 项。**每个收件人必须是一个单独的 `<To>` 元素**（把多个地址拼进一个 `<To>` 字符串时服务器只回 `Status=1`、没有 Response） |
@@ -129,6 +131,7 @@ eas-cli/
     │   ├── sync.rs
     │   ├── item_ops.rs
     │   ├── send.rs
+    │   ├── draft.rs          # （P11）Sync 草稿 Add/Delete 编码与 Responses/Add 解析（Body.Type=4 MIME）
     │   ├── resolve.rs        # （P8）ResolveRecipients：GAL 查收件人证书
     │   ├── ping.rs           # Ping 长轮询请求编码/响应解析（watch）
     │   ├── status.rs         # EAS Status 码 → 可读错误
@@ -141,6 +144,7 @@ eas-cli/
     │   ├── sync.rs           # 同步编排（bootstrap / 翻页 / 去重 / 存库）
     │   ├── read.rs           # 读信（lazy fetch 全文）
     │   ├── send.rs           # 发信编排（含签名/加密）
+    │   ├── draft.rs          # （P11）草稿创建/替换式编辑/发送/删除编排（草稿箱 type=3）
     │   ├── watch.rs          # Ping 长轮询编排 + 变化文件夹增量 sync + 事件输出
     │   └── certs.rs          # （P8）收件人证书查找/校验/缓存
     ├── html_text.rs          # 纯函数 HTML → 可读文本
@@ -392,7 +396,73 @@ struct WbxmlNode { page: u8, token: u8, name: Option<&'static str>, value: Wbxml
 - **标记已读/未读（P6）**：`Sync` 里发 `Commands.Change{ ServerId, ApplicationData{ Email.Read=0/1 } }`
 - **删除（P6）**：`Sync` 里发 `Commands.Delete{ ServerId }`（配 `DeletesAsMoves=1` 进已删除，或 `0` 永久删）
 - **移动（P6）**：`MoveItems`（page 5）：`MoveItems.Move{ SrcMsgId, SrcFldId, DstFldId }`
-- **Draft**：向草稿箱（id=2）Sync Add（未排期，暂缓）
+- **草稿（P11）**：见下方「草稿（P11）」小节
+
+#### 草稿（P11）
+
+**P11a 实测结论（2026-12-23）**：本服务器（EAS 12.0 header）的草稿写入必须用 **`Sync Add` + `AirSyncBase.Body{Type=4, Data=<完整 RFC 822 MIME, CRLF>}`**。单独发送 `Email` 字段或 `Body.Type=1/2` 的 `Data` 会被忽略（Add 返回 Status=1，但 Sync 读回是空草稿）；`Body.Type=4` 时服务器解析 MIME，Subject/To/Cc/From/正文/HTML/附件都正常落库。`Sync Change` 对草稿内容/附件不生效（返回 item Status=1 但内容不变，仅 `Email.Read` 生效），因此编辑必须用 **替换式：Sync Add 新草稿 → Sync Delete 旧草稿**。详见 `docs/eas-notes.md` P11a 小节。
+
+**文件夹与 SyncKey**
+- 草稿箱按 Folder Type=3 解析（不写死 server_id=2；当前服务器 server_id=2）。
+- Drafts 同步固定 `FilterType=0`（实测：FilterType=6 只返回 2/7 封，>3 个月草稿被隐藏），不受 `[sync] filter_type` 影响；`sync --all` 对草稿箱也用 0。
+- 草稿操作要求本地有该文件夹 `sync_state.sync_key`；缺失时先 bootstrap（`SyncKey=0` 取新 key）再执行变更；不做全量翻页。
+- 变更请求沿用 P6 形态：`Sync/Collections/Collection{SyncKey, CollectionId, DeletesAsMoves, GetChanges=0, Commands}`。
+- 变更请求（Add/Delete）非幂等、不自动重试；`Collection/Status=3`（SyncKey 失效，实测返回 `SyncKey=0`）时直接报错并提示先 `sync -f 草稿箱`，不重放 Add。成功后保存响应中的新 SyncKey（实测变更响应常返回原 key，后续增量 Sync 才递增）。
+- 实测变更响应：`Responses/{Add,Delete}{ClientId?, ServerId, Status}`；`Collection/Status` 与顶层 Status（若有）必须为 1；逐项 `Status=1` 且 `ServerId` 非空才算成功。失败逐项可能无 `ServerId`（如 Status=5）；失败不写本地。
+- 客户端自己的 Add 可在下一次增量 Sync 读回（作为 `Commands.Add`）；Delete 不会在增量 Sync 中回传 Delete 事件，本地需直接删行。
+
+**Add（新建草稿，Body.Type=4 MIME）**
+```xml
+<Sync xmlns="AirSync"><Collections><Collection>
+  <SyncKey>{key}</SyncKey><CollectionId>{drafts_server_id}</CollectionId>
+  <DeletesAsMoves>0</DeletesAsMoves><GetChanges>0</GetChanges>
+  <Commands><Add>
+    <ClientId>{uuid}</ClientId>
+    <ApplicationData>
+      <Body xmlns="AirSyncBase">
+        <Type>4</Type>                  <!-- MIME；服务器解析完整邮件 -->
+        <Data>{完整 RFC822 MIME，CRLF}</Data>
+      </Body>
+    </ApplicationData>
+  </Add></Commands>
+</Collection></Collections></Sync>
+```
+- MIME 用现有 `mime::build_mail` 构造：From=账号邮箱，To/Cc/Subject/Date/Message-ID/MIME-Version、正文（纯文本或 HTML）、附件（`multipart/mixed`）。CLI 不提供草稿 Bcc：服务器 Sync 不返回 Bcc（MIME 里的 Bcc 头虽被 Add 接受，但无法读回/往返）。
+- 服务器实测：允许无 To/Cc、空 Subject、无 From（CLI 始终写 From=账号邮箱）；空 To/Cc/Subject/Body 字段要以 MIME 中对应头/正文表示；无 Body 的 Add 逐项 Status=5。
+- Add 响应 `Responses/Add{ClientId, ServerId, Status}`（带 ClientId 时服务器回显），按 ClientId 匹配；`Status=1` 且非空 `ServerId` 才成功。
+- 新建后执行一次 Drafts 增量 Sync（用变更响应返回 key）读回服务器规范化结果（含附件 `FileReference`/`EstimatedDataSize`、`DateReceived`、`Read=1`、`MessageClass=IPM.Note`、To 合并为逗号串等）并写本地；若这次 Sync 失败：草稿已创建，输出 `server_id` + warning，不重试 Add（本地行可先按请求写入，等下次 `sync` 校正）。
+- 附件：MIME `multipart/mixed` 支持；Sync 返回 `AirSyncBase.Attachments`（DisplayName/FileReference/EstimatedDataSize/Method=1/IsInline）；`ItemOperations Fetch` 取回字节与上传一致（EstSize 与实际字节数可能相差 1 字节，与 P4 一致）。
+- 草稿默认 `Read=1`（即使 MIME/ApplicationData 未设 Read）；`DateReceived` 为服务器创建时间；`From` 取 MIME 的 From，缺省时为空。
+
+**Edit（替换式编辑）**
+- EAS `Sync Change` 实测对草稿 Subject/To/Cc/Body/附件全部不生效（字段式、MIME 式、带/不带 ClientId、带/不带 GetChanges 均返回 item Status=1 但 Sync 读回原值；只有 `Email.Read` 生效），因此不使用 Change。
+- 流程（全量替换）：
+  1. 解析草稿箱目标，读取本地草稿；正文不全时按既有 Fetch 逻辑补全；需要保留的现有附件从 `local_path` 或 `ItemOperations Fetch` 取字节。
+  2. 按合并后的字段构造完整新 MIME（To/Cc/Subject/正文/HTML/附件），执行 Sync Add（同新建，带新 ClientId）。
+  3. Add 成功后立即 Sync Delete 旧 ServerId（`DeletesAsMoves=0`）。
+  4. 本地：删除旧行，增量 Sync Drafts 读回新行（或先写新行再同步）；若清理旧草稿失败，见下方部分失败语义。
+- 字段语义：`--to/--cc/--subject/--body` 省略表示不变，空字符串/空列表清空；`--html`/`--text` 切换正文类型（默认保持原类型）；附件：未给 `--attach` 保留现有附件，`--attach PATH` 替换全部附件，`--no-attach` 清空。没有任何修改时拒绝并报输入错误。
+- 部分失败（替换式编辑特有）：
+  - Add 新草稿失败：旧草稿保持不变，直接报错。
+  - Add 成功但 Delete 旧草稿失败：**退出码 0**，输出 `server_id`（新草稿）、`old_server_id`、`old_draft_deleted=false` + warning，保留本地旧行并写入新行；不重试 Add（避免多份草稿）；提示手动 `draft delete <旧>`。
+- 因为 ServerId 会变化，成功后本地映射/顺序序号以新行为准（`sync -f 草稿箱` 可再校正）。
+
+**Delete（删除草稿）**
+- `Commands/Delete{ServerId}`，固定 `DeletesAsMoves=0` 永久删除（实测 `DeletesAsMoves=1` 会把草稿移入 Trash/已删除并生成 `4:<后缀>`；草稿删除不进已删除）。`draft delete` 与 `draft send`/替换式编辑清理共用。
+- 响应 `Responses/Delete{ServerId, Status}` 校验同 Add；成功后直接删除本地行及附件（服务器不在增量 Sync 回传 Delete 事件），保存新 SyncKey。
+
+**正文/HTML 读取**
+- 草稿 Sync（`BodyPreference Type=1`）返回纯文本（HTML 草稿会被服务器转换为纯文本，如 `<b>html</b>` → `hello html draft`）；`ItemOperations Fetch`：Type=1 返回纯文本，Type=2 对 HTML 草稿返回原始 HTML，对纯文本草稿返回原文（不包装 HTML）。
+- Sync 的 `Body.Type` 只是请求的偏好类型（请求 Type=2 时纯文本草稿也标 Type=2），不能单独判定原生类型；`body_is_html` 在 CLI 创建/编辑时本地记录；对服务器上已有草稿，可通过比较 Fetch Type=1 与 Type=2 内容判定（不同→HTML），或在 `draft send/edit` 前按需 Fetch 并缓存 `body_html`。
+- 长正文：Sync `TruncationSize=8000` 会截断（实测 20000 字符 Body Truncated=1、EstSize=20000、Data 7999），`read --fetch`/`draft send`/`draft edit` 需 Fetch 全文（Type=1/2，trunc 50000）后使用。
+
+**Send（发送草稿）**
+- EAS 12.0 无「发送已有草稿」命令；`draft send` 从本地/服务器草稿构造 `OutgoingMail`（From=账号邮箱，To/Cc 来自草稿，`--bcc` 仅本次发送，Subject/Body/HTML 来自草稿，附件取本地字节或 ItemOperations Fetch），复用 P5/P8 的 MIME 与 S/MIME 管线（`--sign/--encrypt/--pfx/--pfx-pass-stdin`、`[smime] default_mode`）。草稿在服务器上是明文/未签名内容，签名加密只在发送时做。
+- 顺序：SendMail（非幂等、不重试）→ HTTP 200 后对草稿箱执行 Sync Delete（`DeletesAsMoves=0`）并删本地行。
+  - SendMail 失败：草稿保留，直接返回错误（不删草稿）。
+  - SendMail 成功但删草稿失败：**退出码 0**，输出 `sent=true, draft_deleted=false` + warning（错误原因与手动 `draft delete` 提示），保留本地行；严禁自动重试 SendMail 或把该情况当失败让脚本重跑（会重复发信）。
+- 发送前至少要有 1 个收件人（To/Cc/`--bcc`），否则报输入错误且不调用 SendMail。
+- `--dry-run`：只输出解析后的字段/收件人/附件元信息计划（Bcc 只显示数量），不联网、不取密码、不读 pfx/证书、不 Fetch 服务器附件。
 
 ### 4.4 同步状态机
 
@@ -435,7 +505,7 @@ sync(folder):
 - Linux：`$XDG_DATA_HOME/eas-cli/eas.db`（`dirs::data_dir()`）
 - Windows：`%LOCALAPPDATA%\eas-cli\eas.db`（`dirs::data_local_dir()`；不用 Roaming，避免同步数据库/附件）
 
-schema 版本记在 `PRAGMA user_version`（当前 v2；v1→v2 自动迁移新增 `body_html` / `html_state`，保留旧数据）。
+schema 版本记在 `PRAGMA user_version`（当前 v3；v1→v2 自动迁移新增 `body_html` / `html_state`，v2→v3 自动迁移新增 `body_is_html`，保留旧数据）。
 
 ```sql
 CREATE TABLE IF NOT EXISTS account (
@@ -480,6 +550,7 @@ CREATE TABLE IF NOT EXISTS message (
     body_state      TEXT NOT NULL DEFAULT 'missing',  -- missing | partial | full
     body_html       TEXT,                              -- 按需 Fetch 的 HTML 正文（schema v2）
     html_state      TEXT NOT NULL DEFAULT 'missing',   -- missing | partial | full（schema v2）
+    body_is_html    INTEGER NOT NULL DEFAULT 0,        -- 正文是否 HTML（CLI 创建草稿时记录；服务器草稿按 Fetch Type 1/2 比较补全；schema v3）
     has_attachments INTEGER NOT NULL DEFAULT 0,
     smime           TEXT,            -- NULL | 'encrypted' | 'signed'
     UNIQUE(folder_id, server_id)
@@ -601,6 +672,21 @@ eas-cli [--config PATH] [--json] <command> [args]
   certs <email>... [--refresh] [--json]
                              查询收件人证书（缓存优先，未命中查 GAL 并写 cert_cache）
 
+草稿（P11）
+  draft new [--to A,B] [--cc ...] [--subject S]
+       [--body TEXT | --body-file F] [--html] [--attach F]... [--json]
+                             在草稿箱新建草稿（Sync Add + Body.Type=4 MIME）；字段至少提供一个；支持附件
+  draft edit <TARGET> [--to ...] [--cc ...] [--subject S]
+       [--body T | --body-file F] [--html|--text]
+       [--attach F]... [--no-attach] [--id] [--json]
+                             替换式编辑草稿（Add 新 MIME 草稿 + Delete 旧草稿；Change 不生效）；省略字段不变，
+                             空字符串/空列表清空；未给 --attach 保留现有附件，--attach 替换全部，--no-attach 清空
+  draft send <TARGET> [--bcc ...] [--sign] [--encrypt] [--pfx PATH] [--pfx-pass-stdin]
+       [--dry-run] [--id] [--json]
+                             发送草稿（复用 SendMail/MIME/S-MIME 管线；支持草稿附件；成功后永久删除草稿）
+  draft delete <TARGET> [--id] [--json]
+                             永久删除草稿（Sync Delete，DeletesAsMoves=0）
+
 状态变更（P6）
   mark <TARGET> --read|--unread [-f FOLDER] [--id] [--json]
   move <TARGET> <folder> [-f FOLDER] [--id] [--json]
@@ -616,6 +702,7 @@ S/MIME（P8）
 - 默认 `human` 输出（对齐表格），`--json` 输出结构化字段
 - 退出码：0 成功；1 一般/配置/数据库/输入错误；2 用法错误（clap）；3 认证失败；4 网络错误；5 协议/WBXML/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断
 - 全局选项：`--config PATH`、`--json`（错误写 stderr，不污染 stdout）、`-q/--quiet`（作用于 `sync`/`watch`）；`send --html` 表示正文按 text/html 发送（不是渲染选项）
+- 草稿命令固定操作草稿箱（Type=3，不使用 `-f`）：`TARGET` 默认草稿箱内顺序序号（1=最新），`--id` 走既有规则；查看草稿用 `list -f 草稿箱` / `show -f 草稿箱` / `read -f 草稿箱`。`draft new/edit` 不支持 `--bcc`（EAS Sync 不回传 Bcc，无法往返），`--bcc` 仅 `draft send` 本次生效；`draft new/edit` 的 `--body`/`--body-file` 可省略（可只存收件人或主题）；`draft edit` 成功后 ServerId 会变化（替换式 Add+Delete），输出含新/旧 `server_id` 与 `old_draft_deleted`
 - 不打印任何密码
 
 ---
@@ -762,6 +849,12 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | **已真机验证（2026-12-22）**：4090-1win 交互式桌面会话验证原生 AES-128-CBC 加密、attached/detached 验签、`ca_file` 链校验与错误路径，以及真实联网 `sign`/`encrypt`/`sign+encrypt` 自发自收全链路；失败可回退 `pfx_path` + openssl |
 | Windows 证书库多身份 / 无身份 / 智能卡 PIN 弹窗 / 非交互会话 | 选错身份、挂起或无法访问私钥 | 按邮箱 + 有效期选最新；`[smime] cert_thumbprint` 消歧；文档说明交互式桌面会话要求与智能卡/PIN 提示 |
 | Windows 无 `openssl`（pfx 路径与部分验证依赖） | 工具链不完整 | 原生证书库作为默认后端，收信解密/验签与原生签名不依赖 openssl；pfx 路径与收件人证书元数据解析（`openssl x509`）仍需 openssl，错误提示安装 |
+| 草稿 Sync 行为（**P11a 已验证 2026-12-23**） | 草稿创建/编辑失败或字段丢失 | **已实测并定稿**：Add 必须 `Body.Type=4` 完整 MIME（附件/HTML 支持）；`Sync Change` 内容 no-op → 编辑用 Add+Delete 替换式；Drafts `FilterType=0`；详见 §4.3「草稿（P11）」与 `docs/eas-notes.md` P11a |
+| 替换式编辑部分失败（新 Add 成功、旧 Delete 失败） | 草稿箱出现新旧两份草稿 | 退出码 0 + `old_draft_deleted=false` warning + 新旧 ServerId；不重试 Add；提示手动删旧；离线和真实验收覆盖 |
+| `draft send` 先 `SendMail` 后删草稿的部分失败（删草稿失败/超时） | 草稿残留；重跑会重复发信 | 输出 `sent=true, draft_deleted=false` + warning 且退出码 0；不自动重试 SendMail；提示手动 `draft delete` |
+| 服务器草稿 Bcc 不可往返（MIME Bcc 被接受但 Sync 不返回） | CLI 读回的草稿缺少 Bcc | v1 草稿 `--bcc` 拒绝（`draft new/edit`）；`draft send --bcc` 仅发送时加入 MIME；文档标注；外部客户端草稿如有 Bcc 本 CLI 不感知 |
+| 服务器草稿原生正文类型不可见（Sync Body.Type 仅为偏好） | HTML/纯文本判定错误 | CLI 创建/编辑时本地记录 `body_is_html`；外部草稿用 Fetch Type=1 vs Type=2 内容差异判定；`draft edit/send` 按需 Fetch 全文 |
+| 多客户端/并发编辑同一草稿（EAS 12.0 无版本号） | 后写覆盖先写 | 替换式编辑基于本地缓存重建完整 MIME；建议先 `sync -f 草稿箱`；文档说明 last-write-wins；替换后 ServerId 变化 |
 
 ## 11. 参考资料
 

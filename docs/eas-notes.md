@@ -74,3 +74,27 @@
 - **真实公司 pfx 组合联调（2026-12-22 已完成）**：`eas-cli send --to alice@example.com --sign --encrypt --pfx ~/path/to/identity.pfx --pfx-pass-stdin --json` exit 0，`mode=sign_encrypt`，`sent=true`；`sync -f 收件箱` adds=1，回取消息 `smime=encrypted`、`smime.p7m` 4542B；`read <id> --json` 经钥匙串解密后 `status=decrypted_and_verified`，签名者 `CN=张三, emailAddress=alice@example.com`（issuer EXAMPLE-CA），解密正文 103 字符（CRLF 归一化后与发送正文一致），未配 `ca_file` 时 warning 标注未校验证书链。
 - **CA 链验证**：从真实 pfx 用 `openssl pkcs12 -cacerts -nokeys` 提取 EXAMPLE-CA 公共证书到 0600 临时文件，临时配置 `[smime] ca_file` 后重跑 `read <id> --json`：仍为 `decrypted_and_verified`，warning 消失，证书链校验通过。
 - **清理与凭据**：pfx 密码只经 `--pfx-pass-stdin` stdin 传给子进程，未进入 argv/文件/日志/DB；测试信 `delete <id> --permanent --json` 返回 `item_status=1`，本地 DB 与邮箱均无残留（`sync` adds=0）；临时 CA/config/输出已删除。Apple Mail GUI 打开未单独执行。
+
+## P11a 草稿实测（2026-12-23）
+
+测试脚本（仅本地 scratch，不入库）：`~/scratch/2026-12-21-eas-spike/spike8_draft.py`、`spike8_probe.py`、`spike8_mime.py`、`spike8_change.py`、`spike8_change2.py`、`spike8_incr.py`。所有测试项使用合成前缀 `EAS-SPIKE-P11A-*`，测试后全部清理（草稿箱恢复基线 7 封、收件箱/已删除无前缀残留）。
+
+- **文件夹**：Drafts `id=2`（type=3）、Inbox `id=1`（type=2）、Trash `id=4`（type=4）。
+- **Drafts Sync 过滤**：同一账号草稿箱共 7 封（DateReceived 2025-03-22 ～ 2026-12-08，其中 1 封带附件）。`FilterType=0` 返回 7 封；`FilterType=6` 只返回 2 封（2026-10-14 ～ 2026-12-08）。→ 草稿箱同步必须 `FilterType=0`。
+- **SyncKey**：`SyncKey=0` bootstrap 返回新 key（如 `1`）；带 key 同步推进（如 `101`→`102`）。`Sync Add/Delete` 响应返回当前 key（常与请求相同）；`Collection/Status=3` 失效 key 返回 `SyncKey=0`、`Responses` 为空，内容不变（不得重放 Add）。
+- **Add 的字段 vs MIME**：
+  - `Commands/Add` 的 `ApplicationData` 里只发 `Email:Subject/To/Cc` + `AirSyncBase.Body{Type=1|2, Data}`：响应 `Responses/Add{ServerId, Status=1}`，但 Sync 读回只有 `DateReceived/MessageClass=IPM.Note/Read=1/Importance=1/Body.Type`（EstSize=0、Data 为空），Subject/To/Cc/正文全丢；无 Body 时逐项 `Status=5`、无 ServerId。
+  - 只发 `AirSyncBase.Body{Type=4, Data=<完整 RFC822 MIME，CRLF>}`（可带 `ClientId`）：服务器解析 MIME，Sync 读回 `Email.Subject/To/Cc/From/DateReceived/Importance/Read/MessageClass`、`AirSyncBase.Body`、附件；`Responses/Add` 回显 `ClientId` + `ServerId` + `Status=1`。→ **草稿创建必须用 Body.Type=4 MIME**。
+  - 行为细节：允许无 To/Cc、空 Subject、无 From（无 From 时 Sync 不返回 From）；To 多地址在 Sync 里合并为单个逗号分隔串（如 `a,b`）；草稿 `Read` 默认 1；`MessageClass=IPM.Note`；`DateReceived` 为创建时间；MIME 中的 `Bcc` 头被 Add 接受（Status=1），但 Sync 响应不含 Bcc（raw ApplicationData 也无 Bcc token），不可往返。
+- **增量 Sync**：Add 后用响应中的 key 做增量 Sync，新草稿作为 `Commands.Add` 返回（占一页，key 递增）；Delete 后用新 key 做增量 Sync 不返回 Delete 事件（本地需直接删行）。
+- **正文类型与 Fetch**：
+  - HTML 草稿：Sync（BodyPreference Type=1）返回转换后的纯文本（`<b>html</b>` → `hello html draft`）；`ItemOperations Fetch` Type=1 返回纯文本，Type=2 返回原始 HTML。
+  - 纯文本草稿：Fetch Type=2 仍返回原文（不包 HTML）。
+  - Sync（BodyPreference Type=2）对 HTML 与纯文本草稿都返回 `Body.Type=2`（纯文本 Data 仍是原文），**不能**用 Sync 的 Body.Type 判定原生 HTML；需本地记录或比较 Fetch Type=1/2 内容。
+  - 长正文：20000 字符 MIME 草稿在 Sync（TruncationSize=8000）返回 `Truncated=1`、`EstimatedDataSize=20000`、Data 7999 字符；`ItemOperations Fetch` Type=1（TruncationSize=50000）返回完整 20000 字符（尾部标记一致）。
+- **附件**：MIME `multipart/mixed` 草稿 Add 成功；Sync 返回 `AirSyncBase.Attachments/Attachment{DisplayName, FileReference, EstimatedDataSize, Method=1, IsInline=0}`；`ItemOperations Fetch` by FileReference 取回字节与上传一致（EstSize 24 vs 实际 23 字节，与 P4 的 ±1 偏差一致）。
+- **编辑（Sync Change）**：对草稿的 Subject/To/Cc/Body/附件修改均无效——试过字段式（仅 Subject、仅 Body Type=1、Subject+To+Body、含 From/Read/Importance 全字段）、MIME `Body.Type=4`、加 `ClientId`、省略 `DeletesAsMoves/GetChanges`：响应 item `Status=1`，但随后 bootstrap+全量 Sync 读回内容完全未变；只有 `Email.Read=0` 生效（读回 Read=0）。删除/新建均正常，所以编辑改用 **Add 新 MIME 草稿 + Delete 旧草稿**（实测新草稿内容正确、旧草稿消失）。
+- **删除**：`Commands/Delete` `DeletesAsMoves=0` 永久删除（`Responses/Delete{ServerId, Status=1}`，bootstrap 全量 Sync 确认消失）；`DeletesAsMoves=1` 会从草稿箱消失并进入 Trash（ServerId `4:<后缀>`），在 Trash 中 `DeletesAsMoves=0` 可永久删除。
+- **发送草稿流程**：Add MIME 草稿（To=自己）→ Sync 确认 → raw `SendMail`（`SaveInSentItems=1`）→ HTTP 200 空 body → Sync Delete 草稿（Status=1）→ 草稿箱无残留 → Inbox `FilterType=6` 同步命中测试信（From/To=自己、Subject 一致）→ Inbox `DeletesAsMoves=0` 永久删除。全程无独立 send-draft 命令。
+- **HTML/正文表头细节**：MIME 用 `Content-Type: text/html` 时 Sync Type=1 给转换文本、Fetch Type=2 给原始 HTML；纯文本 MIME `Content-Type: text/plain`。
+- **清理**：最终校验草稿箱回到基线 7 封、无 `EAS-SPIKE-P11A-*`；收件箱和已删除文件夹也无该前缀残留。
