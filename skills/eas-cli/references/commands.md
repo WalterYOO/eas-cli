@@ -1,6 +1,6 @@
 # eas-cli 命令与输出参考
 
-以源码（版本 0.1.1）为准。所有命令通用参数：`--config <PATH>`、`--json`、`-q/--quiet`。
+以源码（版本 0.1.2）为准。所有命令通用参数：`--config <PATH>`、`--json`、`-q/--quiet`。
 **平台支持**：官方完整支持 macOS / Windows；Linux 仅有限路径可用（设置 `EAS_PASSWORD`，S/MIME 需显式
 `[smime] pfx_path` + OpenSSL；无可用系统凭据库，未配置 pfx 时不能使用 macOS 登录钥匙串/`security cms`）。
 `--quiet` 目前只在 `sync` 与 `watch` 中生效（抑制 human 输出；`--json` 仍输出；stderr 的错误/警告
