@@ -9,4 +9,5 @@
 *.der
 *.p7m
 *.p7s
+*.eml
 eas.db
