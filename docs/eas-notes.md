@@ -135,3 +135,17 @@
   - 响应 `Body/Type=4`；`Data` 可能为 `STR_I` 文本或 `OPAQUE`，P14 按严格 UTF-8 处理（非法 UTF-8 报 `Protocol`；不复用旧正文 Fetch 的 `from_utf8_lossy`）。`Truncated=1` 不阻止读取开头头块，但必须能解析出头/正文分隔。
 - **结论**：P14 采用按需单封 MIME Fetch + schema v4 缓存线程头；传输层加 64 MiB 限长响应读取（`post_limited`），不在普通 `sync` 启用 MIME 模式。
 - **清理**：未创建/删除/修改任何服务器邮件；探针仅 Fetch/Sync（只读）。
+
+## P11c 草稿功能真实环境验收（2026-12-23）
+
+目的：用真实 EAS 12.0 账号验收 `eas-cli draft new/edit/send/delete` 全链条（自发自收）。使用 release 构建与既有账号配置，密码仅经环境变量传入、不写文件/日志；所有测试项使用 `P11c-*` / `待删草稿-P11c-*` 合成前缀。
+
+- **基线**：草稿箱（server_id=2，type=3）7 封，记录 server_id 集合；Inbox/Sent/Trash 存在既有邮件（Trash total=0）。
+- **新建（纯文本）**：`draft new --to <自己> --subject "P11c-草稿测试-<ts>" --body "draft body <ts>"` → exit 0，`body_is_html=false`；`sync -f 草稿箱` + `list` 命中 1 封（Subject/server_id 一致）；`read --id <server_id>` 正文与写入一致。
+- **替换式编辑**：`draft edit <server_id> --id --subject "P11c-草稿测试2-<ts>" --body "edited body <ts>"` → exit 0，`old_draft_deleted=true`，新 `server_id` 与旧不同、`body_is_html=false`；sync/list 确认旧草稿消失、新草稿存在，`read` 正文为 edited body。
+- **发送**：`draft send <new_server_id> --id` → exit 0，`sent=true, draft_deleted=true, local_removed=true`；sync 后草稿箱回到 7 封；sync 收件箱收到测试信（From/To=自己，Subject/正文一致）；`delete <server_id> --id --permanent` 后 sync 收件箱测试信消失；Sent 列表无测试信、Trash total=0。
+- **HTML 草稿**：`draft new --html --body "<p>Hello <b>HTML</b> draft <ts></p>"` → `body_is_html=true`；sync + `read --id <server_id> --html` → `body_is_html=true`、`html_state=full`、`body_html` 与写入 HTML 一致；`draft delete <server_id> --id` → `deleted=true, local_removed=true, permanent=true`，sync 后草稿箱 7 封且测试草稿消失。
+- **短正文删除**：`draft new --body "x" --subject "待删草稿-P11c-<ts>"` → `body_is_html=false`；`draft delete --id` 永久删除，不进已删除（Trash total=0）。
+- **清理与最终校验**：草稿箱 7 封且 server_id 集合与基线一致；`search P11c` 本地 0 条；Drafts/Inbox/Sent/Trash 本地列表均无测试残留；Trash total=0。测试脚本/中间输出仅在本地 `/tmp`，不入库。
+- **帮助/文档一致性**：`draft new/edit/send/delete --help` 与 `skills/eas-cli/references/commands.md` 对照一致（new/edit 无 `--bcc`；send 含 `--bcc/--sign/--encrypt/--pfx/--pfx-pass-stdin/--dry-run`；delete 含 `--local`）。
+- **未执行**：可选 `--sign/--encrypt` 真实验收未执行（当前环境未配置 S/MIME 身份）；S/MIME 草稿拒绝编辑/发送与发送管线由既有离线测试覆盖。
