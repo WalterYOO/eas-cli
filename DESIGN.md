@@ -507,7 +507,7 @@ sync(folder):
 - `read` 的 Fetch 策略按模式区分（权威规则见 §6.1.1）：
   - 旧模式 `--json`/`--html`/`--html --json` 保持既有行为：发现 `body_state=partial`/`missing` 时现场 `ItemOperations Fetch` 更新并落库；纯文本仍缺失/为空时回退 Fetch HTML，转成文本写回 `body_text` 并缓存 `body_html`；`--html` 缓存优先，`html_state != full` 或 `--fetch` 时刷新；`--html --fetch` 同时刷新纯文本与 HTML；服务器返回显式非 `Type=2` 的正文不写入 `body_html`
   - P12 新模式（默认 human/`--agent`/`--open`）以 HTML 为目标载体：即使 `body_text` 非空，`body_html` 缺失/为空或 `html_state != full` 时也 Fetch `Type=2` 并缓存；正文 Fetch 的认证/网络/协议失败按 §6.1.1 转 warning 并 exit 0，回退本地可用正文
-- S/MIME 邮件：加密（enveloped-data）与 opaque signedData 旧模式沿用原策略——自动不对加密外层 Fetch 正文/HTML、保留加密提示；P12 新模式解密后使用权威内层 MIME（§6.1.6），仍不对加密外层做 Type=2 Fetch、不回退外层缓存正文/HTML。detached 签名（`smime.p7s`/`multipart/signed`）正文来自外层邮件，按非 S/MIME 规则处理 Fetch 与降级，验签结果照常展示。
+- S/MIME 邮件：旧模式保持既有行为——加密（enveloped-data）自动不对加密外层 Fetch 正文/HTML、保留加密提示；opaque signedData 仍按 signed 流程处理，但展示以 eContent 为权威（忽略外部 Body）；顶层 detached 签名使用外部正文与签名附件验签。P12 新模式按 §6.1.1 的 CMS 结构与所在 MIME 层级矩阵路由（文件名 `smime.p7s` 不作为 detached 判据）：加密/顶层 opaque signedData 走权威内层且不对外层做 Type=2 Fetch、不回退外层；顶层 detached 签名走外层正文并展示验签结果。
 
 ---
 
@@ -740,12 +740,14 @@ S/MIME（P8）
 
 - P12 三种新模式（默认 human、`--agent`、`--open`）**以 HTML 为目标载体**：
   - 非 S/MIME 邮件：当 `body_html` 缺失/为空或 `html_state != full` 时，即使 `body_text` 非空也通过 ItemOperations Fetch `BodyPreference Type=2` 取 HTML 并缓存（现有 `ensure_read_body`/`fetch_for_read_mode` 在 `body_text` 非空时提前返回的行为需按模式调整）；Fetch 成功用 HTML 渲染；正文 Fetch 的认证/网络/协议错误沿用现有 `read` 行为转为 warning 并 exit 0（`service/read.rs` 将 Fetch 错误转 warning、`run_read` 正常返回 0），回退本地可用正文（优先缓存 HTML/`body_text`；S/MIME 按 §6.1.6 用内层）并在 `warnings`/输出末尾标注；凭据解析失败但存在本地正文/HTML/S/MIME 时同样降级 exit 0，仅当没有本地可用内容时沿现有认证错误码非零退出；确实没有 HTML 的纯文本邮件按纯文本路径渲染。
-  - S/MIME 加密（enveloped-data）与 opaque signedData（内层 eContent 权威）：正文来源是解密/验签后的权威内层 MIME（§6.1.6），**不回退**外层缓存的 `body_text`/`body_html`；内层有 HTML 用内层 HTML，只有纯文本用内层纯文本并标 warning；沿用现有规则不对外层做 Type=2 Fetch。
-  - detached 签名（`smime.p7s`/`multipart/signed` 分离签名）：正文来自外层邮件，与普通非 S/MIME 邮件走相同的外层 HTML/纯文本 Fetch 与降级规则（`body_html` 缺失/为空或 `html_state != full` 时即使 `body_text` 非空也 Fetch Type=2），同时按 §8.1 用外层候选正文验签并展示验签状态；`verification_failed` 不影响展示正文，外层正文 Fetch 失败按上述 Fetch 降级处理。
-  - `--fetch` 规则：非 S/MIME 与 detached 签名强制重新 Fetch 外层 Type=2（detached 签名并重新验签）；加密（enveloped-data）与 opaque signedData 不对加密外层做 Type=2 Fetch，改为重新获取/解密/验签内层 MIME；失败均按上述降级并给 warning。
+  - S/MIME 路由按 **CMS 结构与所在 MIME 层级** 判定，`smime.p7s`/`smime.p7m` 只是容器名，不能作为 detached/opaque 判据：
+    - 顶层加密（`enveloped-data`）或顶层 opaque signedData（CMS 签名结构内含 eContent，`smime-type=signed-data`）：解密/验签后使用其权威内层 MIME（§6.1.6），**不回退**外层缓存的 `body_text`/`body_html`；内层有 HTML 用内层 HTML，只有纯文本用内层纯文本并标 warning；不对外层做 Type=2 Fetch。
+    - 顶层 detached 签名（无内嵌 eContent 的签名结构，如 `multipart/signed` 或外部正文 + 分离签名附件）：正文来自外层邮件，与普通非 S/MIME 邮件走相同的外层 HTML/纯文本 Fetch 与降级规则（`body_html` 缺失/为空或 `html_state != full` 时即使 `body_text` 非空也 Fetch Type=2），同时按 §8.1 用外层候选正文验签并展示验签状态；`verification_failed` 不影响展示正文，外层正文 Fetch 失败按上述 Fetch 降级处理。
+    - 解密/验签后得到的内层 MIME 中若含 `multipart/signed` 或 opaque signedData，均按权威内层递归处理，不回退外层，也不按顶层 detached 处理。
+  - `--fetch` 规则：非 S/MIME 与顶层 detached 签名强制重新 Fetch 外层 Type=2（detached 并重新验签）；顶层加密/opaque signedData 绝不发送外层 Type=2，且必须绕过本地 S/MIME 附件缓存（现有 `service/smime.rs` 本地 `local_path` 优先、`main.rs` 已有本地附件时不走网络的行为需在 `--fetch` 下调整），通过 ItemOperations 重取对应 `smime.p7m`/opaque `smime.p7s` 附件后重新解密/验签内层。重取或解密失败时：若旧附件解密结果可用则保留使用并给 warning，否则按 S/MIME 解密/验签失败展示错误/warning 并 exit 0；两种情况都**绝不回退外层缓存正文/HTML**。
   - `--html` / `--json` / `--html --json` 保持既有 Fetch 行为完全不变；`--html --fetch` 仍同时刷新纯文本与 HTML。
 - 数据流：模式决定正文来源（外层 `body_html` 或 S/MIME 内层 HTML/文本）→ 取/解密（按需；缓存不把解密明文写库）→ 解析/净化 → 对应渲染器；`--open` 的渲染输入是净化后的原 HTML DOM，不是 `html_doc` 的 AST（见 §6.1.5）。
-- 需要离线测试覆盖：“`body_text` 非空但 `body_html` 缺失/不完整”“HTML-only”“截断后 Fetch 成功/失败回退”“S/MIME 加密/opaque 权威正文不回退外层 HTML”“detached 签名走外层 HTML 且 `--fetch` 重取外层并重验签”“加密/opaque `--fetch` 只重解密验签内层、不取外层 Type=2”“`--fetch` 在三种新模式下的刷新”。
+- 需要离线测试覆盖：“`body_text` 非空但 `body_html` 缺失/不完整”“HTML-only”“截断后 Fetch 成功/失败回退”“S/MIME 加密/顶层 opaque signedData 权威正文不回退外层 HTML”“解密后内层 multipart/signed/opaque signedData 仍按权威内层”“顶层 detached 签名（含文件名 smime.p7s 的 detached）走外层 HTML 且 `--fetch` 重取外层并重验签”“加密/opaque `--fetch` 绕过本地附件缓存重取（本地旧 p7m、服务端新 p7m；附件 Fetch 失败但外层缓存存在时绝不回退外层）且不发送外层 Type=2”“`--fetch` 在三种新模式下的刷新”。
 
 #### 6.1.2 共享解析层（`html_doc.rs`，内部 AST）
 
@@ -827,7 +829,7 @@ S/MIME（P8）
 - 生成一个本地 HTML 阅读页并在系统浏览器打开，形态接近网页邮箱阅读页：
   - **头信息栏（受信任外壳）**：主题、From、To、Cc、时间、S/MIME 状态（明文/签名/加密 + 验签结果）、附件列表（文件名、大小、内嵌/普通标记）、warnings；所有头栏动态文本必须做 HTML 转义；头栏由 CLI 生成、不经正文 allowlist。头栏本地文件链接边界：普通 DB 附件一律 fail-closed 不生成链接；唯一例外是 CLI 将三重校验通过的内层光栅附件写入当前预览目录固定安全名 `attachment-<n>.<ext>` 后生成的链接；绝不接受邮件提供的文件名、路径或 URL。
   - **正文区**：**净化后的原 HTML DOM**（保留原排版/样式/表格/颜色；不是 `html_doc` 的 AST），纯文本邮件用严格转义的 `<pre>` 等宽显示，写入独立文件 `body.html`。
-  - **内嵌图片**：把正文引用的 `cid:` 内嵌附件取回（本地 `local_path` 优先，否则幂等 ItemOperations Fetch）。普通邮件的 DB `Attachment` 没有 MIME 字段，因此**仅依据文件头魔数**识别 PNG/JPEG/GIF/WebP，并用验证后的魔数决定 `data:image/(png|jpeg|gif|webp);base64,...` 内嵌 URI；S/MIME 内层 CID 图片还需魔数与 `InnerPart.mime` 一致。无法识别、SVG 或非光栅类型不内嵌，显示占位并记 warning；不写 `file:` 路径。仅 `--open` 实际取图/内嵌时适用上限：`MAX_INLINE_IMAGE_COUNT=100`、`MAX_INLINE_IMAGE_BYTES=10 MiB`（单图）、`MAX_INLINE_IMAGE_TOTAL_BYTES=50 MiB`（累计）；按正文出现顺序计数/累计，附件元数据估算或实际大小超限时不 Fetch/不内嵌，原位置显示占位并在头栏/警告记 warning。
+  - **内嵌图片**：把正文引用的 `cid:` 内嵌附件取回（本地 `local_path` 优先，否则幂等 ItemOperations Fetch）。普通邮件的 DB `Attachment` 没有 MIME 字段，因此**仅依据文件头魔数**识别 PNG/JPEG/GIF/WebP，并用验证后的魔数决定 `data:image/(png|jpeg|gif|webp);base64,...` 内嵌 URI；S/MIME 内层 CID 图片还需魔数与 `InnerPart.mime` 一致。无法识别、SVG 或非光栅类型不内嵌，显示占位并记 warning；不写 `file:` 路径。仅 `--open` 实际取图/内嵌时适用上限：`MAX_INLINE_IMAGE_COUNT=100`（按正文中去重后的唯一 CID 数计，重复引用同一 CID 不重复计数且只内嵌一次）、`MAX_INLINE_IMAGE_BYTES=10 MiB`（单张解码后的原始图片字节）、`MAX_INLINE_IMAGE_TOTAL_BYTES=50 MiB`（去重后原始图片字节累计，不是 base64 编码后的 `body.html` 大小）。按正文首次出现顺序处理；附件元数据估算超限时不 Fetch/不内嵌；元数据缺失或被低估时允许先 Fetch，随后按实际字节拒绝内嵌；超限位置显示占位并在头栏/警告记 warning。
   - **普通（非内嵌）附件与 S/MIME 内层附件**：普通（非内嵌）附件只列清单，不自动下载全部内容；给出 `eas-cli download --id <message_id> <attach-id>` 提示（带 `--id` 避免 seq 漂移）。当前 DB attachment 表与 `Attachment` 模型没有 MIME 字段（`parse_attachment` 也未解析 `ContentType`），且 P12 不新增 SQLite schema，因此普通（非内嵌）附件一律 fail-closed：即使本地已缓存也不生成头栏 `a href`，只保留原缓存路径、显示文件名/大小与下载提示，不复制为 `.bin`。S/MIME 内层附件有 `InnerPart.mime`：仅当 `InnerPart.mime`、规范化扩展名与文件头魔数三者一致且属于 `PREVIEW_OPENABLE_EXTS={png,jpg,jpeg,gif,webp}` 光栅类型时，写入 `attachment-<n>.<ext>` 并在头栏提供 `file://` 链接；否则写入 `attachment-<n>.bin` 且不生成 `a href`，只显示文件名/大小与所在预览目录（后续若为 schema 增加 `content_type`，才可按同样规则启用普通附件链接）。HTML/XHTML/SVG/XML/JS/宏文档/PDF 等主动内容类型一律不可点击；声明与内容不符的伪装文件同样不入白名单。离线测试覆盖普通（非内嵌）附件全部无 `a href` 且不产生 `.bin`，以及内层伪装 `.txt` 实为 HTML、扩展名/MIME/魔数不一致、PDF/SVG/JS/宏文档及主动内容附件均无 `a href` 且落盘 `.bin`；普通 CID 图片按魔数识别、内层 CID 魔数与 MIME 不一致时占位 warning。
 - **正文净化（allowlist，基于 DOM 解析器，不用 blocklist/正则）**：
   - 仅允许安全标签白名单（结构/排版/表格/链接/图片/列表/引用/`style` 等）；剥离 `script`、`iframe`、`frame`、`object`、`embed`、`form`/输入控件、`base`、`meta`（含 http-equiv=refresh）、`link`、`svg`、`math`、`template`、`noscript` 等危险/外部加载标签及未知标签（可保留其安全文本）；
@@ -854,7 +856,7 @@ S/MIME（P8）
     - `multipart/alternative`：递归处理全部子 part；`html` 取首个非空 HTML（通常来自 related 分支），`text` 取首个非空纯文本；`inline_parts`/`attachments` 合并各分支并按 `(content_id, size, filename)` 去重；旧 `body_text` 继续保持现有 plain 优先逻辑。
     - `multipart/related`：根 part 为 `start` 参数指定的 Content-ID（去尖括号/空白、ASCII 大小写不敏感）否则第一个子 part；递归根 part 得到正文；其余带 `Content-ID` 的 part 归 `inline_parts`；无 `Content-ID` 的 part（无论 disposition，非 CID 资源）归 `attachments`。
     - `multipart/mixed`：按顺序找第一个能产生正文（HTML 或文本）的子 part 作为正文容器递归；其余子 part 按叶子规则归类（inline 图 → `inline_parts`，其余 → `attachments`）；正文容器之后出现的第二份 HTML/文本按附件处理并记 warning。
-    - `multipart/signed`：沿用验签后对签名的内层 MIME 递归；内层 opaque signedData（`application/pkcs7-mime; smime-type=signed-data`）解出 eContent 后递归；`enveloped-data` 解密后递归；均视为权威正文。
+    - `multipart/signed`：沿用验签后对签名的内层 MIME 递归；内层 opaque signedData（`application/pkcs7-mime; smime-type=signed-data`）解出 eContent 后递归；`enveloped-data` 解密后递归；位于解密/验签后内层 MIME 时均视为权威内层正文，不回退外层，也不按顶层 detached 处理。
     - 嵌套 `alternative(plain, related(html, cid))` 由上述递归覆盖：HTML 与 CID 图片来自 related 分支、纯文本来自 plain 分支、CID 图片进入 `inline_parts`。
   - 只有纯文本时 `html=None`，human/agent/open 走纯文本路径并标注无 HTML 原文；只有 HTML 时 `text=None`；
   - CID 匹配：`Content-ID` 与 `cid:` 引用均去掉尖括号与首尾空白后精确匹配；未命中时做一次 ASCII 大小写不敏感匹配；仍未命中则显示占位 + warning。文件名先做安全清理，预览落盘使用内部安全名（§6.1.5）。
@@ -882,13 +884,13 @@ S/MIME（P8）
 
 ### 8.1 收信：检测与解密 / 验签
 
-- **检测**：Sync 到的附件里有 `smime.p7m`（enveloped-data，加密）或 `smime.p7s`（签名的 detached signature），且 `Body.EstimatedDataSize=0` → 记 `smime='encrypted'/'signed'`
+- **检测**：Sync 到的附件里有 `smime.p7m`（通常为 enveloped-data 加密）或 `smime.p7s`（签名附件；CMS 结构可能为 opaque signedData（内含 eContent）或 detached 签名，**文件名不决定分类**），且 `Body.EstimatedDataSize=0` → 记 `smime='encrypted'/'signed'`
 - **解密路径**：macOS 自带 `security cms -D -i <file>` 可对 PKCS7 做解密/验签（自动使用登录钥匙串里的 S/MIME 身份，可能弹一次钥匙串访问授权）
   - 实现先用子进程调 `security cms -D -i`（零新依赖），解析输出 MIME，再把解出的正文覆盖显示
   - 如需更可控，再换 `Security.framework`（`objc2-security` / `security-framework` CMSDecoder）
 - **验证样例**：spike 里 `sync_items` 的 `1:1:1tbiEXAMPLEID`（Subject `<redacted-subject>`）附件 `smime.p7m`（FileReference `1:1tbiEXAMPLEID:1`，39498 bytes）
 - **钥匙串**：`security find-identity -v -p smime` 已有 2 个有效身份
-- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/backend/signer/body_text/warning/error`）。签名附件优先识别 opaque attached `signed-data`（`smime.p7s` 内嵌 eContent，支持 BER 不定长 ContentInfo）：即使服务器同时提供了外部 `Body` 文本，也以内嵌 eContent 为准验签并提取正文；内嵌正文为空或仅附件时不回退展示外层缓存正文/`read --html` 缓存 HTML；仅当附件是 detached 签名时才用外部候选正文验签，缺少原始签名 MIME 实体时通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。解密成功后的内层载荷（普通 MIME、multipart/signed 或内层 opaque signedData，即使正文为空/仅附件）同样作为权威正文来源，不回退外层缓存正文/HTML。P12 新模式路由矩阵见 §6.1.1：加密/opaque signedData 走权威内层且不取外层 Type=2，detached 签名走外层正文并展示验签结果。
+- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/backend/signer/body_text/warning/error`）。签名附件优先识别 opaque attached `signed-data`（`smime.p7s` 内嵌 eContent，支持 BER 不定长 ContentInfo）：即使服务器同时提供了外部 `Body` 文本，也以内嵌 eContent 为准验签并提取正文；内嵌正文为空或仅附件时不回退展示外层缓存正文/`read --html` 缓存 HTML；仅当附件是 detached 签名时才用外部候选正文验签，缺少原始签名 MIME 实体时通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。解密成功后的内层载荷（普通 MIME、multipart/signed 或内层 opaque signedData，即使正文为空/仅附件）同样作为权威正文来源，不回退外层缓存正文/HTML。P12 新模式路由矩阵见 §6.1.1：按 CMS 结构与所在 MIME 层级分类（顶层 opaque signedData 与解密后内层 signed 均用权威内层且不取外层 Type=2；仅无 eContent 的顶层 detached 用外层正文并展示验签结果）；`smime.p7s` 只是容器名，不能作为 detached 判据。
 - **真实钥匙串联调（2026-12-22 已完成）**：正常 HOME 且用户授权钥匙串时，`security cms -D` 成功解密真实 `smime.p7m`；`read`/`smime show` 对抽查的 7 封真实加密邮件均 exit 0，内层 signedData 得到 `decrypted_and_verified` 并提取签名者摘要；普通加密 MIME 得到 `decrypted`。最大件（13.5MB）约 17.9s 完成。联调中发现并修复无 `ca_file` 时 warning 重复拼接问题（`InspectedPayload.warning` 只保留 payload 解析级 warning，验签 warning 仅由 `verify.warning` 持有，`9d686e5`）。
 - **P12 扩展（设计，待实现）**：解密/验签结果新增内层 MIME 结构 `InnerMime`（HTML part、内嵌 CID 附件、普通附件及字节），供 `read` 双模式与 `--open` 使用（模型/选择规则/生命周期详见 §6.1.6）；当前实现仅保留纯文本 `body_text`，是加密邮件无法按原排版展示的缺口。不回退外层缓存正文/HTML 的既有规则不变；不把解密明文写回 DB；`--json`/`--html` 旧行为与字段保持兼容。
 
