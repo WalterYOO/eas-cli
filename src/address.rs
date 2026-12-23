@@ -147,7 +147,6 @@ fn parse_single_item(item: &str) -> Option<String> {
 fn has_group_or_comment_syntax(item: &str) -> bool {
     let mut in_quotes = false;
     let mut escaped = false;
-    let mut in_angle = false;
     for ch in item.chars() {
         if in_quotes {
             if escaped {
@@ -161,9 +160,7 @@ fn has_group_or_comment_syntax(item: &str) -> bool {
         }
         match ch {
             '"' => in_quotes = true,
-            '<' => in_angle = true,
-            '>' => in_angle = false,
-            '(' | ')' | ':' | ';' if !in_angle => return true,
+            '(' | ')' | ':' | ';' => return true,
             _ => {}
         }
     }
@@ -232,6 +229,17 @@ mod tests {
         assert_eq!(parsed.addresses, vec!["john@example.com"]);
         assert!(parse_address_list("").addresses.is_empty());
         assert!(parse_address_list("  , , ").addresses.is_empty());
+    }
+
+    #[test]
+    fn rejects_comment_parentheses_even_inside_angle_brackets_but_allows_quoted_display_name() {
+        let parsed = parse_address_list(
+            "\"Name (x)\" <a@example.com>, <a(comment)@example.com>, <b@example.com(comment)>, c@example.com",
+        );
+        assert_eq!(parsed.addresses, vec!["a@example.com", "c@example.com"]);
+        assert_eq!(parsed.invalid.len(), 2, "{parsed:?}");
+        assert_eq!(parsed.invalid[0], "<a(comment)@example.com>");
+        assert_eq!(parsed.invalid[1], "<b@example.com(comment)>");
     }
 
     #[test]

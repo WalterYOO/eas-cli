@@ -2669,3 +2669,139 @@ fn reply_send_reply_to_dry_run_json_human_and_plain_send_json_offline() {
     assert_no_reply_json_fields(&value);
     assert!(value.get("warning").is_none());
 }
+
+#[test]
+fn no_quote_skips_quote_body_fetch_and_body_option_semantics() {
+    let (tmp, config) = setup_mail_fixture("reply-no-quote");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+    migrate_fixture_db(&tmp, &config);
+    {
+        let conn = fixture_conn(&tmp);
+        cache_reply_headers(
+            &conn,
+            4,
+            "<orig-4@example.com>",
+            Some("<parent-4@example.com>"),
+            Some("<root-4@example.com>"),
+            None,
+        );
+        conn.execute(
+            "UPDATE message SET body_text = NULL, body_state = 'missing' WHERE id = 4",
+            [],
+        )
+        .unwrap();
+    }
+
+    for args in [
+        vec![
+            "--json",
+            "--config",
+            cfg,
+            "reply",
+            "4",
+            "--id",
+            "--no-quote",
+            "--body",
+            "hello",
+            "--dry-run",
+        ],
+        vec![
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--no-quote",
+            "--body",
+            "hello",
+            "--dry-run",
+        ],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        let value = json_out(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        assert_reply_json_fields(&value);
+        assert_eq!(value["threading_unavailable"], false);
+        assert_eq!(
+            value["warnings"],
+            serde_json::json!([]),
+            "no-quote must not fetch/warn about quote body: args={args:?} value={value}"
+        );
+        assert_eq!(value["in_reply_to"], "<orig-4@example.com>");
+    }
+
+    // --no-quote 下显式空字符串通过 Option 出现校验，但最终正文为空仍由 send/reply 拒绝。
+    for args in [
+        vec![
+            "--config",
+            cfg,
+            "reply",
+            "4",
+            "--id",
+            "--no-quote",
+            "--body",
+            "",
+            "--dry-run",
+        ],
+        vec![
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--no-quote",
+            "--body",
+            "",
+            "--dry-run",
+        ],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        let err = assert_fails_with(&out, "message body is empty");
+        assert!(!err.contains("--no-quote requires"), "args={args:?}: {err}");
+    }
+
+    // 空白正文也是显式提供的正文（非空字符串），dry-run 允许。
+    for args in [
+        vec![
+            "--json",
+            "--config",
+            cfg,
+            "reply",
+            "4",
+            "--id",
+            "--no-quote",
+            "--body",
+            "   ",
+            "--dry-run",
+        ],
+        vec![
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--no-quote",
+            "--body",
+            "   ",
+            "--dry-run",
+        ],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        let value = json_out(&out);
+        assert_eq!(value["warnings"], serde_json::json!([]));
+    }
+}

@@ -346,7 +346,10 @@ pub fn derive_recipients(
 pub fn reply_subject(original_subject: Option<&str>) -> String {
     let original = original_subject.unwrap_or("");
     let trimmed = original.trim_start();
-    if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("re:") {
+    if trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("re:"))
+    {
         original.to_string()
     } else if !original.is_empty() {
         format!("Re: {original}")
@@ -432,14 +435,7 @@ pub fn build_context(
     ) = if dry_run {
         if !cache_has_message_id {
             warnings.push(threading_unavailable_warning(message.id));
-            (
-                None,
-                message.in_reply_to.clone(),
-                message.references_tokens(),
-                message.reply_to_addr.clone(),
-                None,
-                true,
-            )
+            (None, None, Vec::new(), None, None, true)
         } else {
             if !local_from_valid {
                 warnings.push(mime_from_unavailable_warning(message.id));
@@ -682,6 +678,20 @@ fn fetch_body_type(
     };
     let response = transport.post("ItemOperations", &request, true)?;
     parse_strict_body_response(&response, body_type)
+}
+
+/// 按回复选项获取引用原文；`no_quote = true` 时不访问正文、不 Fetch、无 warning。
+pub fn quote_body_for_reply(
+    store: &Store,
+    transport: &dyn CommandTransport,
+    ctx: &ReplyContext,
+    dry_run: bool,
+    no_quote: bool,
+) -> Result<QuoteBodyOutcome> {
+    if no_quote {
+        return Ok(QuoteBodyOutcome::default());
+    }
+    fetch_quote_body(store, transport, ctx, dry_run)
 }
 
 /// 获取引用原文：
@@ -1383,6 +1393,11 @@ mod tests {
         assert_eq!(reply_subject(Some("  Hello")), "Re:   Hello");
         assert_eq!(reply_subject(Some("Response")), "Re: Response");
         assert_eq!(reply_subject(Some("re")), "Re: re");
+        // 非 ASCII 主题不能按字节安全切分导致 panic。
+        assert_eq!(reply_subject(Some("😀")), "Re: 😀");
+        assert_eq!(reply_subject(Some("éé")), "Re: éé");
+        assert_eq!(reply_subject(Some("  re: 😀")), "  re: 😀");
+        assert_eq!(reply_subject(Some("Ré: x")), "Re: Ré: x");
     }
 
     #[test]
@@ -2232,6 +2247,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn build_context_dry_run_without_message_id_ignores_stale_threading_columns() {
+        let (db, store, account_id, folder) = setup("ctx_dry_stale");
+        let id = insert_message(
+            &store,
+            folder.id,
+            "1:stale",
+            Some("Hello"),
+            Some("Alice <alice@example.com>"),
+            &["bob@example.com"],
+            &[],
+            Some("local body"),
+            BODY_STATE_PARTIAL,
+            None,
+            None,
+        );
+        let conn = rusqlite::Connection::open(&db.path).unwrap();
+        conn.execute(
+            "UPDATE message SET in_reply_to = ?1, references_header = ?2, reply_to_addr = ?3 \
+             WHERE id = ?4",
+            rusqlite::params![
+                "<stale-parent@example.com>",
+                "<stale-ref@example.com>",
+                "Stale <stale@example.com>",
+                id,
+            ],
+        )
+        .unwrap();
+        let message = store.get_message(id).unwrap().unwrap();
+        assert_eq!(message.internet_message_id, None);
+        assert!(message.in_reply_to.is_some());
+        assert!(message.references_header.is_some());
+        assert!(message.reply_to_addr.is_some());
+
+        let transport = MockTransport::new();
+        let ctx = build_context(&store, &transport, account_id, &message, true).unwrap();
+        assert!(transport.post_calls().is_empty());
+        assert!(transport.limited_calls().is_empty());
+        assert!(ctx.threading_unavailable);
+        assert_eq!(ctx.original_message_id, None);
+        assert_eq!(ctx.in_reply_to, None);
+        assert!(ctx.references.is_empty());
+        assert_eq!(ctx.reply_to_addr, None);
+        // dry-run 不改写残留列。
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(
+            stored.in_reply_to.as_deref(),
+            Some("<stale-parent@example.com>")
+        );
+        assert_eq!(
+            stored.references_header.as_deref(),
+            Some("<stale-ref@example.com>")
+        );
+        assert_eq!(
+            stored.reply_to_addr.as_deref(),
+            Some("Stale <stale@example.com>")
+        );
+    }
+
     // ---------------- strict 正文 Fetch / 引用正文 ----------------
 
     #[test]
@@ -2303,6 +2377,43 @@ mod tests {
             "{out:?}"
         );
         assert!(transport.post_calls().is_empty());
+    }
+
+    #[test]
+    fn quote_body_for_reply_skips_fetch_and_warnings_when_no_quote() {
+        let (_db, store, account_id, folder) = setup("quote_no_quote");
+        let id = insert_message(
+            &store,
+            folder.id,
+            "1:need_fetch",
+            Some("S"),
+            Some("alice@example.com"),
+            &["bob@example.com"],
+            &[],
+            None,
+            BODY_STATE_MISSING,
+            None,
+            None,
+        );
+        let ctx = context_for(&store, account_id, id);
+        let transport = MockTransport::new().with_posts(vec![MockReply::Err(Error::Protocol(
+            "MUST NOT FETCH BODY".to_string(),
+        ))]);
+        let out = quote_body_for_reply(&store, &transport, &ctx, false, true).unwrap();
+        assert_eq!(out, QuoteBodyOutcome::default());
+        assert!(out.body.is_none());
+        assert!(out.warnings.is_empty());
+        assert!(transport.post_calls().is_empty());
+        assert!(transport.limited_calls().is_empty());
+
+        // dry-run 即使本地无正文也不产生 quote warning、不 Fetch。
+        let out = quote_body_for_reply(&store, &transport, &ctx, true, true).unwrap();
+        assert_eq!(out, QuoteBodyOutcome::default());
+        assert!(transport.post_calls().is_empty());
+        assert!(transport.limited_calls().is_empty());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_text, None);
+        assert_eq!(stored.body_state, BODY_STATE_MISSING);
     }
 
     #[test]

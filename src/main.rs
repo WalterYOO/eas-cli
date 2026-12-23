@@ -1965,7 +1965,8 @@ fn reply_send_request(req: &ReplySendRequest<'_>, json: bool) -> Result<String> 
         req.cc_override.clone(),
         false,
     )?;
-    let quote = reply_service::fetch_quote_body(req.store, command, &ctx, req.dry_run)?;
+    let quote =
+        reply_service::quote_body_for_reply(req.store, command, &ctx, req.dry_run, req.no_quote)?;
     let composed = reply_service::compose_reply_body(
         req.user_body.as_deref(),
         quote.body.as_deref(),
@@ -2022,7 +2023,7 @@ fn reply_send_request(req: &ReplySendRequest<'_>, json: bool) -> Result<String> 
 }
 
 fn validate_no_quote_body(no_quote: bool, user_body: Option<&str>) -> Result<()> {
-    if no_quote && user_body.is_none_or(|text| text.trim().is_empty()) {
+    if no_quote && user_body.is_none() {
         return Err(Error::InvalidInput(
             "--no-quote requires a non-empty --body or --body-file".to_string(),
         ));
@@ -4002,7 +4003,8 @@ fn execute_draft_new(config_path: &Path, input: &DraftNewInput, json: bool) -> R
             cc_override,
             true,
         )?;
-        let quote = reply_service::fetch_quote_body(&store, &lazy, &ctx, false)?;
+        let quote =
+            reply_service::quote_body_for_reply(&store, &lazy, &ctx, false, input.no_quote)?;
         let body = reply_service::compose_reply_body(
             user_body.as_deref(),
             quote.body.as_deref(),
@@ -7996,6 +7998,14 @@ mod tests {
                 "unexpected {key}: {value}"
             );
         }
+    }
+
+    #[test]
+    fn validate_no_quote_body_checks_option_presence_only() {
+        assert!(validate_no_quote_body(true, None).is_err());
+        assert!(validate_no_quote_body(true, Some("")).is_ok());
+        assert!(validate_no_quote_body(true, Some("   ")).is_ok());
+        assert!(validate_no_quote_body(false, None).is_ok());
     }
 
     #[test]
