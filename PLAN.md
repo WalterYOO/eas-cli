@@ -456,14 +456,14 @@ eas-cli draft delete <TARGET>
 - 独立审查（新 review worker，Codex）审查 P11 提交；按审查 findings 裁决修复后复审。
 
 **验收记录**（2026-12-23，release 构建，账号自身地址自发自收，凭据仅经环境变量）：
-- 草稿箱基线 7 封（server_id 集合前后一致）；所有测试使用 `P11c-*` / `待删草稿-P11c-*` 合成前缀。
+- 草稿箱基线 7 封（server_id 集合前后一致）；所有测试项（含 HTML 草稿 `P11c-HTML-<ts>`、短正文 `待删草稿-P11c-<ts>`）的 subject 均使用 `P11c-*` / `待删草稿-P11c-*` 合成前缀。
 - `draft new` 纯文本：exit 0，`body_is_html=false`；`sync -f 草稿箱` + `list` 命中 1 封，`read` 正文一致。
 - `draft edit <server_id> --id`：exit 0，`old_draft_deleted=true`，新 `server_id` 与旧不同；sync/list 旧草稿消失、新草稿在列，`read` 正文为 edited body。
 - `draft send`：exit 0，`sent=true, draft_deleted=true, local_removed=true`；sync 后草稿箱回到基线 7 封；收件箱收到测试信（Subject/正文一致），`delete --id --permanent` 后收件箱、已发送（Sent）与已删除（Trash，total=0）均无残留。
-- HTML 草稿（`--html`）：`body_is_html=true`；`read --html` 返回 `html_state=full` 且原始 HTML 一致；`draft delete --id` 永久删除后草稿箱恢复 7 封。
+- HTML 草稿（`--html`，subject `P11c-HTML-<ts>`）：`body_is_html=true`；`read --html` 返回 `html_state=full` 且原始 HTML 一致；`draft delete --id` 永久删除后草稿箱恢复 7 封。
 - 短正文 `"x"` 草稿 `draft delete --id`：exit 0，`deleted=true, local_removed=true, permanent=true`，不进已删除。
-- 最终校验：草稿箱 7 封且 server_id 集合与基线一致，`search P11c` 0 条，Drafts/Inbox/Sent/Trash 无测试残留。
-- 帮助/文档一致性：`draft new/edit/send/delete --help` 参数与 `skills/eas-cli/references/commands.md` 一致（new/edit 无 `--bcc`，send 含 `--bcc/--sign/--encrypt/--pfx/--pfx-pass-stdin/--dry-run`，delete 含 `--local`）；`tests/cli.rs` 离线解析测试覆盖。
+- 最终校验：sync 后草稿箱 7 封且 server_id 集合与基线一致；Drafts/Inbox/Sent/Trash 列表无测试残留；辅助检查 `search P11c` 本地 0 条（所有测试 subject 均带前缀，含 `P11c-HTML-<ts>`）。
+- 帮助/文档一致性：`draft new/edit/send/delete --help` 参数与 `skills/eas-cli/SKILL.md`、`skills/eas-cli/references/commands.md` 一致（new/edit 无 `--bcc`，send 含 `--bcc/--sign/--encrypt/--pfx/--pfx-pass-stdin/--dry-run`，delete 含 `--local`）；离线解析测试 `src/main.rs::cli_parses_draft_subcommands_and_option_rules` 与 `src/cli.rs::draft_commands_accept_hyphen_leading_values_and_local_flag` 覆盖选项规则与连字符值。
 - 未执行项：可选 `--sign/--encrypt` 真实验收未执行（环境未配置 S/MIME 身份）；S/MIME 草稿拒绝与发送管线由既有离线测试覆盖（P8/P11b）。
 - 完整记录见 `docs/eas-notes.md`「P11c 草稿功能真实环境验收（2026-12-23）」。
 
