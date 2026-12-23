@@ -803,25 +803,29 @@ fn list_shows_seq_reverse_id_and_json_offline() {
     let cfg = config.to_str().unwrap();
     let home = Some(tmp.path());
 
-    // 默认表格：`# 日期 发件人 主题 已读`，seq 1 = 最新。
+    // 默认表格：`# id 日期 发件人 主题 已读`，seq 1 = 最新。
     let human = run(&["--config", cfg, "list"], home, Stdio::null());
     let text = assert_ok(&human);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 6, "{text}");
     assert_eq!(
         lines[0].split_whitespace().collect::<Vec<_>>(),
-        vec!["#", "日期", "发件人", "主题", "已读"]
+        vec!["#", "id", "日期", "发件人", "主题", "已读"]
     );
     let expected = [
-        ("1", "Newest"),
-        ("2", "Tie B"),
-        ("3", "Tie A"),
-        ("4", "Old report"),
-        ("5", "No date"),
+        ("1", "2", "Newest"),
+        ("2", "4", "Tie B"),
+        ("3", "3", "Tie A"),
+        ("4", "1", "Old report"),
+        ("5", "5", "No date"),
     ];
-    for (offset, (seq, subject)) in expected.iter().enumerate() {
+    for (offset, (seq, id, subject)) in expected.iter().enumerate() {
         let row = lines[offset + 1];
-        assert_eq!(row.split_whitespace().next(), Some(*seq), "row={row}");
+        assert_eq!(
+            row.split_whitespace().take(2).collect::<Vec<_>>(),
+            vec![*seq, *id],
+            "row={row}"
+        );
         assert!(row.contains(subject), "row={row}");
         assert!(row.ends_with(if offset == 1 || offset == 2 {
             "已读"
@@ -832,18 +836,10 @@ fn list_shows_seq_reverse_id_and_json_offline() {
         }));
     }
 
-    // --id 额外显示本地 id 列且保留 # 列。
+    // --id 兼容保留为无操作（id 列已始终显示）。
     let with_id = run(&["--config", cfg, "list", "--id"], home, Stdio::null());
-    let text = assert_ok(&with_id);
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(
-        lines[0].split_whitespace().collect::<Vec<_>>(),
-        vec!["#", "id", "日期", "发件人", "主题", "已读"]
-    );
-    let first_two: Vec<&str> = lines[1].split_whitespace().take(2).collect();
-    assert_eq!(first_two, vec!["1", "2"]);
-    let second_two: Vec<&str> = lines[2].split_whitespace().take(2).collect();
-    assert_eq!(second_two, vec!["2", "4"]);
+    let text_with_id = assert_ok(&with_id);
+    assert_eq!(text_with_id, text);
 
     // --json 每条都带 seq，同时保留 id / server_id。
     let json = run(&["--json", "--config", cfg, "list"], home, Stdio::null());

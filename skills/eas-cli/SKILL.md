@@ -142,7 +142,7 @@ eas-cli sync --quiet --json                    # 无进度/人类输出，仍输
 ```bash
 eas-cli list -f 收件箱 -n 10
 eas-cli list --unread --json
-eas-cli list --reverse --id
+eas-cli list --reverse
 eas-cli search "关键字" -f 收件箱 --unread -n 10 --json
 eas-cli read 1                                 # 收件箱最新一封
 eas-cli read 1 --json
@@ -152,7 +152,8 @@ eas-cli read --id 62 --json                    # 当前账号内按本地 id / S
 eas-cli show 1 --json                          # 元信息（无正文、不联网）
 ```
 
-- `list` 默认收件箱、`-n/--limit` 默认 20、`--search TEXT` 本地过滤 subject/from/body。
+- `list` 默认收件箱、`-n/--limit` 默认 20、`--search TEXT` 本地过滤 subject/from/body；表格同时
+  显示 `#`（seq）与本地 `id`（`--id` 兼容保留为无操作）。
 - `search` 关键词不能为空（纯空白由 clap 拒绝，退出 2）；匹配 subject/from/body，默认跨当前账号
   全部本地文件夹（ASCII 大小写不敏感）；`-n` 默认 20。
 - `read` 人类输出含 `ID (ServerId)` 头与正文；`--html` 输出原始 HTML（纯图片 HTML 转文本可能为

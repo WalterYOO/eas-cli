@@ -94,7 +94,7 @@ fn run(cli: Cli) -> Result<()> {
             unread,
             limit,
             search,
-            by_id,
+            by_id: _,
             reverse,
         } => run_list(
             &config_path,
@@ -102,7 +102,6 @@ fn run(cli: Cli) -> Result<()> {
             unread,
             limit,
             search.as_deref(),
-            by_id,
             reverse,
             cli.json,
         ),
@@ -700,7 +699,6 @@ fn run_list(
     unread: bool,
     limit: u32,
     search: Option<&str>,
-    by_id: bool,
     reverse: bool,
     json: bool,
 ) -> Result<()> {
@@ -714,7 +712,7 @@ fn run_list(
     if json {
         println!("{}", to_json(&messages)?);
     } else {
-        print!("{}", format_message_table(&messages, by_id));
+        print!("{}", format_message_table(&messages));
     }
     Ok(())
 }
@@ -2342,32 +2340,24 @@ fn format_search_table(results: &[SearchResult]) -> String {
     out
 }
 
-fn format_message_table(messages: &[SeqMessage], show_id: bool) -> String {
+fn format_message_table(messages: &[SeqMessage]) -> String {
     const FROM_MAX_WIDTH: usize = 28;
     const SUBJECT_MAX_WIDTH: usize = 40;
-    let mut headers = vec!["#"];
-    if show_id {
-        headers.push("id");
-    }
-    headers.extend(["日期", "发件人", "主题", "已读"]);
+    let headers = ["#", "id", "日期", "发件人", "主题", "已读"];
     let rows: Vec<Vec<String>> = messages
         .iter()
         .map(|item| {
             let message = &item.message;
             let from = sanitize_cell(message.from_addr.as_deref().unwrap_or("-"));
             let subject = sanitize_cell(message.subject.as_deref().unwrap_or("(no subject)"));
-            let mut row = vec![item.seq.to_string()];
-            if show_id {
-                row.push(message.id.to_string());
-            }
-            row.push(format_received_local(
-                message.received_at.as_deref(),
-                "%Y-%m-%d %H:%M",
-            ));
-            row.push(truncate_to_width(&from, FROM_MAX_WIDTH));
-            row.push(truncate_to_width(&subject, SUBJECT_MAX_WIDTH));
-            row.push(if message.read { "已读" } else { "未读" }.to_string());
-            row
+            vec![
+                item.seq.to_string(),
+                message.id.to_string(),
+                format_received_local(message.received_at.as_deref(), "%Y-%m-%d %H:%M"),
+                truncate_to_width(&from, FROM_MAX_WIDTH),
+                truncate_to_width(&subject, SUBJECT_MAX_WIDTH),
+                if message.read { "已读" } else { "未读" }.to_string(),
+            ]
         })
         .collect();
 
@@ -3624,7 +3614,7 @@ mod tests {
     }
 
     #[test]
-    fn format_message_table_has_seq_header_truncated_subject_and_read_column() {
+    fn format_message_table_has_seq_and_id_headers_truncated_subject_and_read_column() {
         let unread = sample_stored_message(1);
         let mut read = sample_stored_message(2);
         read.subject = Some("Short".to_string());
@@ -3640,33 +3630,28 @@ mod tests {
                 message: read,
             },
         ];
-        let table = format_message_table(&rows, false);
+        let table = format_message_table(&rows);
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with('#'), "{table}");
-        assert!(lines[0].contains("日期"));
-        assert!(lines[0].contains("主题"));
-        assert!(!lines[0].split_whitespace().any(|col| col == "id"));
-        assert!(lines[1].starts_with('2'));
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            vec!["#", "id", "日期", "发件人", "主题", "已读"]
+        );
+        assert_eq!(
+            lines[1].split_whitespace().take(2).collect::<Vec<_>>(),
+            vec!["2", "1"]
+        );
         assert!(lines[1].contains('…'));
         assert!(lines[1].ends_with("未读"));
-        assert!(lines[2].starts_with('1'));
+        assert_eq!(
+            lines[2].split_whitespace().take(2).collect::<Vec<_>>(),
+            vec!["1", "2"]
+        );
         assert!(lines[2].contains("Short"));
         assert!(lines[2].contains("not-a-date"));
         assert!(lines[2].ends_with("已读"));
 
-        // --id 额外显示本地 message id 列，序号列仍保留。
-        let with_id = format_message_table(&rows, true);
-        let with_id_lines: Vec<&str> = with_id.lines().collect();
-        assert!(with_id_lines[0].starts_with('#'), "{with_id}");
-        assert!(with_id_lines[0].split_whitespace().any(|col| col == "id"));
-        assert!(with_id_lines[1].starts_with("2"));
-        assert!(with_id_lines[1].contains('1'));
-        assert!(with_id_lines[2].starts_with("1"));
-        assert!(with_id_lines[2].contains('2'));
-
-        assert_eq!(format_message_table(&[], false).lines().count(), 1);
-        assert_eq!(format_message_table(&[], true).lines().count(), 1);
+        assert_eq!(format_message_table(&[]).lines().count(), 1);
     }
 
     #[test]

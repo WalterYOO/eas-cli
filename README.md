@@ -78,7 +78,7 @@ eas-cli send --to bob@example.com --subject "测试主题" --body "hello from ea
 
 ## 命令行示例
 
-**顺序序号（seq）**：在指定文件夹内按收件时间 `received_at DESC, id DESC` 排名，1 = 最新，随同步/删除/移动动态变化。`list`、`read`、`show`、`attachments`、`download`、`mark`、`move`、`delete`、`smime show` 的位置参数默认按 seq 解析；默认文件夹为收件箱（server_id `1`），`-f/--folder` 接受显示名（如 `收件箱`）或 server_id。需要按本地数字 id 或 ServerId 唯一前缀定位时加 `--id`（兼容旧用法；`search` 输出仍显示本地 id）。`list --reverse` 仅把展示顺序改为旧→新，每行的 seq 仍按由新到旧计算。
+**顺序序号（seq）**：在指定文件夹内按收件时间 `received_at DESC, id DESC` 排名，1 = 最新，随同步/删除/移动动态变化。`list`、`read`、`show`、`attachments`、`download`、`mark`、`move`、`delete`、`smime show` 的位置参数默认按 seq 解析；默认文件夹为收件箱（server_id `1`），`-f/--folder` 接受显示名（如 `收件箱`）或 server_id。`list` 表格同时显示 `#`（seq）与本地 `id` 两列（`--id` 兼容保留、无额外作用）；其他命令需要按本地数字 id 或 ServerId 唯一前缀定位时加 `--id`（兼容旧用法；`search` 输出仍显示本地 id）。`list --reverse` 仅把展示顺序改为旧→新，每行的 seq 仍按由新到旧计算。
 
 ```bash
 # 同步
@@ -99,7 +99,6 @@ eas-cli watch --once --json          # 只跑一轮；NDJSON：started + sync / 
 eas-cli folders --json
 eas-cli list -f 收件箱 --unread -n 20
 eas-cli list --reverse              # 旧→新展示，seq 列仍为原排名
-eas-cli list --id                   # 同时显示本地 message id 列
 eas-cli search "关键字" -f 收件箱 --unread -n 10 --json
 eas-cli read 1 --json               # 收件箱最新一封
 eas-cli read 1 --html               # 原始 HTML 正文（未缓存时 Fetch BodyPreference Type=2）

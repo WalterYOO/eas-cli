@@ -132,8 +132,8 @@ pub enum Command {
 
     /// 列出本地缓存的邮件（默认收件箱，按时间倒序；不联网）
     ///
-    /// 默认表格显示顺序序号 `#`（文件夹内按 received_at DESC, id DESC 排名的 1-based
-    /// 序号，最新 = 1）；--id 额外显示本地 id 列；--reverse 反向展示（旧→新）但序号不变。
+    /// 表格同时显示顺序序号 `#`（文件夹内按 received_at DESC, id DESC 排名的 1-based
+    /// 序号，最新 = 1）与本地 `id` 列；--reverse 反向展示（旧→新）但序号不变。
     /// 需要先 `eas-cli sync` 建立本地库。
     List {
         /// 指定文件夹（显示名或 server_id）；默认收件箱
@@ -152,8 +152,8 @@ pub enum Command {
         #[arg(long = "search", value_name = "TEXT")]
         search: Option<String>,
 
-        /// 额外显示本地 message id 列（保留 `#` 顺序序号列；JSON 始终包含 seq 与 id）
-        #[arg(long = "id")]
+        /// 兼容保留（id 列已始终显示）
+        #[arg(long = "id", hide = true)]
         by_id: bool,
 
         /// 反向展示（旧→新）；每行顺序序号仍按由新到旧计算

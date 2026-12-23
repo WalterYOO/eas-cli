@@ -646,9 +646,9 @@ eas-cli [--config PATH] [--json] <command> [args]
   watch [-f|--folder NAME]... [--all] [--heartbeat 60] [--once] [--json] [-q|--quiet]
                              Ping 长轮询监听（心跳 60..=8000s）；有变化时对变化文件夹增量 sync；
                              --json 输出 NDJSON（started/sync/no_changes）；--once 跑一轮即退出
-  list [-f inbox] [--unread] [-n 20] [--search TEXT] [--reverse] [--id] [--json]
-                             列出本地缓存的邮件（默认按时间倒序；默认显示顺序序号 `#`，--id 额外显示本地 id，
-                             --reverse 旧→新展示但不改序号；不联网）
+  list [-f inbox] [--unread] [-n 20] [--search TEXT] [--reverse] [--json]
+                             列出本地缓存的邮件（默认按时间倒序；表格始终显示顺序序号 `#` 与本地 `id` 两列，
+                             --id 兼容保留为无操作；--reverse 旧→新展示但不改序号；不联网）
   read [TARGET] [-f FOLDER] [--id] [--latest [--reverse]] [--fetch] [--html] [--json]
                              读邮件正文；TARGET 默认文件夹内顺序序号（1=最新），--latest 取最新（配 --reverse 取最旧），
                              --id 按本地 id / ServerId 唯一前缀；正文不全时自动 ItemOperations 取全文；
@@ -698,7 +698,7 @@ S/MIME（P8）
 ```
 
 设计约定：
-- **顺序序号（seq）是默认定位方式**：文件夹内按 `received_at DESC, id DESC` 的 1-based 排名（最新 = 1），随本地同步/状态变化动态重排；默认文件夹为收件箱。`list` 默认显示 `#` 列，`show` 可查 seq ↔ 本地 id 等元信息。`--id` 走原有解析：纯数字优先本地 `message.id`，否则 `ServerId` 唯一前缀（不唯一时报错并列出候选）；`search` 仍输出本地 id。
+- **顺序序号（seq）是默认定位方式**：文件夹内按 `received_at DESC, id DESC` 的 1-based 排名（最新 = 1），随本地同步/状态变化动态重排；默认文件夹为收件箱。`list` 表格同时显示 `#`（seq）与本地 `id` 列，`show` 可查 seq ↔ 本地 id 等元信息。`--id` 走原有解析：纯数字优先本地 `message.id`，否则 `ServerId` 唯一前缀（不唯一时报错并列出候选）；`search` 仍输出本地 id。
 - 默认 `human` 输出（对齐表格），`--json` 输出结构化字段
 - 退出码：0 成功；1 一般/配置/数据库/输入错误；2 用法错误（clap）；3 认证失败；4 网络错误；5 协议/WBXML/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断
 - 全局选项：`--config PATH`、`--json`（错误写 stderr，不污染 stdout）、`-q/--quiet`（作用于 `sync`/`watch`）；`send --html` 表示正文按 text/html 发送（不是渲染选项）

@@ -123,16 +123,16 @@
 
 ## list
 
-`eas-cli list [-f/--folder <NAME>] [--unread] [-n/--limit <N>] [--search <TEXT>] [--id] [--reverse]`
+`eas-cli list [-f/--folder <NAME>] [--unread] [-n/--limit <N>] [--search <TEXT>] [--reverse]`
 
 - 仅本地（不发网络请求）；需本地 DB 与当前账号数据（先 `sync`）。默认收件箱（type=2 解析，不硬编码
   server_id 1）。空 `HOME`/无本地库时会先创建/打开 SQLite（可能初始化或迁移 schema），再因缺当前
   账号数据退出 1。`list` 无目标位置参数（`list 1` 为 clap 用法错误，退出 2）。
 - `--limit` 默认 20；`--unread` 仅未读；`--search TEXT` 对 subject/from/body 做子串过滤
-  （`%`/`_`/`\` 按字面匹配，ASCII 大小写不敏感）；`--id` 在 human 表格额外显示本地 id 列；
+  （`%`/`_`/`\` 按字面匹配，ASCII 大小写不敏感）；`--id` 兼容保留为无操作（id 列已始终显示）；
   `--reverse` 按旧→新展示（`reversed` 时 `LIMIT` 取最旧的 N 条），但 seq 仍按由新到旧排名。
-- human 表格列：`#`（seq）、可选 `id`、`日期`（本地时间 `%Y-%m-%d %H:%M`）、`发件人`、`主题`、
-  `已读`（已读/未读）。
+- human 表格列：`#`（seq）、`id`（本地 message id）、`日期`（本地时间 `%Y-%m-%d %H:%M`）、
+  `发件人`、`主题`、`已读`（已读/未读）。
 - JSON 数组，元素是 `SeqMessage`：`seq` + 平铺的 message 字段：
   `id`, `folder_id`, `server_id`, `subject`, `from_addr`, `to_addrs`, `cc_addrs`, `received_at`,
   `read`, `importance`, `message_class`, `body_text`, `body_state`, `html_state`,
