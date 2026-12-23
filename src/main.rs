@@ -4,6 +4,9 @@ mod cli;
 mod config;
 mod eas;
 mod error;
+// P15b 独立模块：解析入口由后续 15c–15f 接入，当前仅单测使用。
+#[allow(dead_code)]
+mod html_doc;
 mod html_text;
 mod keychain;
 mod mime;
