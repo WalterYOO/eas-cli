@@ -6,19 +6,37 @@ use super::{
 };
 
 /// 解析完整 WBXML 文档为节点列表（通常只有一个根节点）。
+///
+/// 默认模式保持既有容错语义：非法 UTF-8 做 lossy 替换，畸形混合内容按既有规则处理。
 pub fn decode(data: &[u8]) -> Result<Vec<WbxmlNode>, WbxmlError> {
     WbxmlReader::new(data)?.parse()
+}
+
+/// 严格字节保真解码（EML 导出等场景）：拒绝任何非法 UTF-8 的 `STR_I`、同一元素内
+/// 混合 `STR_I`/`OPAQUE`、重复 `OPAQUE`、以及 `AirSyncBase:Data` 含子元素。
+pub fn decode_strict(data: &[u8]) -> Result<Vec<WbxmlNode>, WbxmlError> {
+    WbxmlReader::strict(data)?.parse()
 }
 
 pub struct WbxmlReader<'a> {
     data: &'a [u8],
     pos: usize,
     page: u8,
+    strict: bool,
 }
 
 impl<'a> WbxmlReader<'a> {
     /// 解析 WBXML 文档头：version、public id、charset、string table。
     pub fn new(data: &'a [u8]) -> Result<Self, WbxmlError> {
+        Self::with_strict(data, false)
+    }
+
+    /// 严格模式：`STR_I` 必须为合法 UTF-8，并拒绝静默丢内容的畸形结构。
+    pub fn strict(data: &'a [u8]) -> Result<Self, WbxmlError> {
+        Self::with_strict(data, true)
+    }
+
+    fn with_strict(data: &'a [u8], strict: bool) -> Result<Self, WbxmlError> {
         let version = *data.first().ok_or(WbxmlError::UnexpectedEof)?;
         if version != WBXML_VERSION {
             return Err(WbxmlError::UnsupportedVersion(version));
@@ -32,7 +50,12 @@ impl<'a> WbxmlReader<'a> {
         if pos > data.len() {
             return Err(WbxmlError::UnexpectedEof);
         }
-        Ok(Self { data, pos, page: 0 })
+        Ok(Self {
+            data,
+            pos,
+            page: 0,
+            strict,
+        })
     }
 
     pub fn parse(mut self) -> Result<Vec<WbxmlNode>, WbxmlError> {
@@ -71,6 +94,8 @@ impl<'a> WbxmlReader<'a> {
 
         let mut text: Option<String> = None;
         let mut opaque: Option<Vec<u8>> = None;
+        let mut saw_text = false;
+        let mut saw_opaque = false;
 
         loop {
             let b = *self.data.get(self.pos).ok_or(WbxmlError::UnexpectedEof)?;
@@ -81,8 +106,12 @@ impl<'a> WbxmlReader<'a> {
                 }
                 SWITCH_PAGE => self.consume_switch_page()?,
                 STR_I => {
+                    if self.strict && saw_opaque {
+                        return Err(WbxmlError::MixedStrAndOpaque);
+                    }
                     self.pos += 1;
                     let fragment = self.read_inline_string()?;
+                    saw_text = true;
                     // 多个连续 STR_I 片段按顺序拼接。
                     match &mut text {
                         Some(existing) => existing.push_str(&fragment),
@@ -90,13 +119,22 @@ impl<'a> WbxmlReader<'a> {
                     }
                 }
                 OPAQUE => {
+                    if self.strict {
+                        if saw_text {
+                            return Err(WbxmlError::MixedStrAndOpaque);
+                        }
+                        if saw_opaque {
+                            return Err(WbxmlError::DuplicateOpaque);
+                        }
+                    }
                     self.pos += 1;
                     let (len, pos) = read_mb_uint(self.data, self.pos)?;
                     let end = pos.checked_add(len).ok_or(WbxmlError::UnexpectedEof)?;
                     let payload = self.data.get(pos..end).ok_or(WbxmlError::UnexpectedEof)?;
                     // 正常 WBXML 元素只有一个内容 token；畸形输入若出现多个 OPAQUE，
-                    // 当前语义是只保留最后一个（不报错）。
+                    // 默认语义是只保留最后一个（不报错）；严格模式已在上方拒绝。
                     opaque = Some(payload.to_vec());
+                    saw_opaque = true;
                     self.pos = end;
                 }
                 b if is_tag_byte(b) => node.children.push(self.parse_element(depth + 1)?),
@@ -104,8 +142,16 @@ impl<'a> WbxmlReader<'a> {
             }
         }
 
+        if self.strict
+            && node.page == tokens::PAGE_AIRSYNC_BASE
+            && node.name == Some("Data")
+            && !node.children.is_empty()
+        {
+            return Err(WbxmlError::DataWithChildren);
+        }
+
         // 畸形输入同时出现 STR_I 与 OPAQUE 时，当前语义是 OPAQUE 覆盖 text
-        // （opaque 优先、不报错），与正常 WBXML 每个元素只有一种内容 token 的约束无关。
+        // （opaque 优先、不报错）；严格模式已在解析内容时拒绝混合。
         node.value = if let Some(data) = opaque {
             WbxmlValue::Opaque(data)
         } else if let Some(value) = text {
@@ -140,6 +186,11 @@ impl<'a> WbxmlReader<'a> {
             .ok_or(WbxmlError::UnterminatedString)?;
         let bytes = &rest[..end];
         self.pos += end + 1;
+        if self.strict {
+            return std::str::from_utf8(bytes)
+                .map(str::to_string)
+                .map_err(|_| WbxmlError::InvalidUtf8);
+        }
         // 无效 UTF-8 采用 lossy 替换而不报错，避免单条畸形邮件字符串中断整页解析。
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }

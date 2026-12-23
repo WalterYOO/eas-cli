@@ -1,7 +1,7 @@
 use super::tokens::*;
 use super::{
-    decode, encode, mb_uint, WbxmlError, WbxmlNode, WbxmlValue, WbxmlWriter, MAX_DEPTH,
-    WBXML_HEADER,
+    decode, decode_strict, encode, mb_uint, WbxmlError, WbxmlNode, WbxmlValue, WbxmlWriter,
+    MAX_DEPTH, WBXML_HEADER,
 };
 
 fn folder_fixture() -> &'static [u8] {
@@ -717,4 +717,113 @@ fn malformed_str_i_and_opaque_keeps_last_opaque() {
     let nodes = decode(&raw).expect("decode STR_I + OPAQUE");
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].value, WbxmlValue::Opaque(vec![0xAA]));
+}
+
+fn raw_single_element(content: &[u8]) -> Vec<u8> {
+    let mut raw = WBXML_HEADER.to_vec();
+    // AirSync.Sync（token 0x05 | 内容位 0x40 = 0x45），页保持 0。
+    raw.push(0x45);
+    raw.extend_from_slice(content);
+    raw.push(0x01);
+    raw
+}
+
+fn push_str_i(raw: &mut Vec<u8>, text: &[u8]) {
+    raw.push(0x03);
+    raw.extend_from_slice(text);
+    raw.push(0x00);
+}
+
+fn push_opaque(raw: &mut Vec<u8>, data: &[u8]) {
+    raw.push(0xC3);
+    raw.extend_from_slice(&mb_uint(data.len()));
+    raw.extend_from_slice(data);
+}
+
+#[test]
+fn strict_decode_rejects_invalid_utf8_while_default_is_lossy() {
+    let raw = raw_single_element(&[0x03, 0xFF, 0xFE, 0x00]);
+    let loose = decode(&raw).expect("default decode remains lossy");
+    assert_eq!(loose[0].text_value(), Some("\u{FFFD}\u{FFFD}"));
+    assert_eq!(decode_strict(&raw), Err(WbxmlError::InvalidUtf8));
+}
+
+#[test]
+fn strict_decode_preserves_valid_non_ascii_and_concatenates_str_i() {
+    let mut content = Vec::new();
+    push_str_i(&mut content, "ab".as_bytes());
+    push_str_i(&mut content, "cd 主题 ✓".as_bytes());
+    let raw = raw_single_element(&content);
+    for nodes in [
+        decode(&raw).expect("default decode"),
+        decode_strict(&raw).expect("strict decode"),
+    ] {
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].text_value(), Some("abcd 主题 ✓"));
+    }
+}
+
+#[test]
+fn strict_decode_rejects_mixed_str_i_and_opaque_in_either_order() {
+    let mut text_then_opaque = Vec::new();
+    push_str_i(&mut text_then_opaque, b"hello");
+    push_opaque(&mut text_then_opaque, &[0xFF]);
+    let raw = raw_single_element(&text_then_opaque);
+    assert_eq!(decode_strict(&raw), Err(WbxmlError::MixedStrAndOpaque));
+    // 默认模式保持 OPAQUE 优先的既有行为。
+    let loose = decode(&raw).expect("default decode");
+    assert_eq!(loose[0].value, WbxmlValue::Opaque(vec![0xFF]));
+
+    let mut opaque_then_text = Vec::new();
+    push_opaque(&mut opaque_then_text, b"raw");
+    push_str_i(&mut opaque_then_text, b"text");
+    let raw = raw_single_element(&opaque_then_text);
+    assert_eq!(decode_strict(&raw), Err(WbxmlError::MixedStrAndOpaque));
+    assert!(decode(&raw).is_ok());
+}
+
+#[test]
+fn strict_decode_rejects_duplicate_opaque_while_default_keeps_last() {
+    let mut content = Vec::new();
+    push_opaque(&mut content, b"first");
+    push_opaque(&mut content, b"second");
+    let raw = raw_single_element(&content);
+    assert_eq!(decode_strict(&raw), Err(WbxmlError::DuplicateOpaque));
+    let loose = decode(&raw).expect("default decode");
+    assert_eq!(loose[0].value, WbxmlValue::Opaque(b"second".to_vec()));
+}
+
+#[test]
+fn strict_decode_rejects_airsyncbase_data_with_child_elements() {
+    let data = WbxmlNode::with_children(
+        PAGE_AIRSYNC_BASE,
+        "Data",
+        vec![WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", "4")],
+    );
+    let body = WbxmlNode::with_children(PAGE_AIRSYNC_BASE, "Body", vec![data]);
+    let raw = encode(&body).expect("encode body with Data child");
+    assert_eq!(decode_strict(&raw), Err(WbxmlError::DataWithChildren));
+    // 默认模式不新增严格限制。
+    assert!(decode(&raw).is_ok());
+}
+
+#[test]
+fn strict_decode_accepts_clean_text_or_opaque_data() {
+    for content in [
+        b"Subject: ok\r\n\r\nbody".as_slice(),
+        b"\xFF\xFEbinary".as_slice(),
+    ] {
+        let data = WbxmlNode {
+            value: if content.iter().all(|byte| *byte < 0x80) {
+                WbxmlValue::Text(String::from_utf8(content.to_vec()).unwrap())
+            } else {
+                WbxmlValue::Opaque(content.to_vec())
+            },
+            ..WbxmlNode::new(PAGE_AIRSYNC_BASE, "Data")
+        };
+        let body = WbxmlNode::with_children(PAGE_AIRSYNC_BASE, "Body", vec![data]);
+        let raw = encode(&body).expect("encode clean Data");
+        let nodes = decode_strict(&raw).expect("strict decode clean Data");
+        assert_eq!(nodes.len(), 1);
+    }
 }

@@ -30,40 +30,77 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// 新建私密文件并写入全部内容（`create_new`，不覆盖已有文件）。
+///
+/// 创建成功后若权限收紧、写入或 flush 失败，会删除本次刚创建的文件；
+/// 若失败发生在 `create_new`（如目标已存在），不会删除预存在文件。
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(windows)]
     {
         write_private_file_windows(path, bytes)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        write_private_file_unix_with(path, |file| {
+            file.write_all(bytes)?;
+            file.flush()
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         let mut file = options.open(path).map_err(|err| {
             Error::Io(std::io::Error::new(
                 err.kind(),
                 format!("failed to create temp file {}: {err}", path.display()),
             ))
         })?;
-        if let Err(err) = tighten_file_permissions(path) {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(err);
-        }
         file.write_all(bytes).map_err(|err| {
+            let _ = fs::remove_file(path);
             Error::Io(std::io::Error::new(
                 err.kind(),
                 format!("failed to write temp file {}: {err}", path.display()),
             ))
         })?;
-        file.flush()?;
+        if let Err(err) = file.flush() {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(err.into());
+        }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn write_private_file_unix_with<F>(path: &Path, write: F) -> Result<()>
+where
+    F: FnOnce(&mut fs::File) -> std::io::Result<()>,
+{
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = options.open(path).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to create temp file {}: {err}", path.display()),
+        ))
+    })?;
+    let result = (|| -> Result<()> {
+        tighten_file_permissions(path)?;
+        write(&mut file).map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to write temp file {}: {err}", path.display()),
+            ))
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// 收紧已存在文件权限：Unix 设为 0600；Windows 通过句柄设置当前用户受保护 DACL。
@@ -480,6 +517,110 @@ fn apply_private_acl(path: &Path) -> std::io::Result<()> {
     result
 }
 
+/// 原子不覆盖发布：仅当目标不存在时把同目录源文件发布到目标。
+///
+/// - Unix：`link(2)` 原子创建目标硬链接（目标已存在返回 `AlreadyExists`），成功后删除源临时文件；
+///   文件系统不支持硬链接时返回错误，由调用方保留已有目标并清理临时文件。
+/// - Windows：`MoveFileExW` 不带 `REPLACE_EXISTING`（目标已存在返回 `AlreadyExists`）。
+/// - 其它平台：返回 `Unsupported`。
+///
+/// 返回 `AlreadyExists` 时源文件保持不变（调用方可重选后缀后重试）；其它失败由调用方清理源文件。
+pub fn publish_file_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_source = CString::new(source.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "source path contains NUL byte",
+            )
+        })?;
+        let c_dest = CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path contains NUL byte",
+            )
+        })?;
+        let result = unsafe { libc::link(c_source.as_ptr(), c_dest.as_ptr()) };
+        if result != 0 {
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if raw == Some(libc::EEXIST) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("destination already exists: {}", destination.display()),
+                ));
+            }
+            let kind = if raw == Some(libc::EOPNOTSUPP) {
+                std::io::ErrorKind::Unsupported
+            } else {
+                err.kind()
+            };
+            return Err(std::io::Error::new(
+                kind,
+                format!(
+                    "failed to atomically publish {} to {} without overwrite: {err}",
+                    source.display(),
+                    destination.display()
+                ),
+            ));
+        }
+        // 发布已成功；源临时文件（仍是 0600 / 私有 ACL）由调用方或此处尽力清理。
+        match fs::remove_file(source) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+        let source_wide = wide_null(source);
+        let destination_wide = wide_null(destination);
+        let result = unsafe {
+            MoveFileExW(
+                source_wide.as_ptr(),
+                destination_wide.as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result == 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(code)
+                    if code == ERROR_FILE_EXISTS as i32 || code == ERROR_ALREADY_EXISTS as i32 =>
+                {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("destination already exists: {}", destination.display()),
+                    ))
+                }
+                _ => Err(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to atomically publish {} to {} without overwrite: {err}",
+                        source.display(),
+                        destination.display()
+                    ),
+                )),
+            };
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (source, destination);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "atomic no-overwrite publish is not supported on this platform",
+        ))
+    }
+}
+
 /// 在系统临时目录下创建唯一私有临时目录（自动寻找未占用名字）。
 pub fn create_private_temp_dir(prefix: &str) -> Result<PathBuf> {
     let parent = std::env::temp_dir();
@@ -680,5 +821,107 @@ Show-Acl 'private' {private}
                 "symlink err={err}"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = create_private_temp_dir(tag).expect("create private temp dir");
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn write_private_file_creates_0600_and_refuses_overwrite_without_deleting_existing() {
+        let dir = TempDir::new("write-private");
+        let path = dir.0.join("secret.eml");
+        write_private_file(&path, b"first").expect("write private file");
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+
+        let err = write_private_file(&path, b"second").unwrap_err();
+        match err {
+            Error::Io(io) => assert_eq!(io.kind(), std::io::ErrorKind::AlreadyExists),
+            other => panic!("unexpected error: {other}"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert!(path.exists(), "pre-existing file must not be removed");
+    }
+
+    #[test]
+    fn write_private_file_cleans_up_own_file_on_write_or_flush_failure() {
+        let dir = TempDir::new("write-private-fail");
+        let write_fail = dir.0.join("write-fail.eml");
+        let err = write_private_file_unix_with(&write_fail, |_file| {
+            Err(std::io::Error::other("simulated write failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"), "{err}");
+        assert!(!write_fail.exists(), "failed temp file must be removed");
+
+        let flush_fail = dir.0.join("flush-fail.eml");
+        let err = write_private_file_unix_with(&flush_fail, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("simulated flush failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated flush failure"), "{err}");
+        assert!(!flush_fail.exists(), "failed temp file must be removed");
+
+        // create_new 失败（预存在文件）时闭包不执行，且不删除预存在文件。
+        let preexisting = dir.0.join("preexisting.eml");
+        fs::write(&preexisting, b"keep me").unwrap();
+        let mut called = false;
+        let err = write_private_file_unix_with(&preexisting, |_file| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!called);
+        assert!(matches!(err, Error::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read(&preexisting).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn publish_file_noreplace_links_then_rejects_existing_destination() {
+        let dir = TempDir::new("publish-noreplace");
+        let source = dir.0.join("source.tmp");
+        write_private_file(&source, b"payload").expect("write source");
+        let destination = dir.0.join("target.eml");
+        publish_file_noreplace(&source, &destination).expect("publish");
+        assert_eq!(fs::read(&destination).unwrap(), b"payload");
+        assert!(
+            !source.exists(),
+            "source temp file is removed after publish"
+        );
+        let mode = fs::symlink_metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let second_source = dir.0.join("second.tmp");
+        write_private_file(&second_source, b"other").expect("write second source");
+        let err = publish_file_noreplace(&second_source, &destination).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&destination).unwrap(), b"payload");
+        assert!(
+            second_source.exists(),
+            "failed publish leaves source for caller cleanup"
+        );
+        assert_eq!(fs::read(&second_source).unwrap(), b"other");
     }
 }

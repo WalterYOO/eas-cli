@@ -289,6 +289,29 @@ pub enum Command {
         folder: Option<String>,
     },
 
+    /// 导出原始 MIME 为 .eml（ItemOperations Fetch Body.Type=4 + MIMESupport=2）
+    ///
+    /// 联网取服务器存储的原始 RFC 822 MIME（不解密、不验签、不重新编码、不改 CRLF）；
+    /// 不改本地业务数据。默认写到 <data_dir>/eml/<safe_account>-<account_id>/<safe_server_id>.eml，
+    /// 已存在时原子追加 -2/-3… 不覆盖；-o 指定目标文件（父目录自动创建，已存在则原子替换）。
+    Export {
+        /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
+
+        /// 输出文件路径（省略时写入默认 eml 目录；给出时自动创建父目录，允许原子替换）
+        #[arg(short = 'o', long = "output", value_name = "PATH")]
+        output: Option<PathBuf>,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（忽略 -f）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 序号所属文件夹（显示名或 server_id）；默认收件箱（--id 模式忽略）
+        #[arg(short = 'f', long = "folder", value_name = "NAME")]
+        folder: Option<String>,
+    },
+
     /// 通过 EAS 12.0 SendMail 发送邮件（raw MIME；可选 S/MIME 签名/加密）
     ///
     /// 默认发送 text/plain（--html 为 text/html）；Bcc 地址写入提交给服务器的 raw MIME

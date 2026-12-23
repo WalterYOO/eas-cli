@@ -43,7 +43,7 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
 ];
 
 /// 判断文件名是否命中 Windows 保留设备名（比较第一个点之前、去尾部空格的 stem）。
-fn is_windows_reserved_name(name: &str) -> bool {
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("");
     let stem = stem.trim_end_matches(|ch: char| ch.is_whitespace());
     let upper = stem.to_ascii_uppercase();

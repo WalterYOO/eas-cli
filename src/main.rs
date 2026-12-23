@@ -32,6 +32,7 @@ use crate::eas::transport::{CommandTransport, Transport, TransportConfig};
 use crate::error::{Error, Result};
 use crate::service::attachments as attachments_service;
 use crate::service::certs as certs_service;
+use crate::service::eml as eml_service;
 use crate::service::mutate as mutate_service;
 use crate::service::read as read_service;
 use crate::service::send as send_service;
@@ -169,6 +170,19 @@ fn run(cli: Cli) -> Result<()> {
             by_id,
             folder.as_deref(),
             &attach_id,
+            output.as_deref(),
+            cli.json,
+        ),
+        Command::Export {
+            target,
+            output,
+            by_id,
+            folder,
+        } => run_export(
+            &config_path,
+            &target,
+            by_id,
+            folder.as_deref(),
             output.as_deref(),
             cli.json,
         ),
@@ -1226,6 +1240,78 @@ fn run_download(
     } else {
         print!("{}", format_download_outcome(&outcome));
     }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct ExportOutput<'a> {
+    id: i64,
+    folder_id: i64,
+    folder_server_id: &'a str,
+    server_id: &'a str,
+    subject: Option<&'a str>,
+    path: &'a str,
+    bytes: usize,
+    body_type: u8,
+    truncated: bool,
+}
+
+impl<'a> ExportOutput<'a> {
+    fn from_outcome(outcome: &'a eml_service::ExportOutcome, path: &'a str) -> Self {
+        Self {
+            id: outcome.id,
+            folder_id: outcome.folder_id,
+            folder_server_id: &outcome.folder_server_id,
+            server_id: &outcome.server_id,
+            subject: outcome.subject.as_deref(),
+            path,
+            bytes: outcome.bytes,
+            body_type: outcome.body_type,
+            truncated: outcome.truncated,
+        }
+    }
+}
+
+fn render_export_output(outcome: &eml_service::ExportOutcome, json: bool) -> Result<String> {
+    let path = outcome.path.to_str().ok_or_else(|| {
+        Error::Config(format!(
+            "export path is not valid UTF-8: {}",
+            outcome.path.display()
+        ))
+    })?;
+    if json {
+        let output = ExportOutput::from_outcome(outcome, path);
+        Ok(format!("{}\n", to_json(&output)?))
+    } else {
+        Ok(format!(
+            "Exported {} bytes to {}\n",
+            outcome.bytes,
+            outcome.path.display()
+        ))
+    }
+}
+
+fn run_export(
+    config_path: &Path,
+    target: &str,
+    by_id: bool,
+    folder: Option<&str>,
+    out_path: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    validate_target_input(target, by_id)?;
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    let local = local_account(&store, account)?;
+    let data_dir = store::schema::default_data_dir()
+        .ok_or_else(|| missing_directory_error("data directory"))?;
+    let prepared =
+        eml_service::prepare_export(&store, &local, folder, target, by_id, out_path, &data_dir)?;
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+    let outcome = eml_service::export_eml(&transport, &store, prepared)?;
+    print!("{}", render_export_output(&outcome, json)?);
     Ok(())
 }
 
@@ -5839,5 +5925,66 @@ mod tests {
         assert!(calls.borrow().is_empty());
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn export_human_and_json_output_match_contract() {
+        let path = std::path::PathBuf::from("/tmp/data/eml/alice@example.com-1/1_abc.eml");
+        let outcome = eml_service::ExportOutcome {
+            id: 7,
+            folder_id: 1,
+            folder_server_id: "1".to_string(),
+            server_id: "1:abc".to_string(),
+            subject: Some("SECRET_SUBJECT_SENTINEL".to_string()),
+            path: path.clone(),
+            bytes: 42,
+            body_type: 4,
+            truncated: false,
+        };
+        let human = render_export_output(&outcome, false).unwrap();
+        assert_eq!(
+            human,
+            "Exported 42 bytes to /tmp/data/eml/alice@example.com-1/1_abc.eml\n"
+        );
+        assert!(!human.contains("SECRET_SUBJECT_SENTINEL"));
+
+        let json_text = render_export_output(&outcome, true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(json_text.trim()).unwrap();
+        let object = value.as_object().unwrap();
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "body_type",
+                "bytes",
+                "folder_id",
+                "folder_server_id",
+                "id",
+                "path",
+                "server_id",
+                "subject",
+                "truncated"
+            ]
+        );
+        assert_eq!(object["id"], 7);
+        assert_eq!(object["folder_id"], 1);
+        assert_eq!(object["folder_server_id"], "1");
+        assert_eq!(object["server_id"], "1:abc");
+        assert_eq!(object["subject"], "SECRET_SUBJECT_SENTINEL");
+        assert_eq!(object["path"], path.to_str().unwrap());
+        assert_eq!(object["bytes"], 42);
+        assert_eq!(object["body_type"], 4);
+        assert_eq!(object["truncated"], false);
+
+        let null_subject = eml_service::ExportOutcome {
+            subject: None,
+            ..outcome
+        };
+        let json_null: serde_json::Value =
+            serde_json::from_str(render_export_output(&null_subject, true).unwrap().trim())
+                .unwrap();
+        assert!(json_null["subject"].is_null());
+        assert!(json_null.as_object().unwrap().contains_key("subject"));
     }
 }

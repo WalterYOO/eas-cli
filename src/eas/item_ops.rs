@@ -35,7 +35,7 @@
 use crate::eas::status;
 use crate::error::{Error, Result};
 use crate::wbxml::tokens::{PAGE_AIRSYNC, PAGE_AIRSYNC_BASE, PAGE_ITEM_OPERATIONS};
-use crate::wbxml::{decode, encode, WbxmlNode, WbxmlValue};
+use crate::wbxml::{decode, decode_strict, encode, WbxmlNode, WbxmlValue};
 
 /// Fetch 正文默认截断大小（DESIGN.md §4.3）。
 pub const DEFAULT_FETCH_TRUNCATION_SIZE: u32 = 50000;
@@ -45,6 +45,12 @@ pub const DEFAULT_FETCH_HTML_TRUNCATION_SIZE: u32 = 500000;
 pub const BODY_TYPE_TEXT: u8 = 1;
 /// `AirSyncBase:Body/Type`：HTML。
 pub const BODY_TYPE_HTML: u8 = 2;
+/// `AirSyncBase:Body/Type`：完整原始 MIME（EML 导出）。
+pub const BODY_TYPE_MIME: u8 = 4;
+/// 取原始 MIME 时的 `BodyPreference/TruncationSize`（DESIGN.md §4.3 / §7.1）。
+pub const RAW_MIME_TRUNCATION_SIZE: u32 = 10_000_000;
+/// `AirSync:MIMESupport=2`：请求服务器返回原始 MIME。
+pub const MIME_SUPPORT_FULL: u8 = 2;
 
 /// 按指定 `AirSyncBase:BodyPreference/Type` 构造取正文的 ItemOperations Fetch 请求（WBXML bytes）。
 pub fn build_fetch_body_request_with_type(
@@ -324,6 +330,186 @@ pub fn parse_fetch_body_response(bytes: &[u8]) -> Result<FetchBody> {
         body_type_raw,
         body_type,
     })
+}
+
+/// 构造取原始 MIME 的 ItemOperations Fetch 请求（WBXML bytes，DESIGN.md §4.3 / §7.1）。
+///
+/// `Options` 同时携带 `AirSyncBase:BodyPreference{Type=4, TruncationSize=10000000,
+/// AllOrNone=0}` 与 `AirSync:MIMESupport=2`；缺少 `MIMESupport=2` 时服务器会静默回退
+/// 到 `Body.Type=1` 纯文本。
+pub fn build_fetch_raw_mime_request(folder_id: &str, server_id: &str) -> Result<Vec<u8>> {
+    let fetch_children = vec![
+        WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Store", "Mailbox"),
+        WbxmlNode::text(PAGE_AIRSYNC, "CollectionId", folder_id),
+        WbxmlNode::text(PAGE_AIRSYNC, "ServerId", server_id),
+        WbxmlNode::with_children(
+            PAGE_ITEM_OPERATIONS,
+            "Options",
+            vec![
+                WbxmlNode::with_children(
+                    PAGE_AIRSYNC_BASE,
+                    "BodyPreference",
+                    vec![
+                        WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", BODY_TYPE_MIME.to_string()),
+                        WbxmlNode::text(
+                            PAGE_AIRSYNC_BASE,
+                            "TruncationSize",
+                            RAW_MIME_TRUNCATION_SIZE.to_string(),
+                        ),
+                        WbxmlNode::text(PAGE_AIRSYNC_BASE, "AllOrNone", "0"),
+                    ],
+                ),
+                WbxmlNode::text(PAGE_AIRSYNC, "MIMESupport", MIME_SUPPORT_FULL.to_string()),
+            ],
+        ),
+    ];
+    let fetch = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Fetch", fetch_children);
+    let root = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "ItemOperations", vec![fetch]);
+    Ok(encode(&root)?)
+}
+
+fn protocol_error(message: impl Into<String>) -> Error {
+    Error::Protocol(message.into())
+}
+
+/// 解析取原始 MIME 的 ItemOperations Fetch 响应，返回原始 RFC 822 字节。
+///
+/// 使用严格 WBXML 解码（`decode_strict`）：任何非法 UTF-8 的 `STR_I`、同一元素内
+/// 混合 `STR_I`/`OPAQUE`、重复 `OPAQUE`、`AirSyncBase:Data` 含子元素均报协议错误。
+/// 严格校验：
+/// - 顶层 `ItemOperations.Status == 1`；`Response/Fetch.Status`（若存在）必须为 `1`；
+/// - `Properties/AirSyncBase:Body` 存在，`Body.Type == 4`；
+/// - `Data` 非空；`Text` 取原始 UTF-8 字节，`OPAQUE` 原样保留，不 trim/不归一化；
+/// - `Truncated` 必须缺失，或明确为 `0`/`false`；
+/// - `EstimatedDataSize` 必须存在、为合法十进制整数，且等于 `Data` 实际字节数。
+///
+/// 错误信息只包含结构/长度/状态上下文，不包含 MIME 内容或服务器响应片段。
+pub fn parse_fetch_raw_mime_response(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.is_empty() {
+        return Err(protocol_error(
+            "ItemOperations Fetch raw MIME response is empty",
+        ));
+    }
+    let nodes = decode_strict(bytes).map_err(|err| {
+        protocol_error(format!(
+            "invalid ItemOperations WBXML raw MIME response: {err}"
+        ))
+    })?;
+    let root = nodes
+        .iter()
+        .find(|node| node.page == PAGE_ITEM_OPERATIONS && node.name == Some("ItemOperations"))
+        .ok_or_else(|| protocol_error("ItemOperations response missing ItemOperations element"))?;
+
+    let top_status_node = root
+        .child_named(PAGE_ITEM_OPERATIONS, "Status")
+        .ok_or_else(|| protocol_error("ItemOperations response missing Status"))?;
+    let top_status_text = require_text_only(top_status_node, "ItemOperations Status")?;
+    let top_status = parse_status_code(top_status_text, "ItemOperations Status")?;
+    status::ensure_success("ItemOperations", top_status)?;
+
+    let fetch = root
+        .child_named(PAGE_ITEM_OPERATIONS, "Response")
+        .and_then(|response| response.child_named(PAGE_ITEM_OPERATIONS, "Fetch"))
+        .ok_or_else(|| protocol_error("ItemOperations response missing Response/Fetch"))?;
+
+    if let Some(fetch_status_node) = fetch.child_named(PAGE_ITEM_OPERATIONS, "Status") {
+        let fetch_status_text =
+            require_text_only(fetch_status_node, "ItemOperations Fetch Status")?;
+        let code = parse_status_code(fetch_status_text, "ItemOperations Fetch Status")?;
+        status::ensure_success("ItemOperations Fetch", code)?;
+    }
+
+    let properties = fetch
+        .child_named(PAGE_ITEM_OPERATIONS, "Properties")
+        .ok_or_else(|| protocol_error("ItemOperations Fetch response missing Properties"))?;
+    let body = properties
+        .child_named(PAGE_AIRSYNC_BASE, "Body")
+        .ok_or_else(|| protocol_error("ItemOperations Fetch response missing AirSyncBase:Body"))?;
+
+    let type_node = body
+        .child_named(PAGE_AIRSYNC_BASE, "Type")
+        .ok_or_else(|| protocol_error("AirSyncBase:Body missing Type"))?;
+    let type_text = require_text_only(type_node, "AirSyncBase:Body Type")?;
+    let body_type = type_text.trim().parse::<u8>().map_err(|_| {
+        protocol_error("AirSyncBase:Body has invalid Type (expected raw MIME Type=4)")
+    })?;
+    if body_type != BODY_TYPE_MIME {
+        return Err(protocol_error(format!(
+            "AirSyncBase:Body Type is {body_type}, expected raw MIME Type={BODY_TYPE_MIME}"
+        )));
+    }
+
+    if let Some(node) = body.child_named(PAGE_AIRSYNC_BASE, "Truncated") {
+        let value = require_text_only(node, "AirSyncBase:Body Truncated")?;
+        let is_false = value.trim() == "0" || value.trim().eq_ignore_ascii_case("false");
+        if !is_false {
+            return Err(protocol_error(
+                "AirSyncBase:Body Truncated is true or invalid (expected absent/0/false)",
+            ));
+        }
+    }
+
+    let estimated_node = body
+        .child_named(PAGE_AIRSYNC_BASE, "EstimatedDataSize")
+        .ok_or_else(|| protocol_error("AirSyncBase:Body missing EstimatedDataSize"))?;
+    let estimated_text = require_text_only(estimated_node, "AirSyncBase:Body EstimatedDataSize")?;
+    let estimated = parse_decimal_usize(estimated_text).ok_or_else(|| {
+        protocol_error("AirSyncBase:Body EstimatedDataSize is not a valid decimal integer")
+    })?;
+
+    let data_node = body
+        .child_named(PAGE_AIRSYNC_BASE, "Data")
+        .ok_or_else(|| protocol_error("AirSyncBase:Body missing Data"))?;
+    if !data_node.children.is_empty() {
+        return Err(protocol_error(
+            "AirSyncBase:Body Data contains child elements",
+        ));
+    }
+    let data: Vec<u8> = match &data_node.value {
+        WbxmlValue::Text(text) => text.as_bytes().to_vec(),
+        WbxmlValue::Opaque(raw) => raw.clone(),
+        WbxmlValue::None => Vec::new(),
+    };
+    if data.is_empty() {
+        return Err(protocol_error("AirSyncBase:Body Data is empty"));
+    }
+    if estimated != data.len() {
+        return Err(protocol_error(format!(
+            "AirSyncBase:Body EstimatedDataSize {} does not match Data length {}",
+            estimated,
+            data.len()
+        )));
+    }
+    Ok(data)
+}
+
+fn require_text_only<'a>(node: &'a WbxmlNode, what: &str) -> Result<&'a str> {
+    if !node.children.is_empty() {
+        return Err(protocol_error(format!("{what} contains child elements")));
+    }
+    match &node.value {
+        WbxmlValue::Text(text) => Ok(text.as_str()),
+        WbxmlValue::Opaque(_) => Err(protocol_error(format!("{what} is not text"))),
+        WbxmlValue::None => Err(protocol_error(format!("{what} is empty"))),
+    }
+}
+
+fn parse_status_code(text: &str, what: &str) -> Result<u16> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(protocol_error(format!("{what} has invalid Status value")));
+    }
+    trimmed
+        .parse::<u16>()
+        .map_err(|_| protocol_error(format!("{what} has invalid Status value")))
+}
+
+fn parse_decimal_usize(text: &str) -> Option<usize> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<usize>().ok()
 }
 
 #[cfg(test)]
@@ -849,5 +1035,471 @@ mod tests {
         let err = parse_fetch_attachment_response(&raw).unwrap_err();
         assert!(matches!(err, Error::Protocol(_)));
         assert!(err.to_string().contains("Properties"));
+    }
+
+    fn push_utf8(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    fn push_str_node(out: &mut Vec<u8>, text: &str) {
+        out.push(crate::wbxml::STR_I);
+        push_utf8(out, text);
+        out.push(0x00);
+    }
+
+    fn raw_mime_response_with_tokens(
+        top_status: &str,
+        fetch_status: Option<&str>,
+        body_type: &str,
+        truncated: Option<&str>,
+        estimated: &str,
+        data_tokens: &[u8],
+    ) -> Vec<u8> {
+        let mut out = vec![0x03, 0x01, 0x6A, 0x00, 0x00, 0x14]; // header + ItemOperations page
+        out.push(0x45); // ItemOperations
+        out.push(0x4D); // Status
+        push_str_node(&mut out, top_status);
+        out.push(0x01);
+        out.push(0x4E); // Response
+        out.push(0x46); // Fetch
+        if let Some(status) = fetch_status {
+            out.push(0x4D);
+            push_str_node(&mut out, status);
+            out.push(0x01);
+        }
+        out.push(0x4B); // Properties
+        out.extend_from_slice(&[0x00, 0x11]); // AirSyncBase page
+        out.push(0x4A); // Body
+        out.push(0x46); // Type
+        push_str_node(&mut out, body_type);
+        out.push(0x01);
+        out.push(0x4C); // EstimatedDataSize
+        push_str_node(&mut out, estimated);
+        out.push(0x01);
+        if let Some(truncated) = truncated {
+            out.push(0x4D); // Truncated
+            push_str_node(&mut out, truncated);
+            out.push(0x01);
+        }
+        out.push(0x4B); // Data
+        out.extend_from_slice(data_tokens);
+        out.push(0x01); // END Data
+        out.push(0x01); // END Body
+        out.push(0x01); // END Properties
+        out.push(0x01); // END Fetch
+        out.push(0x01); // END Response
+        out.push(0x01); // END ItemOperations
+        out
+    }
+
+    #[test]
+    fn build_raw_mime_request_matches_golden_bytes() {
+        let expected = vec![
+            0x03, 0x01, 0x6A, 0x00, // header
+            0x00, 0x14, // SWITCH_PAGE ItemOperations (20)
+            0x45, // ItemOperations
+            0x46, // Fetch
+            0x47, 0x03, b'M', b'a', b'i', b'l', b'b', b'o', b'x', 0x00, 0x01, // Store Mailbox
+            0x00, 0x00, // SWITCH_PAGE AirSync (0)
+            0x52, 0x03, b'1', 0x00, 0x01, // CollectionId "1"
+            0x4D, 0x03, b'a', b'b', b'c', 0x00, 0x01, // ServerId "abc"
+            0x00, 0x14, // SWITCH_PAGE ItemOperations (20)
+            0x48, // Options
+            0x00, 0x11, // SWITCH_PAGE AirSyncBase (17)
+            0x45, // BodyPreference
+            0x46, 0x03, b'4', 0x00, 0x01, // Type "4"
+            0x47, 0x03, b'1', b'0', b'0', b'0', b'0', b'0', b'0', b'0', 0x00,
+            0x01, // TruncationSize 10000000
+            0x48, 0x03, b'0', 0x00, 0x01, // AllOrNone "0"
+            0x01, // END BodyPreference
+            0x00, 0x00, // SWITCH_PAGE AirSync (0)
+            0x62, 0x03, b'2', 0x00, 0x01, // MIMESupport "2"
+            0x01, // END Options
+            0x01, // END Fetch
+            0x01, // END ItemOperations
+        ];
+        assert_eq!(
+            build_fetch_raw_mime_request("1", "abc").expect("build raw MIME request"),
+            expected
+        );
+    }
+
+    #[test]
+    fn parses_raw_mime_text_preserving_non_ascii_crlf_and_trailing_whitespace() {
+        let mime = "Subject: 测试 ✓\r\nFrom: alice@example.com\r\n\r\nbody line  \r\n\r\n \t\r\n";
+        let raw = encode(&{
+            let body = WbxmlNode::with_children(
+                PAGE_AIRSYNC_BASE,
+                "Body",
+                vec![
+                    WbxmlNode::text(PAGE_AIRSYNC_BASE, "Type", "4"),
+                    WbxmlNode::text(
+                        PAGE_AIRSYNC_BASE,
+                        "EstimatedDataSize",
+                        mime.len().to_string(),
+                    ),
+                    WbxmlNode::text(PAGE_AIRSYNC_BASE, "Data", mime),
+                ],
+            );
+            let properties =
+                WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Properties", vec![body]);
+            let fetch = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Fetch", vec![properties]);
+            let response = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Response", vec![fetch]);
+            WbxmlNode::with_children(
+                PAGE_ITEM_OPERATIONS,
+                "ItemOperations",
+                vec![
+                    WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Status", "1"),
+                    response,
+                ],
+            )
+        })
+        .unwrap();
+        let parsed = parse_fetch_raw_mime_response(&raw).expect("parse raw MIME");
+        assert_eq!(parsed, mime.as_bytes());
+
+        // Truncated=0 / false 也接受。
+        for truncated in ["0", "false", "FALSE"] {
+            let raw = raw_mime_response_with_tokens(
+                "1",
+                Some("1"),
+                "4",
+                Some(truncated),
+                &mime.len().to_string(),
+                &{
+                    let mut tokens = Vec::new();
+                    push_str_node(&mut tokens, mime);
+                    tokens
+                },
+            );
+            assert_eq!(
+                parse_fetch_raw_mime_response(&raw).expect("truncated false"),
+                mime.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn parses_raw_mime_concatenating_adjacent_str_i() {
+        let mime = "Subject: x\r\n\r\nbody ✓\r\n";
+        let mut tokens = Vec::new();
+        push_str_node(&mut tokens, "Subject: x\r\n");
+        push_str_node(&mut tokens, "\r\nbody ✓\r\n");
+        let raw = raw_mime_response_with_tokens(
+            "1",
+            Some("1"),
+            "4",
+            None,
+            &mime.len().to_string(),
+            &tokens,
+        );
+        assert_eq!(
+            parse_fetch_raw_mime_response(&raw).expect("concatenated STR_I"),
+            mime.as_bytes()
+        );
+    }
+
+    #[test]
+    fn parses_raw_mime_opaque_bytes_verbatim() {
+        let mime = b"Subject: opaque\r\n\r\n\xFF\xFE\x00tail\r\n".to_vec();
+        let mut tokens = vec![crate::wbxml::OPAQUE];
+        tokens.extend_from_slice(&crate::wbxml::writer::mb_uint(mime.len()));
+        tokens.extend_from_slice(&mime);
+        let raw = raw_mime_response_with_tokens(
+            "1",
+            Some("1"),
+            "4",
+            None,
+            &mime.len().to_string(),
+            &tokens,
+        );
+        assert_eq!(
+            parse_fetch_raw_mime_response(&raw).expect("opaque raw MIME"),
+            mime
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_and_malformed_opaque_combinations() {
+        let mime = "Subject: SENTINEL_SECRET\r\n\r\nbody";
+        let estimated = mime.len().to_string();
+
+        // 非法 UTF-8 STR_I。
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.push(crate::wbxml::STR_I);
+        bad_utf8.extend_from_slice(b"Subject: SENTINEL_SECRET\r\n\r\n");
+        bad_utf8.push(0xFF);
+        bad_utf8.push(0x00);
+        let raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, "0", &bad_utf8);
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(!err.to_string().contains("SENTINEL_SECRET"), "{err}");
+
+        // STR_I + OPAQUE。
+        let mut mixed = Vec::new();
+        push_str_node(&mut mixed, mime);
+        mixed.extend_from_slice(&[crate::wbxml::OPAQUE, 0x02, b'x', b'y']);
+        let raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, &estimated, &mixed);
+        assert!(matches!(
+            parse_fetch_raw_mime_response(&raw),
+            Err(Error::Protocol(_))
+        ));
+
+        // OPAQUE + STR_I。
+        let mut reverse = vec![crate::wbxml::OPAQUE, 0x02, b'x', b'y'];
+        push_str_node(&mut reverse, mime);
+        let raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, &estimated, &reverse);
+        assert!(matches!(
+            parse_fetch_raw_mime_response(&raw),
+            Err(Error::Protocol(_))
+        ));
+
+        // 重复 OPAQUE。
+        let mut duplicate = vec![crate::wbxml::OPAQUE, 0x02, b'x', b'y'];
+        duplicate.extend_from_slice(&[crate::wbxml::OPAQUE, 0x02, b'z', b'w']);
+        let raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, &estimated, &duplicate);
+        assert!(matches!(
+            parse_fetch_raw_mime_response(&raw),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_data_with_child_elements() {
+        let mut data_tokens = Vec::new();
+        data_tokens.extend_from_slice(&[0x00, 0x11]); // switch AirSyncBase
+        data_tokens.push(0x46); // Type child
+        push_str_node(&mut data_tokens, "4");
+        data_tokens.push(0x01);
+        let raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, "1", &data_tokens);
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("child"), "{err}");
+    }
+
+    #[test]
+    fn rejects_type_not_4_empty_data_and_missing_body_fields() {
+        // Type=1 纯文本回退必须拒绝。
+        let mut hello_tokens = Vec::new();
+        push_str_node(&mut hello_tokens, "hello");
+        let raw = raw_mime_response_with_tokens("1", Some("1"), "1", None, "5", &hello_tokens);
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("Type"), "{err}");
+
+        for bad_type in ["", "4x", "3"] {
+            let mut tokens = Vec::new();
+            push_str_node(&mut tokens, "hello");
+            let raw = raw_mime_response_with_tokens("1", Some("1"), bad_type, None, "5", &tokens);
+            assert!(matches!(
+                parse_fetch_raw_mime_response(&raw),
+                Err(Error::Protocol(_))
+            ));
+        }
+
+        // Data 为空（STR_I 空串 / 无内容 / OPAQUE 空）。
+        for tokens in [
+            {
+                let mut t = Vec::new();
+                push_str_node(&mut t, "");
+                t
+            },
+            Vec::new(),
+            vec![crate::wbxml::OPAQUE, 0x00],
+        ] {
+            let raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, "0", &tokens);
+            let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+            assert!(matches!(err, Error::Protocol(_)));
+            assert!(err.to_string().contains("Data"), "{err}");
+        }
+
+        // 缺 Type。
+        let mut raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, "5", &hello_tokens);
+        // 去掉 Type 节点片段：0x46 03 '4' 00 01，并重新编码 Estimated 前不变。
+        let type_fragment = [0x46, 0x03, b'4', 0x00, 0x01];
+        let pos = raw
+            .windows(type_fragment.len())
+            .position(|w| w == type_fragment)
+            .unwrap();
+        raw.drain(pos..pos + type_fragment.len());
+        assert!(matches!(
+            parse_fetch_raw_mime_response(&raw),
+            Err(Error::Protocol(_))
+        ));
+
+        // 缺 Data。
+        let raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, "5", &[]);
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[test]
+    fn rejects_truncated_true_empty_or_unknown_values() {
+        let mime = "Subject: x\r\n\r\nbody";
+        let mut tokens = Vec::new();
+        push_str_node(&mut tokens, mime);
+        for truncated in ["1", "true", "TRUE", "", "yes", "2"] {
+            let raw = raw_mime_response_with_tokens(
+                "1",
+                Some("1"),
+                "4",
+                Some(truncated),
+                &mime.len().to_string(),
+                &tokens,
+            );
+            let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+            assert!(
+                matches!(err, Error::Protocol(_)),
+                "truncated={truncated:?} err={err}"
+            );
+            assert!(err.to_string().contains("Truncated"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_estimated_data_size_missing_invalid_or_mismatched() {
+        let mime = "Subject: x\r\n\r\nbody";
+        let mut tokens = Vec::new();
+        push_str_node(&mut tokens, mime);
+
+        for estimated in [
+            "",
+            "abc",
+            "-1",
+            "+17",
+            "17.0",
+            "0x11",
+            "999999999999999999999999",
+        ] {
+            let raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, estimated, &tokens);
+            let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+            assert!(
+                matches!(err, Error::Protocol(_)),
+                "estimated={estimated:?} err={err}"
+            );
+        }
+        let raw = raw_mime_response_with_tokens(
+            "1",
+            Some("1"),
+            "4",
+            None,
+            &(mime.len() + 1).to_string(),
+            &tokens,
+        );
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("EstimatedDataSize"), "{err}");
+
+        // 缺 EstimatedDataSize：复用 raw 构造后删掉节点片段。
+        let mut raw = raw_mime_response_with_tokens(
+            "1",
+            Some("1"),
+            "4",
+            None,
+            &mime.len().to_string(),
+            &tokens,
+        );
+        let fragment: Vec<u8> = {
+            let mut f = vec![0x4C];
+            push_str_node(&mut f, &mime.len().to_string());
+            f.push(0x01);
+            f
+        };
+        let pos = raw
+            .windows(fragment.len())
+            .position(|w| w == fragment)
+            .unwrap();
+        raw.drain(pos..pos + fragment.len());
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("EstimatedDataSize"), "{err}");
+    }
+
+    #[test]
+    fn rejects_non_success_statuses_missing_structure_and_empty_input() {
+        let mime = "Subject: x\r\n\r\nbody";
+        let mut tokens = Vec::new();
+        push_str_node(&mut tokens, mime);
+        let ok_estimated = mime.len().to_string();
+
+        for (top, fetch) in [
+            ("2", Some("1")),
+            ("500", Some("1")),
+            ("", Some("1")),
+            ("abc", Some("1")),
+            ("1", Some("2")),
+            ("1", Some("")),
+            ("1", Some("bad")),
+        ] {
+            let raw = raw_mime_response_with_tokens(top, fetch, "4", None, &ok_estimated, &tokens);
+            let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+            assert!(
+                matches!(err, Error::Protocol(_)),
+                "top={top:?} fetch={fetch:?} err={err}"
+            );
+        }
+
+        // Fetch.Status 缺失时仍可成功。
+        let raw = raw_mime_response_with_tokens("1", None, "4", None, &ok_estimated, &tokens);
+        assert_eq!(
+            parse_fetch_raw_mime_response(&raw).expect("fetch status optional"),
+            mime.as_bytes()
+        );
+
+        assert!(matches!(
+            parse_fetch_raw_mime_response(&[]),
+            Err(Error::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_fetch_raw_mime_response(b"not wbxml"),
+            Err(Error::Protocol(_))
+        ));
+        // 缺 Body。
+        let properties = WbxmlNode::new(PAGE_ITEM_OPERATIONS, "Properties");
+        let fetch = WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Fetch", vec![properties]);
+        let root = WbxmlNode::with_children(
+            PAGE_ITEM_OPERATIONS,
+            "ItemOperations",
+            vec![
+                WbxmlNode::text(PAGE_ITEM_OPERATIONS, "Status", "1"),
+                WbxmlNode::with_children(PAGE_ITEM_OPERATIONS, "Response", vec![fetch]),
+            ],
+        );
+        let raw = encode(&root).unwrap();
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("Body"), "{err}");
+    }
+
+    #[test]
+    fn errors_do_not_leak_raw_mime_or_response_sentinels() {
+        let sentinel = "SENTINEL_RAW_HEADER_VALUE";
+        let mut tokens = Vec::new();
+        push_str_node(&mut tokens, &format!("Subject: {sentinel}\r\n\r\nbody"));
+        let raw = raw_mime_response_with_tokens("1", Some("1"), "1", None, "1", &tokens);
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(!err.to_string().contains(sentinel), "{err}");
+
+        let raw = raw_mime_response_with_tokens("1", Some("1"), "4", None, "1", &tokens);
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(!err.to_string().contains(sentinel), "{err}");
+
+        let raw = raw_mime_response_with_tokens(
+            "1",
+            Some("1"),
+            "4",
+            Some("1"),
+            &sentinel.len().to_string(),
+            &tokens,
+        );
+        let err = parse_fetch_raw_mime_response(&raw).unwrap_err();
+        assert!(!err.to_string().contains(sentinel), "{err}");
+    }
+
+    #[test]
+    fn raw_mime_constants_match_design() {
+        assert_eq!(BODY_TYPE_MIME, 4);
+        assert_eq!(RAW_MIME_TRUNCATION_SIZE, 10_000_000);
+        assert_eq!(MIME_SUPPORT_FULL, 2);
     }
 }

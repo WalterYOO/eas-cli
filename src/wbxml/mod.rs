@@ -10,7 +10,7 @@ pub mod writer;
 #[cfg(test)]
 mod tests;
 
-pub use reader::decode;
+pub use reader::{decode, decode_strict};
 pub use writer::encode;
 #[cfg(test)]
 pub use writer::{mb_uint, WbxmlWriter, WBXML_HEADER};
@@ -55,6 +55,18 @@ pub enum WbxmlError {
 
     #[error("text content contains NUL byte")]
     NulInText,
+
+    #[error("STR_I contains invalid UTF-8")]
+    InvalidUtf8,
+
+    #[error("element mixes STR_I and OPAQUE content")]
+    MixedStrAndOpaque,
+
+    #[error("element contains duplicate OPAQUE content")]
+    DuplicateOpaque,
+
+    #[error("AirSyncBase:Data contains child elements")]
+    DataWithChildren,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

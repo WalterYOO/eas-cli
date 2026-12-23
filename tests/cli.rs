@@ -108,6 +108,7 @@ fn help_and_version_work_for_all_commands() {
         "search",
         "attachments",
         "download",
+        "export",
         "send",
         "mark",
         "move",
@@ -147,6 +148,7 @@ fn help_and_version_work_for_all_commands() {
         vec!["show", "--help"],
         vec!["attachments", "--help"],
         vec!["download", "--help"],
+        vec!["export", "--help"],
         vec!["send", "--help"],
         vec!["mark", "--help"],
         vec!["move", "--help"],
@@ -1619,6 +1621,206 @@ fn list_and_search_json_omit_body_html_offline() {
     assert!(!rows.is_empty(), "search should match HTML fixture: {raw}");
     assert!(rows.iter().all(|row| row.get("body_html").is_none()));
     assert!(rows.iter().all(|row| row.get("html_state").is_some()));
+}
+
+#[test]
+fn export_help_documents_options_and_behavior() {
+    let out = run(&["export", "--help"], None, Stdio::null());
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(stderr(&out).is_empty());
+    let text = stdout(&out);
+    for needle in [
+        "Usage:",
+        "export",
+        "TARGET",
+        "--output",
+        "-o",
+        "--id",
+        "--folder",
+        "-f",
+        "Body.Type=4",
+    ] {
+        assert!(
+            text.contains(needle),
+            "export help missing {needle}: {text}"
+        );
+    }
+}
+
+#[test]
+fn export_clap_usage_errors_exit_2_with_clean_stdout() {
+    for args in [
+        vec!["export"],
+        vec!["export", "1", "--bogus"],
+        vec!["export", "1", "-o"],
+        vec!["export", "1", "-f"],
+        vec!["export", "1", "--output"],
+        vec!["export", "1", "--output", ""],
+    ] {
+        let out = run(&args, None, Stdio::null());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?}: {}",
+            stderr(&out)
+        );
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("error:") && err.contains("--help"),
+            "args={args:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn export_invalid_input_errors_exit_1_without_stdout_or_keychain() {
+    let (tmp, config) = setup_mail_fixture("export-invalid-input");
+    let config_str = config.to_str().unwrap();
+    for target in ["abc", "0", "  "] {
+        let out = run(
+            &["--config", config_str, "export", target],
+            Some(tmp.path()),
+            Stdio::null(),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "target={target:?}: stderr={}",
+            stderr(&out)
+        );
+        assert!(out.stdout.is_empty(), "target={target:?}");
+        assert!(!stderr(&out).is_empty(), "target={target:?}");
+    }
+}
+
+#[test]
+fn export_missing_local_mailbox_exits_1_with_sync_hint() {
+    let tmp = TempDir::new("export-missing-db");
+    let config = tmp.path().join("config.toml");
+    fs::write(
+        &config,
+        "[account]\nemail = \"nobody@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
+    )
+    .unwrap();
+    set_private_config_permissions(&config);
+    let out = run(
+        &["--config", config.to_str().unwrap(), "export", "1"],
+        Some(tmp.path()),
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    assert!(out.stdout.is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("sync"), "stderr must hint sync: {err}");
+}
+
+#[test]
+fn export_migrates_old_v1_db_and_reports_out_of_range_with_sync_hint() {
+    let (tmp, config) = setup_mail_fixture("export-v1-db");
+    let out = run(
+        &["--config", config.to_str().unwrap(), "export", "999"],
+        Some(tmp.path()),
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    assert!(out.stdout.is_empty());
+    let err = stderr(&out);
+    assert!(
+        err.contains("out of range") && err.contains("sync"),
+        "stderr={err}"
+    );
+
+    let conn = rusqlite::Connection::open(data_dir(tmp.path()).join("eas.db")).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(message)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(columns.iter().any(|c| c == "body_html"));
+    assert!(columns.iter().any(|c| c == "html_state"));
+}
+
+#[test]
+fn export_by_id_is_scoped_to_current_account_and_never_leaks_other_mail() {
+    let (tmp, config) = setup_two_account_fixture("export-cross-account");
+    for target in ["2", "1:bob"] {
+        let out = run(
+            &[
+                "--config",
+                config.to_str().unwrap(),
+                "export",
+                "--id",
+                target,
+            ],
+            Some(tmp.path()),
+            Stdio::null(),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "target={target}: stderr={}",
+            stderr(&out)
+        );
+        assert!(out.stdout.is_empty());
+        let err = stderr(&out);
+        assert!(
+            err.contains("sync") || err.contains("not found"),
+            "stderr={err}"
+        );
+        assert!(!err.contains("Bob secret mail"), "stderr={err}");
+        assert!(!err.contains("bob secret body"), "stderr={err}");
+        assert!(!err.contains("bob@example.com"), "stderr={err}");
+    }
+}
+
+#[test]
+fn export_rejects_invalid_explicit_output_before_network_or_keychain() {
+    let (tmp, config) = setup_mail_fixture("export-bad-output");
+    let config_str = config.to_str().unwrap();
+    let dir_target = tmp.path().join("existing-dir");
+    fs::create_dir_all(&dir_target).unwrap();
+    let file_parent = tmp.path().join("blocker");
+    fs::write(&file_parent, b"not a dir").unwrap();
+
+    let cases: Vec<Vec<String>> = vec![
+        vec![
+            "--config".into(),
+            config_str.into(),
+            "export".into(),
+            "1".into(),
+            "-o".into(),
+            dir_target.to_str().unwrap().into(),
+        ],
+        vec![
+            "--config".into(),
+            config_str.into(),
+            "export".into(),
+            "1".into(),
+            "--output".into(),
+            file_parent.join("out.eml").to_str().unwrap().into(),
+        ],
+    ];
+    for args in cases {
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run(&borrowed, Some(tmp.path()), Stdio::null());
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "args={args:?}: stderr={}",
+            stderr(&out)
+        );
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let err = stderr(&out);
+        assert!(!err.contains("body"), "args={args:?}: {err}");
+        assert!(!err.contains("Newest"), "args={args:?}: {err}");
+    }
 }
 
 #[cfg(windows)]
