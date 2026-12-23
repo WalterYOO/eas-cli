@@ -2,7 +2,7 @@
 
 - 状态：草案 v0.3（2026-12-23）
 - 配套文档：[PLAN.md](PLAN.md)（开发计划）
-- 协议验证依据：`~/scratch/2026-12-21-eas-spike/`（spike 脚本与抓包响应，2026-12-21 实测）
+- 协议验证依据：`<local-spike-dir>/`（spike 脚本与抓包响应，2026-12-21 实测）
 
 ---
 
@@ -33,10 +33,12 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 - S/MIME（P8）：收信解密/验签、发信签名+加密（macOS 钥匙串 / Windows 原生证书库；也支持 pfx + openssl）
 - 草稿（P11）：在草稿箱创建、编辑、发送、删除草稿
 - EML 导出（P12）：按需从服务器取完整原始 MIME 写出 `.eml`（保留原始头、附件与 S/MIME 原始信封）；EML 导入列入 P13，先做协议 spike 再决定是否实现
+- 读信展示（P15）：默认给人看的终端富文本视图、`--agent` 给 agent 的结构化视图、`--open` 在系统浏览器打开的完整可视化邮件（头信息 + 正文 + 附件 + 内嵌图片）
 
 ### 1.3 非目标
 
-- 不做 GUI / TUI 界面（纯 CLI，可选 `--json` 供脚本消费）
+- 不做常驻 GUI / TUI 邮件客户端（纯 CLI，可选 `--json` 供脚本消费）；`--open` 只生成只读本地 HTML 预览页并在系统浏览器打开，不提供交互式邮件管理
+- 不做 Markdown/富文本编辑、不做邮件撰写界面（发信仍走 `send` / `draft`）
 - 不做日历、联系人同步（即使 FolderSync 里能看到 `CONTACT` / `CALENDAR` 文件夹）
 - 不做 OAuth / NTLM / EWS / IMAP（只做 EAS 12.0）
 - 不做通用 Exchange 客户端（针对这台服务器实测，但协议层保持通用，便于换服务器）
@@ -61,6 +63,7 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 | 附件 | `AirSyncBase.Attachments.Attachment { DisplayName, FileReference, EstimatedDataSize, IsInline, Method }`；`ItemOperations Fetch` 带 `FileReference` 返回 base64 `Data`（实测解出 2665 字节 PKCS7） |
 | SendMail | 12.0 形态：`Cmd=SendMail&SaveInSentItems=1`，`Content-Type: message/rfc822`，body 为 raw MIME（CRLF）；成功 = HTTP 200 **空 body**；实测投递成功（Inbox Sync 里出现测试信） |
 | 草稿（P11a 实测） | 草稿箱 id=2 type=3；`Sync Add` 只认 `AirSyncBase.Body{Type=4, Data=<完整 raw MIME>}`（单独 Email 字段/Type=1/2 被忽略）；服务器解析 MIME 得到 Subject/To/Cc/From/正文/HTML/附件（附件有 FileReference，Fetch 字节一致）；`Sync Change` 对草稿内容/附件 no-op（仅 Email.Read 生效）；编辑需 Add 新草稿 + Delete 旧草稿；Drafts 需 `FilterType=0`；Sync 不回传 Bcc；草稿默认 Read=1 / MessageClass=IPM.Note |
+| 邮件正文承载格式抽样（2026-12-23，本地库 3493 封） | 非 S/MIME 1473 封（42.2%）、S/MIME 加密 1695 封（48.5%）、S/MIME 签名 325 封（9.3%）；附件 5199 个中内嵌图片（IsInline）2409 个（46.3%）。随机抽 35 封（30 Inbox + 5 Sent）+ 5 封 signed 检查：非加密样本 21/21 在 Fetch HTML 后 `html_state=full`（其中 15 封含 `<style>`、8 封含 `<table>`、5 封含 `<img>`，2 封实际是纯文本内容，如扫描通知）；S/MIME 加密样本当前 `read` 解密后只产出纯文本 `smime.body_text`（无 HTML 结构）；signed 样本 5/5 可取到完整 HTML（未配 `ca_file` 时验签 `verification_failed` 但正文可读）。结论：**HTML 是主要承载格式，纯文本是降级视图**；S/MIME 解密内层 HTML 是 P15 的前置缺口 |
 | Search | 服务器对 `Search(Store=Mailbox)` 返回 `Status=3`，**不依赖它**；搜索走本地 SQLite |
 | S/MIME | 部分邮件正文为空（`EstimatedDataSize=0`）+ 附件 `smime.p7m`（加密）；`security find-identity -v -p smime` 有 2 个有效身份 |
 | 收件人证书 | `ResolveRecipients` + `CertificateRetrieval` 可从公司 GAL 取到 DER 证书：实测 `alice@example.com`、`bob@example.com`、`carol@example.com` 各返回 1 张（EXAMPLE-CA 签发、EKU 含 E-mail Protection、KeyUsage 含 Key Encipherment，有效期 2030/2031）；外部地址 `test@example.com` 无 Response 项。**每个收件人必须是一个单独的 `<To>` 元素**（把多个地址拼进一个 `<To>` 字符串时服务器只回 `Status=1`、没有 Response） |
@@ -68,7 +71,7 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 | 回复线程头（P14a 实测 2026-12-23） | 本地 `Sync` 的 Email 字段**不含** `Message-ID`/`In-Reply-To`/`References`；按需对单封邮件做 `ItemOperations Fetch`（`Options` 同时带 `AirSync:MIMESupport=2` 与 `AirSyncBase:BodyPreference{Type=4, TruncationSize, AllOrNone=0}`）可从 `Response/Fetch/Properties/AirSyncBase:Body/Data` 取到完整 RFC822 MIME，其中包含 `Message-ID`/`In-Reply-To`/`References`/`Reply-To`/`From` 等头。只给 `Type=4` 不带 `MIMESupport=2` 时服务器退回纯文本（不是 MIME）；`TruncationSize` 对 MIME Fetch 不生效（实测 1/1024/4096/50000 均返回完整 MIME，示例约数百 KB）。因此回复只在动作需要时按需 Fetch 单封并缓存 4 个线程头字段，**不把 MIME 模式用于普通全量 `sync`**；详见 `docs/eas-notes.md`「P14a 回复线程头实测」 |
 | 其它观察 | 部分邮件正文是 HTML-only（text body 为空的情况需处理，见 §10 风险）；`DateReceived` 为 ISO-8601 UTC 字符串 |
 
-> 抓包与最小实现：`~/scratch/2026-12-21-eas-spike/spike.py` ~ `spike5.py`，响应样本在 `responses/*.wbxml` / `*.json`。这些文件含真实邮件内容，仅作本地参考，不进 git。
+> 抓包与最小实现：`<local-spike-dir>/spike.py` ~ `spike5.py`，响应样本在 `responses/*.wbxml` / `*.json`。这些文件含真实邮件内容，仅作本地参考，不进 git。
 
 ---
 
@@ -119,7 +122,7 @@ eas-cli/
     ├── cli.rs                # clap 定义、子命令、参数校验
     ├── config.rs             # config.toml、device_id、路径（macOS/Windows 双配置路径）
     ├── keychain.rs           # 取/存密码（macOS Keychain / Windows Credential Manager / EAS_PASSWORD）
-    ├── terminal.rs           # （P10）终端隐藏输入与中断信号（Unix / Windows 分平台）
+    ├── terminal.rs           # （P10）控制台输入/信号（Unix / Windows 分平台；非渲染，与 render/text.rs 职责不同）
     ├── secure_fs.rs          # （P10）临时文件/目录安全权限（Unix 0700/0600 / Windows 每用户 ACL）
     ├── error.rs              # thiserror 错误类型 + 退出码
     ├── wbxml/
@@ -153,7 +156,13 @@ eas-cli/
     │   ├── watch.rs          # Ping 长轮询编排 + 变化文件夹增量 sync + 事件输出
     │   └── certs.rs          # （P8）收件人证书查找/校验/缓存
     ├── address.rs            # （P14）共享 RFC 地址列表解析（显示名/引号逗号）
-    ├── html_text.rs          # 纯函数 HTML → 可读文本
+    ├── html_text.rs          # 纯函数 HTML → 可读文本（旧降级路径，保留兜底）
+    ├── html_doc.rs           # （P15）纯函数 HTML DOM → 文档 AST/DocBlock（段落/列表/链接/表格/cid 图片/引用；rowspan/colspan 展开；纯解析不产出 HTML）
+    ├── render/
+    │   ├── mod.rs
+    │   ├── text.rs           # （P15）human 终端富文本渲染（ANSI 样式、CJK 对齐表格、超宽降级；不叫 terminal.rs 以免与 src/terminal.rs 混淆）
+    │   ├── agent.rs          # （P15）`--agent` 结构化 JSON（schema v1）序列化
+    │   └── preview.rs        # （P15）`--open` 本地阅读页（净化后的原 HTML 在 sandbox iframe 内渲染；头信息栏/附件/内嵌图/cid 改写）
     ├── mime.rs               # 用 mail-builder 构建 MIME（P14 线程头解析/构造）
     ├── smime.rs              # （P8）S/MIME 检测、解密/验签、签名、加密
     └── smime_windows.rs      # （P10）Windows 原生证书库 CMS 后端（CryptoAPI 薄封装）
@@ -174,11 +183,16 @@ eas-cli/
 | Base64 | `base64` | 附件 Data 解码 |
 | 错误 | `thiserror`（库层）+ `anyhow`（main） | |
 | 路径 | `dirs` | 配置/数据目录 |
-| 平台 API（仅 Windows） | `windows-sys` | 凭据管理器、控制台输入/信号、`crypt32` 原生证书库 CMS |
+| 平台 API（仅 Windows） | `windows-sys` | 凭据管理器、控制台输入/信号、`crypt32` 原生证书库 CMS；P15 需新增 `Win32_UI_Shell`（`ShellExecuteW` 打开预览页）等必要 feature |
 | 平台 API（仅 Unix） | `libc` | `target.'cfg(unix)'.dependencies`；信号/self-pipe/poll |
+| HTML DOM/AST（P15） | `html5ever`（或等价的 HTML5 DOM 解析器，如经 `scraper`） | 解析 `body_html`/内层 HTML 建 DOM；自研 `html_doc.rs` 的 AST 与 allowlist 净化，避免正则解析；依赖版本固定在 `Cargo.toml`/`Cargo.lock` |
+| CSS 净化（P15） | `cssparser`（可选，或自研受限声明解析） | 仅解析并保留样式白名单声明，拒绝 `@import`/`url()`/`expression()` 等；解析失败丢弃该声明 |
+| CJK/终端宽度（P15） | `unicode-width`、`terminal_size`（或平台 API 封装） | 终端表格列宽/East Asian Width；非 TTY/获取失败回退 100 列 |
+| 浏览器启动（P15） | macOS `open` 子进程；Windows `ShellExecuteW`（`windows-sys`）；Linux 可选 `xdg-open` 子进程 | 失败不影响页面生成，输出本地路径；Linux 为 best-effort、不在 P15 验收范围 |
 
 > 不引入 tokio/reqwest：串行 CLI 用不上 async，`ureq` 足够且编译快。
 > Windows 构建需要 MSVC Build Tools（`rusqlite` bundled 与 `ring`/rustls 需要 C 编译器）。
+> **P15 新依赖离线流程**：开发 worker 必须离线 `cargo --offline --locked`，因此由协调者在实现前一次性联网添加/确认新 crate、更新 `Cargo.toml`/`Cargo.lock`，并把 crate 预热到本地 cargo 缓存或提交 vendor 配置；开发阶段不再改依赖版本。若某依赖无法离线获取，则改用已锁定依赖或纯 std 实现（DOM 解析/净化不得退化为正则）。
 
 ---
 
@@ -542,9 +556,10 @@ sync(folder):
 - `MoreAvailable` 翻页循环要设上限（防死循环），默认最多 40 页
 - 新建文件夹不在本地 → 忽略或记警告（FolderSync 覆盖会补上）
 - 正文保存策略：Sync 仍只取纯文本（`Type=1`，存 `body_text`）；HTML 版按需惰性获取并存 `body_html`/`html_state`（`ItemOperations Fetch` 用 `BodyPreference Type=2`，默认 truncation 500000）
-- `read` 命令发现 `body_state=partial`/`missing` → 现场 `ItemOperations Fetch` 更新并落库；纯文本仍缺失/为空时回退 Fetch HTML，转成文本写回 `body_text` 并缓存 `body_html`
-- `read --html` 读取/展示原始 HTML（缓存优先，`html_state != full` 或 `--fetch` 时刷新；`--html --fetch` 同时刷新纯文本与 HTML）；服务器返回显式非 `Type=2` 的正文不写入 `body_html`
-- S/MIME 加密邮件沿用原策略：自动不 Fetch 正文/HTML，保留加密提示
+- `read` 的 Fetch 策略按模式区分（权威规则见 §6.1.1）：
+  - 旧模式 `--json`/`--html`/`--html --json` 保持既有行为：发现 `body_state=partial`/`missing` 时现场 `ItemOperations Fetch` 更新并落库；纯文本仍缺失/为空时回退 Fetch HTML，转成文本写回 `body_text` 并缓存 `body_html`；`--html` 缓存优先，`html_state != full` 或 `--fetch` 时刷新；`--html --fetch` 同时刷新纯文本与 HTML；服务器返回显式非 `Type=2` 的正文不写入 `body_html`
+  - P15 新模式（默认 human/`--agent`/`--open`）以 HTML 为目标载体：即使 `body_text` 非空，`body_html` 缺失/为空或 `html_state != full` 时也 Fetch `Type=2` 并缓存；正文 Fetch 的认证/网络/协议失败按 §6.1.1 转 warning 并 exit 0，回退本地可用正文
+- S/MIME 邮件：旧模式保持既有行为——加密（enveloped-data）自动不对加密外层 Fetch 正文/HTML、保留加密提示；opaque signedData 仍按 signed 流程处理，但展示以 eContent 为权威（忽略外部 Body）；顶层 detached 签名使用外部正文与签名附件验签。P15 新模式按 §6.1.1 的 CMS 结构与所在 MIME 层级矩阵路由（文件名 `smime.p7s` 不作为 detached 判据）：加密/顶层 opaque signedData 走权威内层且不对外层做 Type=2 Fetch、不回退外层；顶层 detached 签名走外层正文并展示验签结果。
 
 ---
 
@@ -685,7 +700,7 @@ cert_thumbprint  = "AABB..."              # 可选（Windows）；指定 Current
 - `eas-cli login` 交互输入（不回显）→ 写系统凭据存储；`--password-stdin` 供自动化
 - 环境变量 `EAS_PASSWORD` 可覆盖（测试/脚本用，文档中注明不安全）
 - 密码永不写入 config/db/日志；错误输出里对 Authorization 与密码做脱敏
-- 密码来源（一次性引导）：Obsidian 笔记 `个人/账号/邮箱.md` 里的「Mac 专用密码」；客户端运行时不依赖 Obsidian
+- 密码来源（一次性引导）：密码管理器笔记中的「Mac 专用密码」（仅手动查阅）；客户端运行时不依赖该笔记
 
 ---
 
@@ -710,11 +725,15 @@ eas-cli [--config PATH] [--json] <command> [args]
   list [-f inbox] [--unread] [-n 20] [--search TEXT] [--reverse] [--json]
                              列出本地缓存的邮件（默认按时间倒序；表格始终显示顺序序号 `#` 与本地 `id` 两列，
                              --id 兼容保留为无操作；--reverse 旧→新展示但不改序号；不联网）
-  read [TARGET] [-f FOLDER] [--id] [--latest [--reverse]] [--fetch] [--html] [--json]
-                             读邮件正文；TARGET 默认文件夹内顺序序号（1=最新），--latest 取最新（配 --reverse 取最旧），
-                             --id 按本地 id / ServerId 唯一前缀；正文不全时自动 ItemOperations 取全文；
-                             纯文本缺失/为空时自动 Fetch HTML 并转成可读文本；--html 输出原始 HTML（--html --fetch 同时刷新两者）；
-                             S/MIME 自动尝试解密/验签
+  read [TARGET] [-f FOLDER] [--id] [--latest [--reverse]] [--fetch]
+       [--json | --html [--json] | --agent | --open [--allow-remote] [--print-path]]
+                             读邮件（P15 默认 human 终端富文本视图）；TARGET 默认文件夹内顺序序号（1=最新），
+                             --latest 取最新（配 --reverse 取最旧），--id 按本地 id / ServerId 唯一前缀；
+                             正文/HTML 按模式自动 ItemOperations 取全文（见 §6.1.1）；S/MIME 自动尝试解密/验签。
+                             --agent 输出给 agent 的结构化 JSON（见 §6.1.4）；--html 输出原始 HTML 内容（兼容旧用法）；
+                             --html --json 保持旧语义（输出含 body_html 的旧 JSON）；--json 单独保留旧原始 JSON 字段；
+                             --open 生成完整本地预览页并在系统浏览器打开（见 §6.1.5）；--print-path 仅与 --open 同用，
+                             生成页面但不启动浏览器、仅 stdout 输出 index.html 的绝对路径；--html --fetch 同时刷新纯文本与 HTML
   show [TARGET] [-f FOLDER] [--id] [--latest [--reverse]] [--json]
                              查看邮件元信息（seq/id/server_id/文件夹/地址/主题/状态/附件元信息；不输出正文、不联网）
   search <query> [-f FOLDER] [--unread] [-n 20] [--json]
@@ -782,7 +801,13 @@ S/MIME（P8）
 
 设计约定：
 - **顺序序号（seq）是默认定位方式**：文件夹内按 `received_at DESC, id DESC` 的 1-based 排名（最新 = 1），随本地同步/状态变化动态重排；默认文件夹为收件箱。`list` 表格同时显示 `#`（seq）与本地 `id` 列，`show` 可查 seq ↔ 本地 id 等元信息。`--id` 走原有解析：纯数字优先本地 `message.id`，否则 `ServerId` 唯一前缀（不唯一时报错并列出候选）；`search` 仍输出本地 id。
-- 默认 `human` 输出（对齐表格），`--json` 输出结构化字段
+- 默认 `human` 输出（对齐表格），`--json` 输出结构化字段；`read` 的默认 human 输出现为终端富文本视图（P15），解析旧文本输出的脚本应改用 `--json`（旧原始字段）或 `--agent`（语义结构化输出）
+- `read` 展示模式兼容矩阵（未列出的组合一律用法错误退出 2）：
+  - 默认（无展示 flag）= P15 human 终端富文本；
+  - `--agent` 单独使用（与 `--json`/`--html`/`--open` 互斥）；
+  - `--open` 可与 `--allow-remote`、`--print-path` 组合（与 `--json`/`--agent`/`--html` 互斥；`--allow-remote`/`--print-path` 仅与 `--open` 同用）；
+  - `--html` 单独使用 = 旧原始 HTML 输出；**`--html --json` 必须保留旧语义**（输出含 `body_html` 的旧 JSON，`src/main.rs` 现有 `--json` 优先路径，README/tests 已覆盖）；
+  - `--json` 单独使用 = 旧原始 JSON；`--fetch`、`--id`、`-f`、`--latest/--reverse` 可与任一合法模式组合
 - 退出码：0 成功；1 一般/配置/数据库/输入错误；2 用法错误（clap）；3 认证失败；4 网络错误；5 协议/WBXML/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断
 - 全局选项：`--config PATH`、`--json`（错误写 stderr，不污染 stdout）、`-q/--quiet`（作用于 `sync`/`watch`）；`send --html` 表示正文按 text/html 发送（不是渲染选项）
 - 草稿命令固定操作草稿箱（Type=3，不使用 `-f`）：`TARGET` 默认草稿箱内顺序序号（1=最新），`--id` 走既有规则；查看草稿用 `list -f 草稿箱` / `show -f 草稿箱` / `read -f 草稿箱`。`draft new/edit` 不支持 `--bcc`（EAS Sync 不回传 Bcc，无法往返），`--bcc` 仅 `draft send` 本次生效；`draft new/edit` 的 `--body`/`--body-file` 可省略（可只存收件人或主题）；`draft edit` 成功后 ServerId 会变化（替换式 Add+Delete），输出含新/旧 `server_id` 与 `old_draft_deleted`。远端成功但本地写库失败时 `/json` 的 `id` 可为 `null`（human 显示 `(not saved locally)`），输出保留 `server_id` 等远端结果 + warning 且不重试远端变更；`draft delete --local` 可清理远端已删后的陈旧本地行
@@ -791,6 +816,143 @@ S/MIME（P8）
 - 导出写盘：默认目录逐级校验/用 `secure_fs::create_private_dir`（0700 / Windows 私密 DACL）创建；临时文件用 `secure_fs::write_private_file`（创建即 0600 / Windows 私密 DACL，不覆盖已有；Unix 写入/flush 失败须清理自己创建的临时文件），默认路径用**原子不覆盖发布原语**（已存在则重选 `-2`/`-3`，不能先检查再 rename），`-o` 用 `secure_fs::replace_file` 允许覆盖；失败清理本次临时文件且保留已有目标文件。复用 `Store::open` 既有打开/迁移流程（允许初始化/迁移 schema，不新增 schema 变更），导出过程不写任何业务数据（message/attachment/folder/sync_state 不变）
 - EML 导入（P13，**暂不实现**）：命令与语义见 §7.2，先由协议 spike 决定；P12 不提供 `import` / `send --eml`
 - 不打印任何密码
+
+---
+
+### 6.1 read 双模式与 `--open`（P15）
+
+**背景**：抽样确认公司邮件正文以 HTML 为主（§2）；纯文本 `body_text` 是降级视图（表格被摊平成一行一个 `|` 的竖排单元格，丢失行列关系；内嵌图片和样式全部丢失），既不适合人阅读也不适合 agent 理解。同时约 48.5% 的邮件是 S/MIME 加密的，现实现解密后只产出纯文本。P15 把读信输出拆成“给人看 / 给 agent 看 / 浏览器完整预览”三种明确模式：human 与 `--agent` 共享 HTML→AST 解析，`--open` 直接渲染净化后的原 HTML DOM；所有模式共享按模式的 HTML Fetch/内层 MIME 策略与文本净化。
+
+#### 6.1.1 HTML Fetch 策略与数据流（P15 新模式）
+
+- P15 三种新模式（默认 human、`--agent`、`--open`）**以 HTML 为目标载体**：
+  - 非 S/MIME 邮件：当 `body_html` 缺失/为空或 `html_state != full` 时，即使 `body_text` 非空也通过 ItemOperations Fetch `BodyPreference Type=2` 取 HTML 并缓存（现有 `ensure_read_body`/`fetch_for_read_mode` 在 `body_text` 非空时提前返回的行为需按模式调整）；Fetch 成功用 HTML 渲染；正文 Fetch 的认证/网络/协议错误沿用现有 `read` 行为转为 warning 并 exit 0（`service/read.rs` 将 Fetch 错误转 warning、`run_read` 正常返回 0），回退本地可用正文（优先缓存 HTML/`body_text`；S/MIME 按 §6.1.6 用内层）并在 `warnings`/输出末尾标注；凭据解析失败但存在本地正文/HTML/S/MIME 时同样降级 exit 0，仅当没有本地可用内容时沿现有认证错误码非零退出；确实没有 HTML 的纯文本邮件按纯文本路径渲染。
+  - S/MIME 路由按 **CMS 结构与所在 MIME 层级** 判定，`smime.p7s`/`smime.p7m` 只是容器名，不能作为 detached/opaque 判据：
+    - 顶层加密（`enveloped-data`）或顶层 opaque signedData（CMS 签名结构内含 eContent，`smime-type=signed-data`）：解密/验签后使用其权威内层 MIME（§6.1.6），**不回退**外层缓存的 `body_text`/`body_html`；内层有 HTML 用内层 HTML，只有纯文本用内层纯文本并标 warning；不对外层做 Type=2 Fetch。
+    - 顶层 detached 签名（无内嵌 eContent 的签名结构，如 `multipart/signed` 或外部正文 + 分离签名附件）：正文来自外层邮件，与普通非 S/MIME 邮件走相同的外层 HTML/纯文本 Fetch 与降级规则（`body_html` 缺失/为空或 `html_state != full` 时即使 `body_text` 非空也 Fetch Type=2），同时按 §8.1 用外层候选正文验签并展示验签状态；`verification_failed` 不影响展示正文，外层正文 Fetch 失败按上述 Fetch 降级处理。
+    - 解密/验签后得到的内层 MIME 中若含 `multipart/signed` 或 opaque signedData，均按权威内层递归处理，不回退外层，也不按顶层 detached 处理。
+  - `--fetch` 规则：非 S/MIME 与顶层 detached 签名强制重新 Fetch 外层 Type=2（detached 并重新验签）；顶层加密/opaque signedData 绝不发送外层 Type=2，且必须绕过本地 S/MIME 附件缓存（现有 `service/smime.rs` 本地 `local_path` 优先、`main.rs` 已有本地附件时不走网络的行为需在 `--fetch` 下调整），通过 ItemOperations 重取对应 `smime.p7m`/opaque `smime.p7s` 附件后重新解密/验签内层。重取或解密失败时：若旧附件解密结果可用则保留使用并给 warning，否则按 S/MIME 解密/验签失败展示错误/warning 并 exit 0；两种情况都**绝不回退外层缓存正文/HTML**。
+  - `--html` / `--json` / `--html --json` 保持既有 Fetch 行为完全不变；`--html --fetch` 仍同时刷新纯文本与 HTML。
+- 数据流：模式决定正文来源（外层 `body_html` 或 S/MIME 内层 HTML/文本）→ 取/解密（按需；缓存不把解密明文写库）→ 解析/净化 → 对应渲染器；`--open` 的渲染输入是净化后的原 HTML DOM，不是 `html_doc` 的 AST（见 §6.1.5）。
+- 需要离线测试覆盖：“`body_text` 非空但 `body_html` 缺失/不完整”“HTML-only”“截断后 Fetch 成功/失败回退”“S/MIME 加密/顶层 opaque signedData 权威正文不回退外层 HTML”“解密后内层 multipart/signed/opaque signedData 仍按权威内层”“顶层 detached 签名（含文件名 smime.p7s 的 detached）走外层 HTML 且 `--fetch` 重取外层并重验签”“加密/opaque `--fetch` 绕过本地附件缓存重取（本地旧 p7m、服务端新 p7m；附件 Fetch 失败但外层缓存存在时绝不回退外层）且不发送外层 Type=2”“`--fetch` 在三种新模式下的刷新”。
+
+#### 6.1.2 共享解析层（`html_doc.rs`，内部 AST）
+
+- 输入：已取到的 HTML 字符串（普通邮件 `body_html`；S/MIME 邮件为解密/验签后内层 MIME 的 HTML part；纯文本邮件走文本路径）；输出内部 `DocAst`/`DocBlock`（**非**对外 wire 名称），纯函数、可单测。`--agent` 只把其子集序列化为 `eas-blocks-v1`（§6.1.4）；`--open` 不使用该 AST 渲染正文（使用净化后的原 HTML DOM），仅复用它的 cid/元数据/降级文本能力。
+- 保留语义结构：段落、换行、有序/无序列表、引用层级、链接（文本 + URL）、强调（粗体/斜体/下划线/颜色摘要）、内嵌图片（`<img src="cid:...">` 与 `content_id` 对应、alt、文件名）、表格。
+- 忽略/剥离非语义噪声：`<style>`、`class`/编辑器属性、`<script>`、注释、隐藏 preheader；仅在需要颜色/强调摘要与表头判定时读取**行内**样式，不解析外部/内嵌样式表（避免 CSS class 剥离与表头判定自相矛盾）。
+- HTML 解析：使用 HTML5 DOM 解析器（`html5ever` 或等价，见 §3.2），UTF-8；不靠正则；缺失/畸形标签容错。
+- 表格：按 `<tr>/<td>/<th>` 构造网格；`rowspan`/`colspan` 展开为矩形网格（合并单元格内容重复填到覆盖到的格，并在 table block 的 `spans` 中保留源单元格 `{row,col,rowspan,colspan}` 以便追溯归属）；单元格内 `<br>`/`<p>` 归一为空格，空白归一。
+  - `spans` 坐标语义：`row`、`col` 均为 **0-based**，相对于最终输出的数据网格（`rows`，已剔除表头行），指向合并源单元格左上角；仅输出 `rowspan>1 || colspan>1` 且源单元格落在数据行内的 span；覆盖到的格重复填同一文本；表头行内的合并已展开到 `headers`，不列入 `spans`。span 超出表边界时按实际剩余行列截断；非法/0 的 span 按 1 处理；单个 span 值 > `MAX_SPAN` 时截断为 `MAX_SPAN` 并记录 warning。
+  - **健壮性上限**：`MAX_TABLE_ROWS=2000`、`MAX_TABLE_COLS=200`、`MAX_TABLE_CELLS=100_000`、`MAX_SPAN=200`；单元格数按展开后的矩形网格 `rows * cols` 计；超过任一行/列/单元格上限时不建大网格，整表降级为顺序文本 blocks 并记录 warning（不得内存膨胀）。
+  - 嵌套表格：`MAX_TABLE_NEST_DEPTH=3`（顶层表深度 0）；深度 ≤ 3 的嵌套表扁平化进外层单元格文本（按行拼接，行内单元格以空格连接，不生成嵌套 table block）；深度 > 3 或嵌套表自身超过上限时，该嵌套表按纯文本摊平进父单元格并记录 warning，外层表仍正常构建。
+- 表头判定（确定性优先级，仅用 DOM 结构与行内样式）：`<thead>` → 首行全部 `<th>` → 首行所有单元格全部为 `<b>/<strong>` 包裹或行内 `font-weight:bold`，或首行单元格具有统一的行内 `background-color` → 判为 `headers`。仅由 class/`<style>` 定义的表头样式不参与判定；未命中则 `headers=[]`，首行也保留在 `rows` 中。若 `<thead>` 含多行，先按上述网格展开，再对每列把自上而下的非空单元格文本按序去重（相邻/完全相同只保留一次）后用 `" / "` 连接为单行 `headers`；其余数据行进入 `rows`。测试需覆盖 class 样式表头（预期 `headers=[]`）、多行 `<thead>`、空单元格、合并单元格、大跨度超限与嵌套表格（含深度超限）。
+- 引用历史：识别常见引用容器/分隔（`-----原始邮件-----`、`blockquote`、Outlook/Coremail 引用块）并标记 `quoted: true`，便于 agent 区分新内容与旧上下文；无法可靠识别时保持原样不强行切分。
+- 解析失败/空 HTML：回退现有 `html_text::html_to_text`；纯文本邮件生成单个段落/`code` 块，不丢正文。
+- 文本归一：共享函数在进入渲染/序列化前清理文本中的 C0/C1 控制字符（仅保留 `\n`/`\t`），再由渲染器施加自己的 ANSI/JSON 转义。
+
+#### 6.1.3 默认 human：终端富文本视图（`render/text.rs`）
+
+- 输出顺序：邮件头（主题、From、To、Cc、时间、S/MIME 状态、附件摘要）→ 正文 → 附件/内嵌图片列表。
+- 正文按 AST 渲染：段落换行、列表缩进、标题/强调用 ANSI（粗体/斜体/下划线/颜色/反显）近似；遵循 `NO_COLOR`（禁用全部 ANSI，仅用 ASCII/Unicode 结构符号）。链接显示为 `文本 (URL)`。
+- **终端安全**：所有终端输出（主题、地址、正文、表格单元格、链接、附件名、warning）在施加渲染器自身 ANSI 之前，先经共享文本净化剥离 C0/C1 控制字符（保留正常换行/制表符）及 ESC/CSI/OSC 序列（复用/扩展现有 `sanitize_body_text` 思路）；`NO_COLOR` 只关闭自身样式，不能替代该净化；需有 OSC/CSI 注入测试。
+- 表格按终端宽度对齐渲染（`unicode-width` 计算 CJK 双宽字符），首行表头可加粗；终端宽度未知/非 TTY 时按 100 列估算（`terminal_size` 或平台 API）。若表格超过可用宽度：依次尝试压缩列宽/换行；仍超宽则降级为逐行卡片（`行 N: 列名=值; ...`）并提示可 `--open` 查看原版排版。
+- 内嵌图片显示占位 `[内嵌图片: 文件名]`（不取图、不联网）；普通附件列文件名与大小。
+- 引用历史以分隔线与缩进展示（可选暗色）；纯文本邮件按段落/等宽换行显示；S/MIME 在头部显示解密/验签状态与 warning，内层正文按上述规则渲染。
+- Fetch/降级按 §6.1.1；正文 Fetch 的认证/网络/协议错误沿用现有 `read` 行为转 warning 并 exit 0；凭据解析失败但存在本地正文/HTML/S/MIME 时降级 exit 0，否则沿现有认证错误码非零退出；S/MIME 解密/验签失败沿用现有行为：展示错误或 warning 并 exit 0（不当作正文失败）；正文缺失/截断输出末尾给 warning。
+
+#### 6.1.4 `--agent`：给 agent 的结构化 JSON（`render/agent.rs`）
+
+- 单独使用即输出 UTF-8 JSON（无需再给 `--json`；与 `--json`/`--html`/`--open` 互斥，用法错误退出 2）。输出稳定、确定排序、无 ANSI、无原始 HTML/CSS；错误仍走 stderr，stdout 不输出半截 JSON。字段新增遵守下方 `schema_version` 兼容规则。
+- Schema v1 示例（示例数据均为合成占位，非真实邮件）：
+
+```json
+{
+  "schema_version": 1,
+  "id": 101,
+  "folder": "Inbox",
+  "server_id": "1:EXAMPLE",
+  "subject": "示例主题",
+  "from": {"name": "发件人示例", "address": "sender@example.com"},
+  "to": [{"name": "收件人示例", "address": "recipient@example.com"}],
+  "cc": [],
+  "date": "2026-01-02T03:04:05Z",
+  "body": {
+    "format": "eas-blocks-v1",
+    "blocks": [
+      {"type": "paragraph", "text": "..."},
+      {"type": "list", "ordered": true, "items": ["item 1", "item 2"], "quoted": true},
+      {"type": "table", "headers": ["列 A", "列 B"], "rows": [["1", "2"], ["合并", "合并"]], "spans": [{"row": 1, "col": 0, "rowspan": 1, "colspan": 2}], "quoted": true},
+      {"type": "image", "name": "image-1.jpg", "content_id": "cid-example-1", "alt": ""}
+    ]
+  },
+  "links": [{"text": "示例链接", "url": "https://example.com/"}],
+  "attachments": [
+    {"id": 101, "name": "image-1.jpg", "size": 12345, "inline": true, "content_id": "cid-example-1", "source": "message", "index": null}
+  ],
+  "inline_images": [
+    {"id": 101, "name": "image-1.jpg", "size": 12345, "inline": true, "content_id": "cid-example-1", "source": "message", "index": null}
+  ],
+  "smime": {"kind": "encrypted", "status": "decrypted_and_verified", "backend": "security_cms", "signer": {"subject": "CN=example", "issuer": "CN=EXAMPLE-CA", "email": "sender@example.com"}, "warning": null, "error": null},
+  "warnings": [],
+  "truncated": false
+}
+```
+
+- `body.format` 固定为 `eas-blocks-v1`（§6.1.2 内部 `DocAst` 的对外子集）；`smime` 为**独立投影**（非直接复用旧 `SmimeResult`）：null 或 `{kind,status,backend,signer,error,warning}`，其中 `signer` 为 null 或 `{subject,issuer,email}`（与 `SmimeResult.signer` 的 `SignerInfo` 字段一致），错误/告警为 string 或 null，不包含 `body_text`（正文统一放 `body.blocks`）。`--json` 的 `smime` 仍保持旧 `SmimeResult` 原形（含 `body_text/warning/error` 等），互不影响。
+- 字段来源与兜底：
+  - `from` 从 `from_addr` 解析；`to`/`cc` 从 `to_addrs`/`cc_addrs` 逐项解析为 `{name,address}`（`name`/`address` 均为 string|null）。可解析时填解析结果；解析失败时 `name=null`、`address` 保留原始 trimmed 字符串；缺失时 `from={"name":null,"address":null}`、数组为空。
+  - `date` 由 `received_at` 规范化为 RFC 3339 UTC 字符串（如 `2026-01-02T03:04:05Z`）；缺失或非法时为 `null`。
+  - `folder` 为文件夹显示名（缺失回退 `folder_id` 字符串）；`id` 为本地 `message.id`；`server_id` 原样；`subject` 缺失用 `""`。
+  - `attachments`：邮件自身附件与 S/MIME 内层附件统一使用对象 `{id: int|null, name: string, size: int, inline: bool, content_id: string|null, source: "message"|"smime_inner", index: int|null}`（见 §6.1.6）。`source:"message"` 时 `id` 为本地附件 id、`index:null`；`source:"smime_inner"` 时 `id:null`、`index` 为内层 MIME 遍历顺序 0-based；`name` 缺失时用 `attachment-<增量序号>` 兜底。`inline_images` 使用同一结构，仅包含正文实际引用到的 `inline:true` 项，按正文出现顺序去重（内容相同只保留首次引用）。
+  - `schema_version` 兼容规则：当前 `schema_version:1`（`body.format:"eas-blocks-v1"`）。破坏性变更（删除/改名/改字段类型/改变字段语义/新增必填字段/改变排序语义）必须递增 `schema_version` 并同步把 `body.format` 升级为 `eas-blocks-vN`；仅新增可选字段或新增 block type 可在 v1 内追加，消费者必须忽略未知字段、跳过未知 block type（可在自身 warnings 提示）而不崩溃；已有字段含义不得改变。
+- Blocks 类型：`paragraph`（`text`）、`list`（`ordered`、`items`）、`table`（`headers` 可为空数组、`rows` 二维字符串数组、`spans` 为可选合并源列表，坐标语义见 §6.1.2）、`image`（内嵌图片引用，不内联 base64）、`code`（等宽文本可选）。所有 block 可带 `quoted: true` 表示引用历史；不嵌套引用块；所有文本经共享净化（§6.1.2）后再序列化。
+- 不输出原始 HTML、`<style>`、CSS 属性、编辑器 class；表格必须是真正的行列结构；`links` 去重保序；`warnings` 数组记录截断、HTML 缺失、Fetch 降级、内嵌图片未取到、验签失败等。
+- 内容截断（`body_state=partial` 且 Fetch 失败）时 `truncated: true` 并在 `warnings` 说明；不编造内容。S/MIME 解密只得到纯文本时生成 paragraph blocks，并在 `warnings` 标注无 HTML 原文。
+- `--json` 保留现有原始字段（`body_text`/`body_html`/`smime` 等）作为兼容接口；`--html --json` 继续走旧组合输出（§6 兼容矩阵），不破坏既有脚本/测试。
+
+#### 6.1.5 `--open`：完整可视化邮件预览（`render/preview.rs`）
+
+- 生成一个本地 HTML 阅读页并在系统浏览器打开，形态接近网页邮箱阅读页：
+  - **头信息栏（受信任外壳）**：主题、From、To、Cc、时间、S/MIME 状态（明文/签名/加密 + 验签结果）、附件列表（文件名、大小、内嵌/普通标记）、warnings；所有头栏动态文本必须做 HTML 转义；头栏由 CLI 生成、不经正文 allowlist。头栏本地文件链接边界：普通 DB 附件一律 fail-closed 不生成链接；唯一例外是 CLI 将三重校验通过的内层光栅附件写入当前预览目录固定安全名 `attachment-<n>.<ext>` 后生成的链接；绝不接受邮件提供的文件名、路径或 URL。
+  - **正文区**：**净化后的原 HTML DOM**（保留原排版/样式/表格/颜色；不是 `html_doc` 的 AST），纯文本邮件用严格转义的 `<pre>` 等宽显示，写入独立文件 `body.html`。
+  - **内嵌图片**：把正文引用的 `cid:` 内嵌附件取回（本地 `local_path` 优先，否则幂等 ItemOperations Fetch）。普通邮件的 DB `Attachment` 没有 MIME 字段，因此**仅依据文件头魔数**识别 PNG/JPEG/GIF/WebP，并用验证后的魔数决定 `data:image/(png|jpeg|gif|webp);base64,...` 内嵌 URI；S/MIME 内层 CID 图片还需魔数与 `InnerPart.mime` 一致。无法识别、SVG 或非光栅类型不内嵌，显示占位并记 warning；不写 `file:` 路径。仅 `--open` 实际取图/内嵌时适用上限：`MAX_INLINE_IMAGE_COUNT=100`（按正文中去重后的唯一 CID 数计，重复引用同一 CID 不重复计数且只内嵌一次）、`MAX_INLINE_IMAGE_BYTES=10 MiB`（单张解码后的原始图片字节）、`MAX_INLINE_IMAGE_TOTAL_BYTES=50 MiB`（去重后原始图片字节累计，不是 base64 编码后的 `body.html` 大小）。按正文首次出现顺序处理；附件元数据估算超限时不 Fetch/不内嵌；元数据缺失或被低估时允许先 Fetch，随后按实际字节拒绝内嵌；超限位置显示占位并在头栏/警告记 warning。
+  - **普通（非内嵌）附件与 S/MIME 内层附件**：普通（非内嵌）附件只列清单，不自动下载全部内容；给出 `eas-cli download --id <message_id> <attach-id>` 提示（带 `--id` 避免 seq 漂移）。当前 DB attachment 表与 `Attachment` 模型没有 MIME 字段（`parse_attachment` 也未解析 `ContentType`），且 P15 不新增 SQLite schema，因此普通（非内嵌）附件一律 fail-closed：即使本地已缓存也不生成头栏 `a href`，只保留原缓存路径、显示文件名/大小与下载提示，不复制为 `.bin`。S/MIME 内层附件有 `InnerPart.mime`：仅当 `InnerPart.mime`、规范化扩展名与文件头魔数三者一致且属于 `PREVIEW_OPENABLE_EXTS={png,jpg,jpeg,gif,webp}` 光栅类型时，写入 `attachment-<n>.<ext>` 并在头栏提供 `file://` 链接；否则写入 `attachment-<n>.bin` 且不生成 `a href`，只显示文件名/大小与所在预览目录（后续若为 schema 增加 `content_type`，才可按同样规则启用普通附件链接）。HTML/XHTML/SVG/XML/JS/宏文档/PDF 等主动内容类型一律不可点击；声明与内容不符的伪装文件同样不入白名单。离线测试覆盖普通（非内嵌）附件全部无 `a href` 且不产生 `.bin`，以及内层伪装 `.txt` 实为 HTML、扩展名/MIME/魔数不一致、PDF/SVG/JS/宏文档及主动内容附件均无 `a href` 且落盘 `.bin`；普通 CID 图片按魔数识别、内层 CID 魔数与 MIME 不一致时占位 warning。
+- **正文净化（allowlist，基于 DOM 解析器，不用 blocklist/正则）**：
+  - 仅允许安全标签白名单（结构/排版/表格/链接/图片/列表/引用/`style` 等）；剥离 `script`、`iframe`、`frame`、`object`、`embed`、`form`/输入控件、`base`、`meta`（含 http-equiv=refresh）、`link`、`svg`、`math`、`template`、`noscript` 等危险/外部加载标签及未知标签（可保留其安全文本）；
+  - 仅允许安全属性白名单（`style`、`href`、`src`、`alt`、`title`、`width`、`height`、`colspan`、`rowspan`、`dir`、`lang`、`class` 等，另允许 `img` 上的 `data-eas-remote-src`）；剥离所有 `on*` 事件、`srcdoc`、`srcset`、`formaction`、`ping`、`background` 及 `javascript:`/`vbscript:` 等危险 URL；原始 HTML 自带的 `data:` URL（含 `data:image/*`、`data:text/html`）在净化阶段一律剥离，不信任邮件直接提供的 data URI（仅保留 `cid:` 占位，随后由 CLI 对魔数校验通过且未超上限的 CID 图片写回 `data:image/...`；因此最终 `body.html` 中出现的 `data:image/*` 只能来自 CLI 重写）；`a href` 仅允许 `http`/`https`/`mailto` 并加 `rel="noopener noreferrer"`；`img src` 仅允许 CLI 重写生成的 `data:image/(png|jpeg|gif|webp)`（远程 https 图片经 `--allow-remote` 单独恢复），禁止任意 `file:` 路径（正文中不出现任何本地文件链接）；`data-eas-remote-src` 仅净化器可写入、仅允许出现在 `img` 上、值经 HTML 转义且永不加载/不参与 CSP 放行；
+  - CSS 净化：解析内联 `style` 与 `<style>` 文本，仅保留安全声明属性白名单（字体、颜色、背景色、文本、边框、间距、宽高、对齐、display/vertical-align 等），拒绝/丢弃 `@import`、`url()`（含 `image-set()`）、`expression()`/`behavior`、`javascript:` 及无法解析的声明；检查前先规范化 CSS 转义/注释，防绕过；解析失败丢弃该声明/样式块；
+  - **页面结构与 CSP**：预览目录包含 `index.html`（外壳）与 `body.html`（净化正文）。外壳用 `<iframe id="mail-body" sandbox="" src="body.html" title="邮件正文">` 隔离正文（`sandbox` 不带任何 `allow-*`：无脚本、无同源、无弹窗/顶层导航；正文内链接保留 `href` 但点击不会离开预览页，可由用户复制 URL）；外壳 `<meta http-equiv="Content-Security-Policy">` 为 `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src file:`（`frame-src file:` 只允许加载同预览目录的本地 `body.html`，外壳不加载任何远程资源）；`body.html` 自带 `<meta http-equiv="Content-Security-Policy">`：`default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src 'none'`（`frame-src 'none'` 阻止正文嵌套任何子 frame，净化器同时剥离 `iframe`/`frame`；`--allow-remote` 时仅 `body.html` 的 `img-src` 改为 `data: https:`）。外壳不加载邮件原始 HTML，正文无法读取外壳 DOM 或执行脚本；离线测试静态校验两份文件/CSP/iframe 属性，真实浏览器验收在 macOS Safari + Chrome、Windows Edge 中确认正文正常显示且嵌套 iframe/脚本被阻止。
+- **远程资源**：默认阻止远程图片/外部 CSS/字体（防跟踪像素与隐私泄露）：净化时把远程图片 URL 存为 `data-eas-remote-src` 占位、不写 `src`，头栏提示被阻止数量（`data-eas-remote-src` 仅净化器可写入、仅允许出现在 `img` 上、值经 HTML 转义且永不加载）；显式 `--open --allow-remote` 仅放行 **HTTPS** 远程图片（仍禁脚本、禁外部 CSS/字体/`file:`），同步把 `body.html` CSP 调整为 `img-src data: https:`。`--allow-remote` 仅与 `--open` 同用。
+- **预览文件管理**：
+  - 根路径 `<数据目录>/preview/<account_hash>/`；最终目录 `<message_id>-<server_id_hash>/`；构建临时目录 `.tmp-<message_id>-<server_id_hash>-<pid>-<nonce>/`；替换备份 `.old-<message_id>-<server_id_hash>-<nonce>/`；锁文件 `<数据目录>/preview/<account_hash>/.locks/<message_id>-<server_id_hash>.lock`（持久零字节文件，Unix 0600 / Windows 受保护 DACL；启动清理不删除锁文件，避免 unlink/recreate 竞态；`account_hash`/`server_id_hash` 为稳定哈希，避免跨账号/ID 复用冲突）。最终目录含 marker `.eas-cli-preview.json`（`version`、`tool:"eas-cli-preview"`、`account_hash`、`folder_id`、`message_id`、`server_id`、`server_id_hash`、`created_at`）、`index.html`、`body.html` 与 S/MIME 内层附件安全文件（`attachment-<n>.<ext>`，仅校验通过的光栅类型用扩展名，其他 `.bin`）；marker 最后写入并在替换前校验字段与目录名一致。
+  - Unix 0700 目录 / 0600 文件；Windows 用 `secure_fs` 受保护 DACL 并拒绝 symlink/junction/reparse point；持锁后在同级临时目录构建；**替换协议**：若最终目录存在，先 rename 为 `.old-*` → rename 临时目录为最终目录 → 删除 `.old-*`；若第二次 rename 失败则把 `.old-*` 还原为最终目录、删除临时目录并保留旧预览；若还原也失败，留待下次启动按 `.old-*` 规则恢复。备份 `.old-*` 恢复前必须校验其 marker 的 `tool/account_hash/message_id/server_id_hash` 与 `.old` 目录名及父 `account_hash` 一致；marker 无效/不匹配的 `.old-*` 不恢复也不删除。
+  - **锁与崩溃恢复**：使用 OS 级排他文件锁（Rust std `File::try_lock`，Unix flock / Windows LockFileEx；无需新增 crate），进程崩溃或退出时由内核自动释放，不存在陈旧锁或基于删除/owner token 的 TOCTOU 竞态。获取：open/create 锁文件后 `try_lock`；失败时每 100ms 轮询最多 `PREVIEW_LOCK_TIMEOUT_SECS=30`，超时报错（exit 1）且不破坏已有最终目录。建临时目录、替换、回滚及启动清理的条目操作都必须在持有对应 key 排他锁时进行；启动清理对候选 `.tmp`/`.old`/超期最终目录先 `try_lock`，拿不到（有活动进程）跳过；拿到后在锁内重新校验条目存在与名称格式再操作。`--open` 启动清理只作用于 `<数据目录>/preview/<account_hash>/` 下本工具命名格式的条目：取得对应 key 排他锁后，在锁内复核并删除 `.tmp-*`；`.old-*` 在最终目录缺失且 marker 校验一致时恢复为最终目录，最终已存在且 marker 校验一致则在锁内删除；无法占锁或 marker 无效的条目跳过。
+  - 保留期固定常量 `PREVIEW_RETENTION_DAYS=7`；同封重开替换旧目录；启动清理仅删除持锁且 marker 校验通过（工具标识、account_hash、message_id/server_id_hash 与目录名一致）且 `created_at` 超过保留期的最终目录，marker 无效/不匹配的目录不碰；不碰其它目录/文件；不把解密明文/预览内容写回 SQLite。
+- **浏览器启动与输出**：macOS `open <file>`；Windows `ShellExecuteW`（`windows-sys` 增补 `Win32_UI_Shell`）；Linux 尝试 `xdg-open`（best-effort、不在 P15 验收范围）。启动失败仍输出 `preview: <index.html 的绝对路径>` + warning，退出码 0；启动成功输出 `opened: <index.html 的绝对路径>`。为脚本提供 `--open --print-path`：生成预览但不启动浏览器，stdout 仅输出一行 `index.html` 的绝对路径（无其它装饰，便于稳定解析）；测试通过可注入 launcher 断言路径/内容，不实际拉起浏览器。
+- **降级与退出码**：无 HTML 的纯文本邮件生成 `<pre>` 页面；S/MIME 解密/验签失败沿用现有 `read` 行为（展示错误/warning 且 exit 0，不崩溃）；单个内嵌图片取回失败在该位置占位并在头栏 warning，页面仍生成（exit 0）；正文 Fetch 的认证/网络/协议错误沿用现有 `read` 行为转 warning 并 exit 0（页面按可用本地正文生成，见 §6.1.1）；凭据解析失败但存在本地正文/HTML/S/MIME 时降级 exit 0，否则沿现有认证错误码非零退出。
+- `--html` 保持现有语义（输出头 + 原始 HTML 内容/片段），不是完整可浏览文档；`--html --json` 保持旧 JSON 兼容；需要“像邮箱一样看效果”统一用 `--open`。
+
+#### 6.1.6 S/MIME 内层 MIME 解析（前置扩展，`smime.rs`）
+
+- **数据模型**：解密（enveloped-data）与验签（signed-data / 内层 signed）成功后返回内层结构 `InnerMime { html: Option<String>, text: Option<String>, inline_parts: Vec<InnerPart>, attachments: Vec<InnerPart>, warnings: Vec<String> }`；`InnerPart { content_id: Option<String>, filename: Option<String>, mime: String, size: usize, data: Vec<u8> }`（`InnerPart.data` 始终在内存持有，随命令结束释放；总量受下方 `MAX_MIME_TOTAL_BYTES=64 MiB` 限制；不落临时文件）。`SmimeResult` 内部扩展该结构；对外 `--json` 旧字段（`kind/status/backend/signer/body_text/warning/error`）保持不变，不把 `InnerPart.data` 序列化进 JSON。
+- **正文选择规则**：
+  - 以解密/验签后的内层 MIME 为权威来源，沿用 §8.1 不回退外层缓存正文/HTML 的规则；
+  - MIME 树递归遍历（复用现有 `MAX_MIME_DEPTH=16`，新增 `MAX_MIME_PARTS=1000` 与 `MAX_MIME_TOTAL_BYTES=64 MiB`；超限时停止继续收集、保留已得结果并写 `InnerMime.warnings`，不无限累积内存）：
+    - 叶子：`text/html` → `html`（首个非空）；`text/plain` → `text`（首个非空）；`image/*` 或带 `Content-ID` 的叶子、以及 `Content-Disposition: inline` 的叶子 → `inline_parts`；其余叶子 → `attachments`；`filename` 缺失时留 `None`。
+    - `multipart/alternative`：递归处理全部子 part；`html` 取首个非空 HTML（通常来自 related 分支），`text` 取首个非空纯文本；`inline_parts`/`attachments` 合并各分支并按 `(content_id, size, filename)` 去重；旧 `body_text` 继续保持现有 plain 优先逻辑。
+    - `multipart/related`：根 part 为 `start` 参数指定的 Content-ID（去尖括号/空白、ASCII 大小写不敏感）否则第一个子 part；递归根 part 得到正文；其余带 `Content-ID` 的 part 归 `inline_parts`；无 `Content-ID` 的 part（无论 disposition，非 CID 资源）归 `attachments`。
+    - `multipart/mixed`：按顺序找第一个能产生正文（HTML 或文本）的子 part 作为正文容器递归；其余子 part 按叶子规则归类（inline 图 → `inline_parts`，其余 → `attachments`）；正文容器之后出现的第二份 HTML/文本按附件处理并记 warning。
+    - `multipart/signed`：沿用验签后对签名的内层 MIME 递归；内层 opaque signedData（`application/pkcs7-mime; smime-type=signed-data`）解出 eContent 后递归；`enveloped-data` 解密后递归；位于解密/验签后内层 MIME 时均视为权威内层正文，不回退外层，也不按顶层 detached 处理。
+    - 嵌套 `alternative(plain, related(html, cid))` 由上述递归覆盖：HTML 与 CID 图片来自 related 分支、纯文本来自 plain 分支、CID 图片进入 `inline_parts`。
+  - 只有纯文本时 `html=None`，human/agent/open 走纯文本路径并标注无 HTML 原文；只有 HTML 时 `text=None`；
+  - CID 匹配：`Content-ID` 与 `cid:` 引用均去掉尖括号与首尾空白后精确匹配；未命中时做一次 ASCII 大小写不敏感匹配；仍未命中则显示占位 + warning。文件名先做安全清理，预览落盘使用内部安全名（§6.1.5）。
+- **内层附件与输出**：
+  - `read --agent` 把它们列入 `attachments`（`source:"smime_inner", id:null, index:<0-based>`，字段见 §6.1.4）与 `inline_images`（正文引用到的）；不新增数据库行、不分配 DB attachment id；
+  - `read --open` 把内层附件（含普通附件与内嵌图片）写入预览目录的内部安全文件名并在头栏列出；仅校验通过的光栅类型（`InnerPart.mime`+扩展名+魔数一致）提供可点击链接，其余只显示文件名/大小/目录位置（不生成 `a href`，详见 §6.1.5）；`download` 子命令本阶段不扩展寻址内层附件（它们不在 DB，文档说明可通过 `--open` 预览目录获取）；
+  - 既有 `--html` / `--json` 行为保持兼容：`--html` 对加密邮件继续沿用现有“跳过外层 body fetch + S/MIME 提示/不输出外层 HTML”的语义（不因 P15 改成解密 HTML），`--json` 的 `smime` 结构不变；P15 新模式（默认 human/`--agent`/`--open`）使用 `InnerMime`。
+- **生命周期与安全**：`InnerPart.data`/`InnerMime` 仅在内存存活于命令执行期间，结束即释放，不落临时文件；不把解密明文写回 SQLite/日志；预览页只写入用户显式 `--open` 的预览目录并按 §6.1.5 生命周期清理；错误信息仍脱敏。
+- **测试**：合成样本覆盖加密含 HTML+CID 图片+普通附件、纯文本加密、signed inner、验签失败但正文可读、`alternative(plain, related(html, cid))` 嵌套树、related 无 CID 附件、mixed 多正文、part/字节上限、CID 大小写/未命中、`--json`/`--html` 旧兼容、`--agent`/`--open` 新路径。
 
 ---
 
@@ -902,14 +1064,15 @@ S/MIME（P8）
 
 ### 8.1 收信：检测与解密 / 验签
 
-- **检测**：Sync 到的附件里有 `smime.p7m`（enveloped-data，加密）或 `smime.p7s`（签名的 detached signature），且 `Body.EstimatedDataSize=0` → 记 `smime='encrypted'/'signed'`
+- **检测**：Sync 到的附件里有 `smime.p7m`（通常为 enveloped-data 加密）或 `smime.p7s`（签名附件；CMS 结构可能为 opaque signedData（内含 eContent）或 detached 签名，**文件名不决定分类**），且 `Body.EstimatedDataSize=0` → 记 `smime='encrypted'/'signed'`
 - **解密路径**：macOS 自带 `security cms -D -i <file>` 可对 PKCS7 做解密/验签（自动使用登录钥匙串里的 S/MIME 身份，可能弹一次钥匙串访问授权）
   - 实现先用子进程调 `security cms -D -i`（零新依赖），解析输出 MIME，再把解出的正文覆盖显示
   - 如需更可控，再换 `Security.framework`（`objc2-security` / `security-framework` CMSDecoder）
-- **验证样例**：spike 里 `sync_items` 的 `1:1:1tbiEXAMPLEID`（Subject 业务创新部…）附件 `smime.p7m`（FileReference `1:1tbiEXAMPLEID:1`，39498 bytes）
+- **验证样例**：spike 里 `sync_items` 的 `1:1:1tbiEXAMPLEID`（Subject `<redacted-subject>`）附件 `smime.p7m`（FileReference `1:1tbiEXAMPLEID:1`，39498 bytes）
 - **钥匙串**：`security find-identity -v -p smime` 已有 2 个有效身份
-- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/backend/signer/body_text/warning/error`）。签名附件优先识别 opaque attached `signed-data`（`smime.p7s` 内嵌 eContent，支持 BER 不定长 ContentInfo）：即使服务器同时提供了外部 `Body` 文本，也以内嵌 eContent 为准验签并提取正文；内嵌正文为空或仅附件时不回退展示外层缓存正文/`read --html` 缓存 HTML；仅当附件是 detached 签名时才用外部候选正文验签，缺少原始签名 MIME 实体时通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。解密成功后的内层载荷（普通 MIME、multipart/signed 或内层 opaque signedData，即使正文为空/仅附件）同样作为权威正文来源，不回退外层缓存正文/HTML。
+- **P8a 实现**（已完成）：`src/smime.rs` 负责检测、DER/MIME 嗅探、MIME 解码、`CommandRunner` 子进程封装（超时/错误脱敏）、openssl pfx 与 `security cms` 后端；`src/service/smime.rs` 负责附件取字节（本地 `local_path` 优先，否则 ItemOperations 幂等 Fetch）、0700/0600 临时文件清理，且**不把解密明文写回 DB**；`read` 自动解密展示，`smime show <id>` 聚焦输出；`--json` 的 `smime` 字段为结构化结果（`kind/status/backend/signer/body_text/warning/error`）。签名附件优先识别 opaque attached `signed-data`（`smime.p7s` 内嵌 eContent，支持 BER 不定长 ContentInfo）：即使服务器同时提供了外部 `Body` 文本，也以内嵌 eContent 为准验签并提取正文；内嵌正文为空或仅附件时不回退展示外层缓存正文/`read --html` 缓存 HTML；仅当附件是 detached 签名时才用外部候选正文验签，缺少原始签名 MIME 实体时通常得到 `verification_failed`，但会展示正文与签名者证书摘要（不冒充 valid）。解密成功后的内层载荷（普通 MIME、multipart/signed 或内层 opaque signedData，即使正文为空/仅附件）同样作为权威正文来源，不回退外层缓存正文/HTML。P15 新模式路由矩阵见 §6.1.1：按 CMS 结构与所在 MIME 层级分类（顶层 opaque signedData 与解密后内层 signed 均用权威内层且不取外层 Type=2；仅无 eContent 的顶层 detached 用外层正文并展示验签结果）；`smime.p7s` 只是容器名，不能作为 detached 判据。
 - **真实钥匙串联调（2026-12-22 已完成）**：正常 HOME 且用户授权钥匙串时，`security cms -D` 成功解密真实 `smime.p7m`；`read`/`smime show` 对抽查的 7 封真实加密邮件均 exit 0，内层 signedData 得到 `decrypted_and_verified` 并提取签名者摘要；普通加密 MIME 得到 `decrypted`。最大件（13.5MB）约 17.9s 完成。联调中发现并修复无 `ca_file` 时 warning 重复拼接问题（`InspectedPayload.warning` 只保留 payload 解析级 warning，验签 warning 仅由 `verify.warning` 持有，`9d686e5`）。
+- **P15 扩展（设计，待实现）**：解密/验签结果新增内层 MIME 结构 `InnerMime`（HTML part、内嵌 CID 附件、普通附件及字节），供 `read` 双模式与 `--open` 使用（模型/选择规则/生命周期详见 §6.1.6）；当前实现仅保留纯文本 `body_text`，是加密邮件无法按原排版展示的缺口。不回退外层缓存正文/HTML 的既有规则不变；不把解密明文写回 DB；`--json`/`--html` 旧行为与字段保持兼容。
 
 ### 8.2 发信：签名 + 加密 —— 收件人公钥从哪来
 
@@ -966,7 +1129,7 @@ Response.To / Response.Status
 6. Bcc：作为 CMS recipient 参与加密；EAS raw SendMail 无信封参数，因此外层提交给服务器的 MIME 仍需带 `Bcc` 头供服务器路由（服务器投递时按常规剥离）；CLI 输出不展示 Bcc 地址
 7. 只签名不加密时：实现使用 opaque attached `application/pkcs7-mime; smime-type=signed-data`（`smime.p7s`，内嵌 eContent；亦兼容 `multipart/signed` detached 验签）
 
-实测结果（2026-12-22，`~/scratch/2026-12-21-eas-spike/spike7b.py`）：
+实测结果（2026-12-22，`<local-spike-dir>/spike7b.py`）：
 - 发给 `alice@example.com` + `bob@example.com`，两位收件人证书均从 GAL 拿到（后者为 2026-11-28~2031-11-27 新证书，OU 示例公司）
 - SendMail → HTTP 200 空响应；Inbox 3 个月窗口同步翻到该信（serverId `1:1:1tbiEXAMPLEID`），表现为 `smime.p7m` 附件（EstimatedDataSize 5049B）、`Body.EstimatedDataSize=0`（与线上收到的加密邮件一致）
 - `ItemOperations` 按 FileReference 取回附件 = 发送的 `msg.p7m` 逐字节相同；用自备私钥 `openssl cms -decrypt` → 解出的 signedData 与签名产物逐字节相同
@@ -1026,7 +1189,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | `security cms -S` / `openssl cms -encrypt` 组合的互操作性（算法、编码） | 对方客户端解不开 | 已实测（2026-12-22）：真实公司 pfx 经 eas-cli `send --sign --encrypt` 自发自收，回取附件经钥匙串解密+内层验签得 `decrypted_and_verified`，临时 `ca_file` 验证 EXAMPLE-CA 链通过；Apple Mail/对方客户端实际打开未单独执行 |
 | EAS 12.0 是 2007 年代协议，某些服务器行为不标准（例如 `MoreAvailable`、空响应） | 兼容性 | spike 抓包作回归夹具；改动前后跑 decode 测试 |
 | 文件夹 server_id 可能变化（如服务器重建） | 本地 folder 映射错 | `sync --folders` 刷新；按 name 可查 |
-| Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | **已真机验证（2026-12-22）**：4090-1win 交互式桌面会话验证原生 AES-128-CBC 加密、attached/detached 验签、`ca_file` 链校验与错误路径，以及真实联网 `sign`/`encrypt`/`sign+encrypt` 自发自收全链路；失败可回退 `pfx_path` + openssl |
+| Windows 原生证书库 CMS（CryptoAPI）行为与 macOS `security cms`/openssl 差异（编码、算法、证书链） | 解密/验签失败或互操作问题 | **已真机验证（2026-12-22）**：`<windows-test-host>` 交互式桌面会话验证原生 AES-128-CBC 加密、attached/detached 验签、`ca_file` 链校验与错误路径，以及真实联网 `sign`/`encrypt`/`sign+encrypt` 自发自收全链路；失败可回退 `pfx_path` + openssl |
 | Windows 证书库多身份 / 无身份 / 智能卡 PIN 弹窗 / 非交互会话 | 选错身份、挂起或无法访问私钥 | 按邮箱 + 有效期选最新；`[smime] cert_thumbprint` 消歧；文档说明交互式桌面会话要求与智能卡/PIN 提示 |
 | Windows 无 `openssl`（pfx 路径与部分验证依赖） | 工具链不完整 | 原生证书库作为默认后端，收信解密/验签与原生签名不依赖 openssl；pfx 路径与收件人证书元数据解析（`openssl x509`）仍需 openssl，错误提示安装 |
 | 草稿 Sync 行为（**P11a 已验证 2026-12-23**） | 草稿创建/编辑失败或字段丢失 | **已实测并定稿**：Add 必须 `Body.Type=4` 完整 MIME（附件/HTML 支持）；`Sync Change` 内容 no-op → 编辑用 Add+Delete 替换式；Drafts `FilterType=0`；详见 §4.3「草稿（P11）」与 `docs/eas-notes.md` P11a |
@@ -1043,11 +1206,18 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | EML 导出大邮件（50MB 附件未测） | 内存/超时/响应截断 | WBXML 响应整体进内存且无流式；实现必须整体校验 `Truncated`/`EstimatedDataSize` 与实际字节数后再写盘，失败不落半成品；大邮件真实验收按需另做并记录耗时/内存，必要时后续再评估上限提示 |
 | EML 导出依赖服务器存储的 MIME | 与发件人原始字节可能有服务器侧差异 | 导出的是服务器存储的原始 RFC822 MIME；签名样本 CMS 验签成功只说明受保护 MIME 实体完整（不证明外层头与服务器存储版本外的一切）；不承诺修复服务器侧已有改写；文档注明「服务器存储版本」 |
 | EML 导入服务器行为未测（P13） | From 伪造/被改写、Bcc 泄露、签名/加密语义、超大附件拒收 | P13 先做 13a spike（合成 `.eml`、自发自收、清理）再决定；用 P12 Fetch 比对导入前后原始 MIME；Bcc 用可区分地址验证（否则标未验证）；默认原样透传、不静默改签名实体/加密正文；未验证前不提供导入命令 |
+| 读信格式展示（P15）：HTML 为主、纯文本降级失真（§2 抽样） | 人和 agent 都读不懂表格/排版 | 共享 HTML→AST 解析（`html_doc.rs`），human 终端富文本、`--agent` 结构化 blocks/表格 JSON、`--open` 浏览器完整预览；旧 `--html`/`--json` 保留兼容 |
+| S/MIME 加密邮件解密只产出纯文本 | 约半数邮件无法按 HTML 原貌展示，表格/内嵌图丢失 | P15 前置扩展 §6.1.6：解密/验签保留 `InnerMime`（HTML + CID 附件 + 普通附件），human/agent/--open 共用；仅纯文本时标注降级；不回退外层正文；`--json`/`--html` 旧行为不变 |
+| `--agent`/`--open` 表格与合并单元格还原不准确 | 行列错位或表头误判 | DOM 解析 + `rowspan`/`colspan` 展开及上限（行/列/单元格/span）与 `spans` 归属；表头仅用 DOM/行内样式判定并保留 `headers=[]` 分支；嵌套表扁平化；复杂表降级 + warning |
+| `--open` 本地 HTML 预览的脚本/远程资源/CSS 污染 | 隐私泄露、本地文件暴露或头信息栏被样式破坏 | DOM allowlist 净化（剥 svg/math/base/meta/link/事件/危险 URL）+ CSS 声明白名单；默认阻止远程资源并占位，`--allow-remote` 仅放行 HTTPS 图片；严格 CSP + sandbox iframe；头栏 HTML 转义；仅清理带有效 marker 的预览目录 |
+| `--open` 内嵌图片/附件 Fetch 失败或大附件拖慢 | 页面缺图/等待超时 | 仅 Fetch 正文引用的内嵌图片（本地优先、幂等 Fetch）；失败显示占位 + warning；普通附件只列清单和 `download --id` 提示；浏览器启动失败仍输出 `index.html` 绝对路径 exit 0；`--print-path` 输出 `index.html` 绝对路径 |
+| `read` 默认 human 输出变更破坏旧文本解析脚本 | 依赖旧格式的脚本解析失败 | `--json` 保持旧原始字段；**`--html --json` 保持旧语义**；`--agent` 作为新语义接口；CHANGELOG/README/skill 明确说明并保留 `--html` |
+| P15 新依赖（HTML DOM/CSS/宽度）离线构建与 Windows launcher | `--offline --locked` 构建失败或浏览器打不开 | §3.2 明确选型；协调者联网预热 cargo cache/vendor 并锁定 `Cargo.lock`；Windows 增补 `Win32_UI_Shell`；Linux best-effort 不在验收范围 |
 
 ## 11. 参考资料
 
 - MS-ASWBXML（WBXML 编码/token 表）：`https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-aswbxml/`
 - MS-ASCMD（EAS 命令）、MS-ASHTTP（HTTP 头/认证）、MS-ASAIRS（AirSyncBase）、MS-ASEMAIL
-- 参考实现：`pyactivesync`（PyPI 0.17.0，含完整 WBXML token 表与 16.1 客户端实现；已下载于 `~/scratch/2026-12-21-eas-spike/ref/`）
-- spike 脚本与样本：`~/scratch/2026-12-21-eas-spike/{spike.py,spike2.py,spike3.py,spike4.py,spike5.py,responses/}`
-- EML 原始 MIME 探针（P12a，仅本地 scratch，含真实邮件样本不入库）：`~/scratch/2026-12-23-eml-probe/`
+- 参考实现：`pyactivesync`（PyPI 0.17.0，含完整 WBXML token 表与 16.1 客户端实现；已下载于 `<local-spike-dir>/ref/`）
+- spike 脚本与样本：`<local-spike-dir>/{spike.py,spike2.py,spike3.py,spike4.py,spike5.py,responses/}`
+- EML 原始 MIME 探针（P12a，仅本地 scratch，含真实邮件样本不入库）：`<local-eml-probe-dir>/`
