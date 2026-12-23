@@ -344,6 +344,26 @@ fn handle_signed(
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
 ) -> Result<SmimeOutcome> {
+    handle_signed_with_limit(
+        store,
+        expected,
+        transport,
+        message,
+        config,
+        runner,
+        smime::MAX_MIME_TOTAL_BYTES,
+    )
+}
+
+fn handle_signed_with_limit(
+    store: &Store,
+    expected: &MessageIdentity,
+    transport: &dyn CommandTransport,
+    message: &StoredMessage,
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+    max_payload_bytes: usize,
+) -> Result<SmimeOutcome> {
     let Some(attachment) = smime::find_smime_attachment(message, SmimeKind::Signed) else {
         return Ok(missing_attachment_outcome(
             SmimeKind::Signed,
@@ -377,8 +397,8 @@ fn handle_signed(
     let mut body_authoritative = false;
     let mut inner: Option<InnerMime> = None;
     let mut parse_warning: Option<String> = None;
-    let verify = match smime::top_level_opaque_signed_data_der(&bytes) {
-        Some(der) => {
+    let verify = match smime::classify_top_level_pkcs7_payload(&bytes, max_payload_bytes) {
+        smime::Pkcs7PayloadKind::Opaque(der) => {
             // opaque signedData 一旦识别成功，正文只来自 eContent；即使内容为空/仅附件，
             // 也不能回退到缓存的外部正文或 HTML（与文件名无关，只看 CMS 结构）。
             body_authoritative = true;
@@ -386,9 +406,9 @@ fn handle_signed(
             let opaque = smime::verify_opaque_signed_data(&der, config, runner);
             inner = Some(InnerMime::default());
             if let Some(content) = &opaque.content {
-                match smime::parse_inner_mime_content(content, config, runner) {
-                    Ok(parsed) => {
-                        body_text = smime::inner_body_text(&parsed);
+                match smime::parse_inner_mime_content_with_body_text(content, config, runner) {
+                    Ok((parsed, derived_body)) => {
+                        body_text = derived_body;
                         inner = Some(parsed);
                     }
                     Err(message) => {
@@ -399,7 +419,29 @@ fn handle_signed(
             }
             opaque.outcome
         }
-        None => smime::verify_detached_p7s_candidates(&bytes, &candidates, config, runner),
+        smime::Pkcs7PayloadKind::Detached => {
+            smime::verify_detached_p7s_candidates(&bytes, &candidates, config, runner)
+        }
+        smime::Pkcs7PayloadKind::Oversized => {
+            // 超限时绝不回退 detached 验签或外层缓存正文。
+            body_authoritative = true;
+            body_text = None;
+            inner = Some(InnerMime::default());
+            smime::VerifyOutcome::error(
+                SmimeVerifyStatus::Unverified,
+                format!("S/MIME signed payload exceeds size limit ({max_payload_bytes} bytes)"),
+            )
+        }
+        smime::Pkcs7PayloadKind::Enveloped => {
+            // 签名附件里实际是 enveloped-data：不能当 detached 验签，也不能展示外部缓存正文。
+            body_authoritative = true;
+            body_text = None;
+            inner = Some(InnerMime::default());
+            smime::VerifyOutcome::error(
+                SmimeVerifyStatus::Unverified,
+                "S/MIME signed attachment contains enveloped-data, not signed-data".to_string(),
+            )
+        }
     };
     let status = match verify.status {
         SmimeVerifyStatus::Valid => SmimeStatus::Verified,
@@ -2201,5 +2243,73 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
             inner.html.as_deref().map(str::trim),
             Some("<p>Authoritative OID</p>")
         );
+    }
+
+    #[test]
+    fn signed_attachment_over_budget_is_authoritative_and_makes_zero_verify_calls() {
+        let opaque_content = b"Content-Type: text/plain\r\n\r\nMust not extract\r\n";
+        let der = opaque_signed_p7s(opaque_content);
+        let wrapped = {
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&der);
+            format!(
+                "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
+            )
+            .into_bytes()
+        };
+        let cases: [(&str, Vec<u8>); 2] = [("raw-der", der), ("mime-wrapped", wrapped)];
+        for (name, payload) in cases {
+            let (db, store, folder_id) = setup(&format!("signed_over_budget_{name}"));
+            let p7s_path = db.dir.join("smime.p7s");
+            fs::write(&p7s_path, &payload).unwrap();
+            let id = insert_message(
+                &store,
+                folder_id,
+                "1:signed-over-budget",
+                Some("stale outer body"),
+                Some("signed"),
+                vec![attachment(
+                    "smime.p7s",
+                    "ref-p7s",
+                    Some(payload.len() as u32),
+                )],
+            );
+            mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
+            let message = store.get_message(id).unwrap().unwrap();
+            let runner = MockRunner::new(|_program, _args| {
+                Err(Error::Protocol(
+                    "verify/decrypt must not run for over-budget payload".to_string(),
+                ))
+            });
+            let transport = MockTransport::new(vec![]);
+            let outcome = handle_signed_with_limit(
+                &store,
+                &identity_for_message(&store, id),
+                &transport,
+                &message,
+                &openssl_verify_config(),
+                &runner,
+                8,
+            )
+            .expect("handle over-budget signed attachment");
+            assert!(
+                runner.calls().is_empty(),
+                "case={name} calls={:?}",
+                runner.calls()
+            );
+            assert!(transport.requests().is_empty(), "case={name}");
+            assert!(!outcome.fetched, "case={name}");
+            assert_eq!(
+                outcome.result.status,
+                SmimeStatus::Unverified,
+                "case={name}"
+            );
+            assert!(outcome.result.body_authoritative, "case={name}");
+            assert!(outcome.result.body_text.is_none(), "case={name}");
+            assert!(outcome.result.inner.is_some(), "case={name}");
+            let error = outcome.result.error.expect("error");
+            assert!(error.contains("size limit"), "case={name} error={error}");
+        }
     }
 }

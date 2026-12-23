@@ -38,6 +38,8 @@ pub const MAX_MIME_DEPTH: usize = 16;
 pub const MAX_MIME_PARTS: usize = 1000;
 /// 内层 MIME 收集的内容总字节上限（P15a，64 MiB）。
 pub const MAX_MIME_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// 单个签名 part 的 MIME 头大小上限（瞬态头不占用内容预算，但避免无界分配）。
+const MAX_SIGNATURE_HEADER_BYTES: usize = 64 * 1024;
 const DIAGNOSTIC_MAX_CHARS: usize = 400;
 
 /// 发信安全模式（`send --sign/--encrypt` 与 `[smime] default_mode`）。
@@ -698,6 +700,11 @@ pub fn decrypt_p7m_bytes_with_password(
             "S/MIME encrypted payload is empty".to_string(),
         ));
     }
+    if p7m_der.len() > MAX_MIME_TOTAL_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "S/MIME encrypted payload exceeds size limit ({MAX_MIME_TOTAL_BYTES} bytes)"
+        )));
+    }
     match &config.pfx_path {
         Some(pfx_path) => {
             let password = password.ok_or_else(|| {
@@ -1251,6 +1258,8 @@ fn cms_content_info_kind(bytes: &[u8]) -> Option<CmsContentKind> {
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn is_der_enveloped_data(bytes: &[u8]) -> bool {
     matches!(
         cms_content_info_kind(bytes),
@@ -1338,6 +1347,7 @@ fn ber_tlv(bytes: &[u8], offset: usize, depth: usize) -> Option<BerTlv<'_>> {
 ///
 /// 仅看首字节 `0x30` 会把以 ASCII `'0'` 开头的纯文本误判为 DER；
 /// 这里校验顶层 SEQUENCE 的长度、signedData OID 以及 `[0]` EXPLICIT 内容。
+#[cfg(test)]
 fn is_der_signed_data(bytes: &[u8]) -> bool {
     matches!(
         cms_content_info_kind(bytes),
@@ -1411,75 +1421,186 @@ fn signed_data_has_embedded_content(der: &[u8]) -> bool {
     }
 }
 
-/// 若 `bytes` 是内嵌内容的 opaque signedData，返回规范化后的 DER；detached/畸形返回 `None`。
+/// DER/Base64 规范化失败原因；`Oversized` 必须与普通畸形区分，
+/// 避免调用方把它当作“非 opaque”回退 detached 验签或外层正文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DerNormalizeError {
+    Oversized,
+    Invalid(String),
+}
+
+/// 顶层/裸 DER PKCS#7 载荷的四类尺寸受检分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Pkcs7PayloadKind {
+    Detached,
+    Opaque(Vec<u8>),
+    Enveloped,
+    Oversized,
+}
+
+/// 已解密/内嵌裸 DER 载荷的借用分类（不复制 DER）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawPkcs7Kind<'a> {
+    Detached,
+    #[allow(dead_code)] // 保留与顶层分类一致的显式 Opaque 标记
+    Opaque(&'a [u8]),
+    Enveloped,
+    Oversized,
+}
+
+fn classify_raw_pkcs7(bytes: &[u8], max_bytes: usize) -> Option<RawPkcs7Kind<'_>> {
+    let kind = cms_content_info_kind(bytes)?;
+    if bytes.len() > max_bytes {
+        return Some(RawPkcs7Kind::Oversized);
+    }
+    Some(match kind {
+        CmsContentKind::EnvelopedData => RawPkcs7Kind::Enveloped,
+        CmsContentKind::SignedData => {
+            if signed_data_has_embedded_content(bytes) {
+                RawPkcs7Kind::Opaque(bytes)
+            } else {
+                RawPkcs7Kind::Detached
+            }
+        }
+    })
+}
+
+fn classify_normalized_der(der: Vec<u8>) -> Pkcs7PayloadKind {
+    match cms_content_info_kind(&der) {
+        Some(CmsContentKind::SignedData) => {
+            if signed_data_has_embedded_content(&der) {
+                Pkcs7PayloadKind::Opaque(der)
+            } else {
+                Pkcs7PayloadKind::Detached
+            }
+        }
+        Some(CmsContentKind::EnvelopedData) => Pkcs7PayloadKind::Enveloped,
+        None => Pkcs7PayloadKind::Detached,
+    }
+}
+
+fn classify_pkcs7_mime_entity(
+    entity: &MimeEntity<'_>,
+    smime_type: &str,
+    max_bytes: usize,
+) -> Pkcs7PayloadKind {
+    match decode_pkcs7_entity_with_limit(entity, max_bytes) {
+        Ok(Some(der)) => {
+            let kind = cms_content_info_kind(&der).or_else(|| cms_kind_from_smime_type(smime_type));
+            match kind {
+                Some(CmsContentKind::SignedData) => {
+                    if signed_data_has_embedded_content(&der) {
+                        Pkcs7PayloadKind::Opaque(der)
+                    } else {
+                        Pkcs7PayloadKind::Detached
+                    }
+                }
+                Some(CmsContentKind::EnvelopedData) => Pkcs7PayloadKind::Enveloped,
+                None => Pkcs7PayloadKind::Detached,
+            }
+        }
+        Ok(None) => Pkcs7PayloadKind::Oversized,
+        Err(_) => Pkcs7PayloadKind::Detached,
+    }
+}
+
+/// 尺寸受检的顶层 PKCS#7 分类：支持裸 DER/base64 或 `application/pkcs7-mime` 包封。
+///
+/// 所有复制/解码/规范化都在 `max_bytes` 检查之后；Oversized 不会被压成 `Detached`。
+pub(crate) fn classify_top_level_pkcs7_payload(bytes: &[u8], max_bytes: usize) -> Pkcs7PayloadKind {
+    if looks_like_mime(bytes) {
+        if let Ok(entity) = parse_entity(bytes) {
+            let (mime, params) = entity_content_type(&entity);
+            if mime == "application/pkcs7-mime" || mime == "application/x-pkcs7-mime" {
+                let smime_type = param_value(&params, "smime-type")
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                return classify_pkcs7_mime_entity(&entity, &smime_type, max_bytes);
+            }
+        }
+    }
+    match normalize_der_bytes(bytes, max_bytes) {
+        Ok(der) => classify_normalized_der(der),
+        Err(DerNormalizeError::Oversized) => Pkcs7PayloadKind::Oversized,
+        Err(DerNormalizeError::Invalid(_)) => Pkcs7PayloadKind::Detached,
+    }
+}
+
+/// 若 `bytes` 是内嵌内容的 opaque signedData，返回规范化后的 DER；detached/畸形/超限返回 `None`。
+#[cfg(test)]
 pub(crate) fn opaque_signed_data_der(bytes: &[u8]) -> Option<Vec<u8>> {
-    let der = normalize_der_bytes(bytes).ok()?;
+    let der = normalize_der_bytes(bytes, MAX_MIME_TOTAL_BYTES).ok()?;
     signed_data_has_embedded_content(&der).then_some(der)
 }
 
-/// 顶层 opaque signedData（结构内含 eContent）：支持裸 DER/base64 或
-/// `application/pkcs7-mime; smime-type=signed-data` 包封；不依赖附件文件名。
-pub(crate) fn top_level_opaque_signed_data_der(bytes: &[u8]) -> Option<Vec<u8>> {
-    if let Some(der) = opaque_signed_data_der(bytes) {
-        return Some(der);
-    }
-    if !looks_like_mime(bytes) {
-        return None;
-    }
-    let entity = parse_entity(bytes).ok()?;
-    let (mime, params) = entity_content_type(&entity);
-    if mime != "application/pkcs7-mime" && mime != "application/x-pkcs7-mime" {
-        return None;
-    }
-    let smime_type = param_value(&params, "smime-type")
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let der = decode_pkcs7_entity_with_limit(&entity, MAX_MIME_TOTAL_BYTES).ok()??;
-    match cms_content_info_kind(&der) {
-        Some(CmsContentKind::SignedData) => {
-            return signed_data_has_embedded_content(&der).then_some(der)
-        }
-        Some(CmsContentKind::EnvelopedData) => return None,
-        None => {}
-    }
-    if smime_type.is_empty() || smime_type == "signed-data" {
-        signed_data_has_embedded_content(&der).then_some(der)
-    } else {
-        None
-    }
-}
-
-fn normalize_der_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
-    normalize_der_vec(bytes.to_vec())
-}
-
-fn normalize_der_vec(bytes: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
+fn normalize_der_bytes(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, DerNormalizeError> {
     if bytes.is_empty() {
-        return Err("signature data is empty".to_string());
+        return Err(DerNormalizeError::Invalid(
+            "signature data is empty".to_string(),
+        ));
     }
     if bytes.first() == Some(&0x30) {
-        return Ok(bytes);
+        if bytes.len() > max_bytes {
+            return Err(DerNormalizeError::Oversized);
+        }
+        return Ok(bytes.to_vec());
     }
-    let cleaned: Vec<u8> = bytes
-        .iter()
-        .copied()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
-    if cleaned.is_empty() {
-        return Err("signature data is empty".to_string());
-    }
-    if cleaned.first() == Some(&0x30) {
+    let Some(first) = bytes.iter().find(|byte| !byte.is_ascii_whitespace()) else {
+        return Err(DerNormalizeError::Invalid(
+            "signature data is empty".to_string(),
+        ));
+    };
+    if *first == 0x30 {
+        let cleaned_len = bytes
+            .iter()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .count();
+        if cleaned_len > max_bytes {
+            return Err(DerNormalizeError::Oversized);
+        }
+        let cleaned: Vec<u8> = bytes
+            .iter()
+            .copied()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
         return Ok(cleaned);
     }
-    let text = String::from_utf8_lossy(&cleaned);
-    let decoded = decode_base64_loose(&text)
-        .map_err(|_| "signature data is not valid DER PKCS#7".to_string())?;
+    let estimate = base64_decoded_len_estimate(bytes);
+    if estimate > max_bytes {
+        return Err(DerNormalizeError::Oversized);
+    }
+    let decoded = decode_base64_loose(bytes).map_err(|_| {
+        DerNormalizeError::Invalid("signature data is not valid DER PKCS#7".to_string())
+    })?;
+    if decoded.len() > max_bytes {
+        return Err(DerNormalizeError::Oversized);
+    }
     if decoded.first() == Some(&0x30) {
         Ok(decoded)
     } else {
-        Err("signature data is not DER PKCS#7".to_string())
+        Err(DerNormalizeError::Invalid(
+            "signature data is not DER PKCS#7".to_string(),
+        ))
     }
+}
+
+fn normalize_der_vec(
+    bytes: Vec<u8>,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, DerNormalizeError> {
+    if bytes.is_empty() {
+        return Err(DerNormalizeError::Invalid(
+            "signature data is empty".to_string(),
+        ));
+    }
+    if bytes.first() == Some(&0x30) && bytes.len() <= max_bytes {
+        return Ok(bytes);
+    }
+    normalize_der_bytes(&bytes, max_bytes)
 }
 
 /// 用候选原文（如本地正文原样、CRLF、LF 变体）验证 detached `smime.p7s`（DER）。
@@ -1506,9 +1627,17 @@ fn verify_detached_p7s_slices(
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
 ) -> VerifyOutcome {
-    let der = match normalize_der_bytes(sig_der) {
+    let der = match normalize_der_bytes(sig_der, MAX_MIME_TOTAL_BYTES) {
         Ok(der) => der,
-        Err(message) => return VerifyOutcome::error(SmimeVerifyStatus::Unverified, message),
+        Err(DerNormalizeError::Oversized) => {
+            return VerifyOutcome::error(
+                SmimeVerifyStatus::Unverified,
+                format!("S/MIME signature exceeds size limit ({MAX_MIME_TOTAL_BYTES} bytes)"),
+            )
+        }
+        Err(DerNormalizeError::Invalid(message)) => {
+            return VerifyOutcome::error(SmimeVerifyStatus::Unverified, message)
+        }
     };
     #[cfg(windows)]
     if config.pfx_path.is_none() {
@@ -2100,22 +2229,131 @@ fn param_value<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str
         .map(|(_, value)| value.as_str())
 }
 
-fn decode_base64_loose(text: &str) -> std::result::Result<Vec<u8>, String> {
-    let cleaned: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-    if cleaned.is_empty() {
-        return Ok(Vec::new());
+/// 按字节跳过 ASCII whitespace 的宽松 Base64 解码：
+/// 不做 UTF-8 lossy 转换，也不构造过滤后的 owned 副本。
+fn decode_base64_loose(input: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    const STANDARD: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+    const NO_PAD: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD_NO_PAD;
+
+    let mut out = Vec::new();
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut finished_padding = false;
+    let mut buffer = [0u8; 3];
+    for &byte in input {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if finished_padding {
+            return Err("invalid base64: data after padding".to_string());
+        }
+        quad[qlen] = byte;
+        qlen += 1;
+        if qlen == 4 {
+            let decoded = if quad[3] == b'=' {
+                if quad[2] == b'=' {
+                    NO_PAD
+                        .decode_slice(&quad[..2], &mut buffer)
+                        .map_err(|err| format!("invalid base64: {err}"))?
+                } else {
+                    NO_PAD
+                        .decode_slice(&quad[..3], &mut buffer)
+                        .map_err(|err| format!("invalid base64: {err}"))?
+                }
+            } else if quad.contains(&b'=') {
+                return Err("invalid base64: misplaced padding".to_string());
+            } else {
+                STANDARD
+                    .decode_slice(&quad[..4], &mut buffer)
+                    .map_err(|err| format!("invalid base64: {err}"))?
+            };
+            out.extend_from_slice(&buffer[..decoded]);
+            if quad[3] == b'=' {
+                finished_padding = true;
+            }
+            qlen = 0;
+        }
     }
-    let engine = base64::engine::general_purpose::STANDARD;
-    match engine.decode(cleaned.as_bytes()) {
-        Ok(bytes) => Ok(bytes),
-        Err(_) => base64::engine::general_purpose::STANDARD_NO_PAD
-            .decode(cleaned.trim_end_matches('=').as_bytes())
-            .map_err(|err| format!("invalid base64: {err}")),
+    if qlen == 0 {
+        return Ok(out);
     }
+    let mut end = qlen;
+    while end > 0 && quad[end - 1] == b'=' {
+        end -= 1;
+    }
+    if end == 0 {
+        return Ok(out);
+    }
+    if end == 1 {
+        return Err("invalid base64: invalid length".to_string());
+    }
+    let decoded = NO_PAD
+        .decode_slice(&quad[..end], &mut buffer)
+        .map_err(|err| format!("invalid base64: {err}"))?;
+    out.extend_from_slice(&buffer[..decoded]);
+    Ok(out)
+}
+
+/// 无分配精确计算 Base64 解码输出字节数（跳过 ASCII whitespace，扣掉尾部 padding）。
+fn base64_decoded_len_estimate(body: &[u8]) -> usize {
+    let mut non_ws = 0usize;
+    let mut trailing_padding = 0usize;
+    for &byte in body {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        non_ws = non_ws.saturating_add(1);
+        if byte == b'=' {
+            trailing_padding = trailing_padding.saturating_add(1);
+        } else {
+            trailing_padding = 0;
+        }
+    }
+    let data = non_ws.saturating_sub(trailing_padding);
+    let groups = data / 4;
+    let remainder = data % 4;
+    groups.saturating_mul(3).saturating_add(match remainder {
+        0 | 1 => 0,
+        2 => 1,
+        _ => 2,
+    })
+}
+
+/// 无分配精确计算 Quoted-Printable 解码输出字节数（`=XX` 计 1 字节，软换行计 0）。
+fn quoted_printable_decoded_len(input: &[u8]) -> usize {
+    let mut len = 0usize;
+    let mut index = 0usize;
+    while index < input.len() {
+        let byte = input[index];
+        if byte == b'=' {
+            if index + 1 < input.len() && input[index + 1] == b'\n' {
+                index += 2;
+                continue;
+            }
+            if index + 2 < input.len() && input[index + 1] == b'\r' && input[index + 2] == b'\n' {
+                index += 3;
+                continue;
+            }
+            if index + 2 < input.len()
+                && hex_value(input[index + 1]).is_some()
+                && hex_value(input[index + 2]).is_some()
+            {
+                len = len.saturating_add(1);
+                index += 3;
+                continue;
+            }
+            len = len.saturating_add(1);
+            index += 1;
+        } else {
+            len = len.saturating_add(1);
+            index += 1;
+        }
+    }
+    len
 }
 
 fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
+    let mut out = Vec::with_capacity(quoted_printable_decoded_len(input));
     let mut index = 0;
     while index < input.len() {
         let byte = input[index];
@@ -2163,10 +2401,7 @@ fn decode_cte(body: &[u8], encoding: Option<&str>) -> std::result::Result<Vec<u8
         .unwrap_or_default();
     match encoding.as_str() {
         "" | "7bit" | "8bit" | "binary" => Ok(body.to_vec()),
-        "base64" => {
-            let text = String::from_utf8_lossy(body);
-            decode_base64_loose(&text)
-        }
+        "base64" => decode_base64_loose(body),
         "quoted-printable" => Ok(decode_quoted_printable(body)),
         other => Err(format!("unsupported Content-Transfer-Encoding: {other}")),
     }
@@ -2238,43 +2473,97 @@ fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
     }
 }
 
-/// 极简 HTML 去标签（保留基本换行与常见实体），保证不丢正文、不 panic。
-pub fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
+fn starts_with_ignore_ascii_case(value: &str, prefix: &[u8]) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= prefix.len()
+        && bytes[..prefix.len()]
+            .iter()
+            .zip(prefix)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+}
+
+fn match_html_entity(rest: &str) -> Option<(&'static str, usize)> {
+    const ENTITIES: [(&str, &str); 7] = [
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ];
+    ENTITIES.iter().find_map(|(entity, replacement)| {
+        rest.strip_prefix(entity)
+            .map(|_| (*replacement, entity.len()))
+    })
+}
+
+/// 单遍 HTML 去标签与实体替换；超过 `max_len` 字节时返回 `None`，不产生整串中间副本。
+fn html_to_text_with_limit(html: &str, max_len: usize) -> Option<String> {
+    let mut out = String::with_capacity(html.len().min(max_len));
+    let bytes = html.as_bytes();
+    let mut index = 0usize;
     let mut in_tag = false;
-    let mut tag = String::new();
-    for ch in html.chars() {
+    let mut tag_start = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
         if in_tag {
-            if ch == '>' {
-                in_tag = false;
-                let lower = tag.trim().to_ascii_lowercase();
-                if lower.starts_with("br")
-                    || lower.starts_with("/p")
-                    || lower.starts_with("/div")
-                    || lower.starts_with("/tr")
-                    || lower.starts_with("/li")
-                    || lower.starts_with("hr")
+            if byte == b'>' {
+                let tag = html[tag_start..index].trim();
+                if starts_with_ignore_ascii_case(tag, b"br")
+                    || starts_with_ignore_ascii_case(tag, b"/p")
+                    || starts_with_ignore_ascii_case(tag, b"/div")
+                    || starts_with_ignore_ascii_case(tag, b"/tr")
+                    || starts_with_ignore_ascii_case(tag, b"/li")
+                    || starts_with_ignore_ascii_case(tag, b"hr")
                 {
+                    if out.len().saturating_add(1) > max_len {
+                        return None;
+                    }
                     out.push('\n');
                 }
-                tag.clear();
+                in_tag = false;
+                index += 1;
             } else {
-                tag.push(ch);
+                index += 1;
             }
-        } else if ch == '<' {
+        } else if byte == b'<' {
             in_tag = true;
-            tag.clear();
+            tag_start = index + 1;
+            index += 1;
+        } else if byte == b'&' {
+            if let Some((replacement, consumed)) = match_html_entity(&html[index..]) {
+                if out.len().saturating_add(replacement.len()) > max_len {
+                    return None;
+                }
+                out.push_str(replacement);
+                index += consumed;
+            } else {
+                if out.len().saturating_add(1) > max_len {
+                    return None;
+                }
+                out.push('&');
+                index += 1;
+            }
         } else {
-            out.push(ch);
+            let start = index;
+            while index < bytes.len() && bytes[index] != b'<' && bytes[index] != b'&' {
+                index += 1;
+            }
+            let chunk = &html[start..index];
+            if out.len().saturating_add(chunk.len()) > max_len {
+                return None;
+            }
+            out.push_str(chunk);
         }
     }
-    out.replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    Some(out)
+}
+
+/// 极简 HTML 去标签（保留基本换行与常见实体），保证不丢正文、不 panic。
+pub fn html_to_text(html: &str) -> String {
+    html_to_text_with_limit(html, usize::MAX)
+        .expect("unlimited html_to_text output cannot exceed usize::MAX bytes")
 }
 
 fn trim_ascii_ws_end(mut line: &[u8]) -> &[u8] {
@@ -2710,14 +2999,10 @@ fn estimate_decoded_len(body: &[u8], encoding: Option<&str>) -> usize {
     let encoding = encoding
         .map(|value| value.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    if encoding == "base64" {
-        let cleaned = body
-            .iter()
-            .filter(|byte| !byte.is_ascii_whitespace())
-            .count();
-        cleaned.saturating_mul(3).saturating_add(3) / 4
-    } else {
-        body.len()
+    match encoding.as_str() {
+        "base64" => base64_decoded_len_estimate(body),
+        "quoted-printable" => quoted_printable_decoded_len(body),
+        _ => body.len(),
     }
 }
 
@@ -2737,7 +3022,11 @@ fn decode_pkcs7_entity_with_limit(
         return Ok(None);
     }
     // 规范化前已限制输入 DER 大小；清理空白/base64 回退只会缩小或保持大小。
-    let der = normalize_der_vec(raw)?;
+    let der = match normalize_der_vec(raw, max_bytes) {
+        Ok(der) => der,
+        Err(DerNormalizeError::Oversized) => return Ok(None),
+        Err(DerNormalizeError::Invalid(message)) => return Err(message),
+    };
     if der.len() > max_bytes {
         return Ok(None);
     }
@@ -2926,6 +3215,36 @@ impl<'a> InnerMimeParser<'a> {
         Ok(())
     }
 
+    /// 由内层 MIME 推导旧兼容 `body_text`；克隆/HTML 去标签的驻留字节计入同一预算。
+    fn derive_body_text(&mut self, inner: &mut InnerMime) -> Option<String> {
+        let text_len = inner
+            .text
+            .as_ref()
+            .filter(|text| !text.is_empty())
+            .map(String::len);
+        if let Some(len) = text_len {
+            if !self.charge_decoded(len, inner) {
+                return None;
+            }
+            return inner.text.clone();
+        }
+        let derived = inner.html.as_deref().map(|html| {
+            let remaining = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
+            html_to_text_with_limit(html, remaining)
+        });
+        match derived {
+            Some(Some(text)) => {
+                self.total_bytes += text.len();
+                Some(text)
+            }
+            Some(None) => {
+                self.note_byte_limit(inner);
+                None
+            }
+            None => None,
+        }
+    }
+
     fn decode_pkcs7_entity_budget(
         &mut self,
         entity: &MimeEntity,
@@ -2956,9 +3275,17 @@ impl<'a> InnerMimeParser<'a> {
         if !self.enter_part(out, depth) {
             return Ok(None);
         }
-        // 在解析签名头与解码 body 前先按整个签名 part 的原始长度检查字节预算。
-        if !self.ensure_decoded_budget(raw_signature_part.len(), out) {
-            return Ok(None);
+        // MIME 头是瞬态数据，不占用内容预算，但必须限制大小以避免无界分配。
+        if looks_like_mime(raw_signature_part) {
+            let headers = split_header_body(raw_signature_part)
+                .map(|(headers, _)| headers)
+                .unwrap_or(raw_signature_part);
+            if headers.len() > MAX_SIGNATURE_HEADER_BYTES {
+                self.parts_seen = self.parts_seen.saturating_sub(1);
+                return Err(format!(
+                    "signature part headers exceed size limit ({MAX_SIGNATURE_HEADER_BYTES} bytes)"
+                ));
+            }
         }
         let signature_entity = match parse_entity(raw_signature_part) {
             Ok(entity) => entity,
@@ -2980,9 +3307,18 @@ impl<'a> InnerMimeParser<'a> {
                 return Err(message);
             }
         };
-        let sig_der = match normalize_der_vec(sig_raw) {
+        if sig_raw.len() > self.limits.max_total_bytes.saturating_sub(self.total_bytes) {
+            self.note_byte_limit(out);
+            return Ok(None);
+        }
+        let remaining = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
+        let sig_der = match normalize_der_vec(sig_raw, remaining) {
             Ok(der) => der,
-            Err(message) => {
+            Err(DerNormalizeError::Oversized) => {
+                self.note_byte_limit(out);
+                return Ok(None);
+            }
+            Err(DerNormalizeError::Invalid(message)) => {
                 self.parts_seen = self.parts_seen.saturating_sub(1);
                 return Err(message);
             }
@@ -3790,11 +4126,17 @@ impl<'a> InnerMimeParser<'a> {
             self.note_depth_limit(out);
             return Ok(());
         }
-        if is_der_enveloped_data(bytes) {
-            return self.process_enveloped_der(bytes, depth, out);
-        }
-        if is_der_signed_data(bytes) {
-            return self.process_opaque_signed_der(bytes, depth, out);
+        let remaining = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
+        match classify_raw_pkcs7(bytes, remaining) {
+            Some(RawPkcs7Kind::Oversized) => {
+                self.note_byte_limit(out);
+                return Ok(());
+            }
+            Some(RawPkcs7Kind::Enveloped) => return self.process_enveloped_der(bytes, depth, out),
+            Some(RawPkcs7Kind::Opaque(_)) | Some(RawPkcs7Kind::Detached) => {
+                return self.process_opaque_signed_der(bytes, depth, out)
+            }
+            None => {}
         }
         if !looks_like_mime(bytes) {
             return self.process_raw_text_bytes(bytes, out);
@@ -3816,11 +4158,17 @@ impl<'a> InnerMimeParser<'a> {
             self.note_depth_limit(out);
             return Ok(());
         }
-        if is_der_enveloped_data(bytes) {
-            return self.process_enveloped_der(bytes, depth, out);
-        }
-        if is_der_signed_data(bytes) {
-            return self.process_opaque_signed_der(bytes, depth, out);
+        let remaining = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
+        match classify_raw_pkcs7(bytes, remaining) {
+            Some(RawPkcs7Kind::Oversized) => {
+                self.note_byte_limit(out);
+                return Ok(());
+            }
+            Some(RawPkcs7Kind::Enveloped) => return self.process_enveloped_der(bytes, depth, out),
+            Some(RawPkcs7Kind::Opaque(_)) | Some(RawPkcs7Kind::Detached) => {
+                return self.process_opaque_signed_der(bytes, depth, out)
+            }
+            None => {}
         }
         if !looks_like_mime(bytes) {
             return self.process_raw_text_bytes(bytes, out);
@@ -3839,20 +4187,8 @@ fn finalize_inner(inner: &mut InnerMime) {
     }
 }
 
-/// 由内层 MIME 推导旧兼容 `body_text`：纯文本优先，否则 HTML 去标签转文本。
-pub(crate) fn inner_body_text(inner: &InnerMime) -> Option<String> {
-    if let Some(text) = &inner.text {
-        if !text.is_empty() {
-            return Some(text.clone());
-        }
-    }
-    if let Some(html) = &inner.html {
-        return Some(html_to_text(html));
-    }
-    None
-}
-
 /// 解析验签/解密后的 eContent 为内层 MIME 结构（供顶层 opaque signedData 使用）。
+#[cfg(test)]
 pub(crate) fn parse_inner_mime_content(
     content: &[u8],
     config: &SmimeConfig,
@@ -3861,6 +4197,21 @@ pub(crate) fn parse_inner_mime_content(
     parse_inner_mime_content_with_limits(content, config, runner, InnerMimeLimits::default())
 }
 
+/// 解析内层 MIME 并同时按同一预算派生旧兼容 `body_text`。
+pub(crate) fn parse_inner_mime_content_with_body_text(
+    content: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+) -> std::result::Result<(InnerMime, Option<String>), String> {
+    let mut parser = InnerMimeParser::new(config, runner, InnerMimeLimits::default());
+    let mut inner = InnerMime::default();
+    parser.parse_bytes_as_mime(content, 0, &mut inner)?;
+    finalize_inner(&mut inner);
+    let body_text = parser.derive_body_text(&mut inner);
+    Ok((inner, body_text))
+}
+
+#[cfg(test)]
 fn parse_inner_mime_content_with_limits(
     content: &[u8],
     config: &SmimeConfig,
@@ -3904,7 +4255,7 @@ fn inspect_enveloped_payload(
     };
     finalize_inner(&mut inner);
     let (body_text, warning) = match parsed {
-        Ok(()) => (inner_body_text(&inner), None),
+        Ok(()) => (parser.derive_body_text(&mut inner), None),
         Err(message) => (
             None,
             Some(format!("failed to parse encrypted MIME content: {message}")),
@@ -3930,6 +4281,25 @@ pub fn inspect_decrypted_payload(
     inspect_decrypted_payload_with_limits(decrypted, config, runner, InnerMimeLimits::default())
 }
 
+fn oversized_inspected_payload(limits: InnerMimeLimits) -> InspectedPayload {
+    let mut inner = InnerMime::default();
+    push_inner_warning(
+        &mut inner,
+        format!(
+            "MIME content size limit ({} bytes) exceeded; remaining content was skipped",
+            limits.max_total_bytes
+        ),
+    );
+    InspectedPayload {
+        body_text: None,
+        body_authoritative: true,
+        verify: None,
+        warning: None,
+        error: None,
+        inner: Some(inner),
+    }
+}
+
 fn inspect_decrypted_payload_with_limits(
     decrypted: &[u8],
     config: &SmimeConfig,
@@ -3947,34 +4317,38 @@ fn inspect_decrypted_payload_with_limits(
         };
     }
 
-    if is_der_enveloped_data(decrypted) {
-        return inspect_enveloped_payload(decrypted, config, runner, limits);
-    }
-
-    if is_der_signed_data(decrypted) {
-        let opaque = verify_opaque_signed_data(decrypted, config, runner);
-        let mut parser = InnerMimeParser::new(config, runner, limits);
-        let mut inner = InnerMime::default();
-        let parsed = match &opaque.content {
-            Some(content) => parser.parse_bytes_as_mime(content, 0, &mut inner),
-            None => Ok(()),
-        };
-        finalize_inner(&mut inner);
-        let (body_text, warning) = match parsed {
-            Ok(()) => (inner_body_text(&inner), None),
-            Err(message) => (
-                None,
-                Some(format!("failed to parse signed MIME content: {message}")),
-            ),
-        };
-        return InspectedPayload {
-            body_text,
-            body_authoritative: true,
-            verify: Some(opaque.outcome),
-            warning,
-            error: None,
-            inner: Some(inner),
-        };
+    if let Some(kind) = classify_raw_pkcs7(decrypted, limits.max_total_bytes) {
+        match kind {
+            RawPkcs7Kind::Oversized => return oversized_inspected_payload(limits),
+            RawPkcs7Kind::Enveloped => {
+                return inspect_enveloped_payload(decrypted, config, runner, limits)
+            }
+            RawPkcs7Kind::Opaque(_) | RawPkcs7Kind::Detached => {
+                let opaque = verify_opaque_signed_data(decrypted, config, runner);
+                let mut parser = InnerMimeParser::new(config, runner, limits);
+                let mut inner = InnerMime::default();
+                let parsed = match &opaque.content {
+                    Some(content) => parser.parse_bytes_as_mime(content, 0, &mut inner),
+                    None => Ok(()),
+                };
+                finalize_inner(&mut inner);
+                let (body_text, warning) = match parsed {
+                    Ok(()) => (parser.derive_body_text(&mut inner), None),
+                    Err(message) => (
+                        None,
+                        Some(format!("failed to parse signed MIME content: {message}")),
+                    ),
+                };
+                return InspectedPayload {
+                    body_text,
+                    body_authoritative: true,
+                    verify: Some(opaque.outcome),
+                    warning,
+                    error: None,
+                    inner: Some(inner),
+                };
+            }
+        }
     }
 
     if !looks_like_mime(decrypted) {
@@ -3982,8 +4356,9 @@ fn inspect_decrypted_payload_with_limits(
         let mut inner = InnerMime::default();
         let _ = parser.process_raw_text_bytes(decrypted, &mut inner);
         finalize_inner(&mut inner);
+        let body_text = parser.derive_body_text(&mut inner);
         return InspectedPayload {
-            body_text: inner_body_text(&inner),
+            body_text,
             body_authoritative: true,
             verify: None,
             warning: None,
@@ -4013,8 +4388,9 @@ fn inspect_decrypted_payload_with_limits(
         let mut inner = InnerMime::default();
         if !parser.enter_part(&mut inner, 0) {
             finalize_inner(&mut inner);
+            let body_text = parser.derive_body_text(&mut inner);
             return InspectedPayload {
-                body_text: inner_body_text(&inner),
+                body_text,
                 body_authoritative: true,
                 verify: None,
                 warning: None,
@@ -4031,7 +4407,7 @@ fn inspect_decrypted_payload_with_limits(
                 let body_text = if warning.is_some() {
                     None
                 } else {
-                    inner_body_text(&inner)
+                    parser.derive_body_text(&mut inner)
                 };
                 InspectedPayload {
                     body_text,
@@ -4063,24 +4439,7 @@ fn inspect_decrypted_payload_with_limits(
             .to_ascii_lowercase();
         let decoded = match decode_pkcs7_entity_with_limit(&entity, limits.max_total_bytes) {
             Ok(Some(der)) => Ok(der),
-            Ok(None) => {
-                let mut inner = InnerMime::default();
-                push_inner_warning(
-                    &mut inner,
-                    format!(
-                        "MIME content size limit ({} bytes) exceeded; remaining content was skipped",
-                        limits.max_total_bytes
-                    ),
-                );
-                return InspectedPayload {
-                    body_text: None,
-                    body_authoritative: true,
-                    verify: None,
-                    warning: None,
-                    error: None,
-                    inner: Some(inner),
-                };
-            }
+            Ok(None) => return oversized_inspected_payload(limits),
             Err(message) => Err(message),
         };
         return match decoded {
@@ -4098,7 +4457,7 @@ fn inspect_decrypted_payload_with_limits(
                         };
                         finalize_inner(&mut inner);
                         let (body_text, warning) = match parsed {
-                            Ok(()) => (inner_body_text(&inner), None),
+                            Ok(()) => (parser.derive_body_text(&mut inner), None),
                             Err(message) => (
                                 None,
                                 Some(format!("failed to parse signed MIME content: {message}")),
@@ -4175,7 +4534,7 @@ fn inspect_decrypted_payload_with_limits(
     match parser.parse_entity_into(&entity, 0, &mut inner) {
         Ok(()) => {
             finalize_inner(&mut inner);
-            let body_text = inner_body_text(&inner);
+            let body_text = parser.derive_body_text(&mut inner);
             let verify = parser.verify.take();
             InspectedPayload {
                 body_text,
@@ -4959,7 +5318,7 @@ Content-Transfer-Encoding: base64\r\n\
             header_value(&sig_entity.headers, "content-transfer-encoding"),
         )
         .unwrap();
-        let sig = normalize_der_bytes(&sig_raw).unwrap();
+        let sig = normalize_der_bytes(&sig_raw, MAX_MIME_TOTAL_BYTES).unwrap();
         assert_eq!(sig, vec![0x30, 0x03, 0x02, 0x01, 0x00]);
 
         let bad = parse_entity(
@@ -7802,8 +8161,8 @@ X-Pad: 012345678901234567890123456789\r\n\r\n\
     fn top_level_opaque_signed_data_der_prefers_der_oid_over_smime_type() {
         let embedded = embedded_signed_data_der(b"hello");
         assert_eq!(
-            top_level_opaque_signed_data_der(&embedded),
-            Some(embedded.clone())
+            classify_top_level_pkcs7_payload(&embedded, MAX_MIME_TOTAL_BYTES),
+            Pkcs7PayloadKind::Opaque(embedded.clone())
         );
         let encoded = base64::engine::general_purpose::STANDARD.encode(&embedded);
         for label in ["enveloped-data", "signed-data", "unknown-type"] {
@@ -7813,8 +8172,8 @@ Content-Transfer-Encoding: base64\r\n\r\n\
 {encoded}\r\n"
             );
             assert_eq!(
-                top_level_opaque_signed_data_der(raw.as_bytes()),
-                Some(embedded.clone()),
+                classify_top_level_pkcs7_payload(raw.as_bytes(), MAX_MIME_TOTAL_BYTES),
+                Pkcs7PayloadKind::Opaque(embedded.clone()),
                 "label={label}"
             );
         }
@@ -7827,17 +8186,23 @@ Content-Transfer-Encoding: base64\r\n\r\n\
 Content-Transfer-Encoding: base64\r\n\r\n\
 {enveloped_b64}\r\n"
         );
-        assert_eq!(top_level_opaque_signed_data_der(raw.as_bytes()), None);
+        assert_eq!(
+            classify_top_level_pkcs7_payload(raw.as_bytes(), MAX_MIME_TOTAL_BYTES),
+            Pkcs7PayloadKind::Enveloped
+        );
 
         // signedData 结构没有 eContent 时仍视为 detached，避免误当 opaque。
-        let detached =
+        let detached_b64 =
             base64::engine::general_purpose::STANDARD.encode(signed_data_content_info_der());
         let raw = format!(
             "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
 Content-Transfer-Encoding: base64\r\n\r\n\
-{detached}\r\n"
+{detached_b64}\r\n"
         );
-        assert_eq!(top_level_opaque_signed_data_der(raw.as_bytes()), None);
+        assert_eq!(
+            classify_top_level_pkcs7_payload(raw.as_bytes(), MAX_MIME_TOTAL_BYTES),
+            Pkcs7PayloadKind::Detached
+        );
     }
 
     #[test]
@@ -7872,7 +8237,9 @@ Content-Transfer-Encoding: base64\r\n\r\n\
             .iter()
             .any(|warning| warning.contains("MIME content size limit (11 bytes)")));
 
-        let accepted = inspect_decrypted_payload_with_limits(
+        let expected = "\u{FFFD}".repeat(4);
+        assert_eq!(expected.len(), 12);
+        let boundary = inspect_decrypted_payload_with_limits(
             &invalid_raw,
             &SmimeConfig::default(),
             &no_command_runner(),
@@ -7882,12 +8249,34 @@ Content-Transfer-Encoding: base64\r\n\r\n\
                 max_total_bytes: 12,
             },
         );
+        assert!(boundary.error.is_none(), "error={:?}", boundary.error);
+        assert!(boundary.body_text.is_none());
+        let boundary_inner = boundary.inner.expect("inner");
+        assert_eq!(boundary_inner.text.as_deref(), Some(expected.as_str()));
+        assert!(boundary_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (12 bytes)")));
+
+        // body_text 克隆与 inner.text 共享同一预算：预算 24 才同时驻留。
+        let accepted = inspect_decrypted_payload_with_limits(
+            &invalid_raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 24,
+            },
+        );
         assert!(accepted.error.is_none(), "error={:?}", accepted.error);
-        let expected = "\u{FFFD}".repeat(4);
-        assert_eq!(expected.len(), 12);
         let accepted_inner = accepted.inner.expect("inner");
         assert_eq!(accepted_inner.text.as_deref(), Some(expected.as_str()));
         assert_eq!(accepted.body_text.as_deref(), Some(expected.as_str()));
+        assert!(!accepted_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit")));
 
         // windows-1252：0x80 => €（UTF-8 3 字节），原始仅 1 字节。
         let mut cp1252_raw = b"Content-Type: text/plain; charset=windows-1252\r\n\r\n".to_vec();
@@ -7910,7 +8299,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
             .iter()
             .any(|warning| warning.contains("MIME content size limit (2 bytes)")));
 
-        let accepted = inspect_decrypted_payload_with_limits(
+        let boundary = inspect_decrypted_payload_with_limits(
             &cp1252_raw,
             &SmimeConfig::default(),
             &no_command_runner(),
@@ -7920,6 +8309,25 @@ Content-Transfer-Encoding: base64\r\n\r\n\
                 max_total_bytes: 3,
             },
         );
+        assert!(boundary.body_text.is_none());
+        let boundary_inner = boundary.inner.expect("inner");
+        assert_eq!(boundary_inner.text.as_deref(), Some("€"));
+        assert!(boundary_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (3 bytes)")));
+
+        let accepted = inspect_decrypted_payload_with_limits(
+            &cp1252_raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 6,
+            },
+        );
+        assert_eq!(accepted.body_text.as_deref(), Some("€"));
         assert_eq!(accepted.inner.expect("inner").text.as_deref(), Some("€"));
 
         // multipart/mixed 的正文叶子同样按最终 UTF-8 长度计费。
@@ -7954,9 +8362,10 @@ Content-Type: text/html; charset=windows-1252\r\n\r\n"
             InnerMimeLimits {
                 max_depth: MAX_MIME_DEPTH,
                 max_parts: MAX_MIME_PARTS,
-                max_total_bytes: 3,
+                max_total_bytes: 6,
             },
         );
+        assert_eq!(accepted.body_text.as_deref(), Some("€"));
         assert_eq!(accepted.inner.expect("inner").html.as_deref(), Some("€"));
     }
 
@@ -7978,7 +8387,7 @@ Content-Type: text/html; charset=windows-1252\r\n\r\n"
         }
         let valid = b"0123456789abcdefghij";
         assert_eq!(valid.len(), 20);
-        let accepted = inspect_decrypted_payload_with_limits(
+        let boundary = inspect_decrypted_payload_with_limits(
             valid,
             &SmimeConfig::default(),
             &no_command_runner(),
@@ -7988,11 +8397,31 @@ Content-Type: text/html; charset=windows-1252\r\n\r\n"
                 max_total_bytes: 20,
             },
         );
-        assert_eq!(
-            accepted.inner.expect("inner").text.as_deref(),
-            Some("0123456789abcdefghij")
+        assert!(boundary.body_text.is_none());
+        let boundary_inner = boundary.inner.expect("inner");
+        assert_eq!(boundary_inner.text.as_deref(), Some("0123456789abcdefghij"));
+        assert!(boundary_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (20 bytes)")));
+
+        let accepted = inspect_decrypted_payload_with_limits(
+            valid,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 40,
+            },
         );
+        let accepted_inner = accepted.inner.expect("inner");
+        assert_eq!(accepted_inner.text.as_deref(), Some("0123456789abcdefghij"));
         assert_eq!(accepted.body_text.as_deref(), Some("0123456789abcdefghij"));
+        assert!(!accepted_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit")));
 
         let rejected = inspect_decrypted_payload_with_limits(
             valid,
@@ -8012,9 +8441,9 @@ Content-Type: text/html; charset=windows-1252\r\n\r\n"
             .iter()
             .any(|warning| warning.contains("MIME content size limit (19 bytes)")));
 
-        // 非法 UTF-8 按实际 lossy 长度（4 * 3 = 12）计费。
+        // 非法 UTF-8 按实际 lossy 长度（4 * 3 = 12）计费；派生 body_text 也计费。
         let invalid = [0xffu8; 4];
-        let accepted = inspect_decrypted_payload_with_limits(
+        let boundary = inspect_decrypted_payload_with_limits(
             &invalid,
             &SmimeConfig::default(),
             &no_command_runner(),
@@ -8024,8 +8453,32 @@ Content-Type: text/html; charset=windows-1252\r\n\r\n"
                 max_total_bytes: 12,
             },
         );
+        assert!(boundary.body_text.is_none());
+        let boundary_inner = boundary.inner.expect("inner");
+        assert_eq!(
+            boundary_inner.text.as_deref(),
+            Some("\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+        );
+        assert!(boundary_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (12 bytes)")));
+        let accepted = inspect_decrypted_payload_with_limits(
+            &invalid,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 24,
+            },
+        );
         assert_eq!(
             accepted.inner.expect("inner").text.as_deref(),
+            Some("\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+        );
+        assert_eq!(
+            accepted.body_text.as_deref(),
             Some("\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
         );
         let rejected = inspect_decrypted_payload_with_limits(
@@ -8274,5 +8727,473 @@ AAAA\r\n\
             "warnings={:?}",
             inner.warnings
         );
+    }
+
+    #[test]
+    fn pkcs7_classification_distinguishes_detached_opaque_enveloped_and_oversized() {
+        let embedded = embedded_signed_data_der(b"hello");
+        let embedded_len = embedded.len();
+        assert_eq!(
+            classify_top_level_pkcs7_payload(&embedded, embedded_len),
+            Pkcs7PayloadKind::Opaque(embedded.clone())
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(&embedded, embedded_len - 1),
+            Pkcs7PayloadKind::Oversized
+        );
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&embedded);
+        assert_eq!(
+            classify_top_level_pkcs7_payload(encoded.as_bytes(), embedded_len),
+            Pkcs7PayloadKind::Opaque(embedded.clone())
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(encoded.as_bytes(), embedded_len - 1),
+            Pkcs7PayloadKind::Oversized
+        );
+
+        let detached = signed_data_content_info_der();
+        assert_eq!(
+            classify_top_level_pkcs7_payload(&detached, detached.len()),
+            Pkcs7PayloadKind::Detached
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(&detached, detached.len() - 1),
+            Pkcs7PayloadKind::Oversized
+        );
+
+        let enveloped = enveloped_data_content_info_der();
+        assert_eq!(
+            classify_top_level_pkcs7_payload(&enveloped, enveloped.len()),
+            Pkcs7PayloadKind::Enveloped
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(&enveloped, enveloped.len() - 1),
+            Pkcs7PayloadKind::Oversized
+        );
+
+        let wrapped = format!(
+            "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{encoded}\r\n"
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(wrapped.as_bytes(), embedded_len),
+            Pkcs7PayloadKind::Opaque(embedded.clone())
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(wrapped.as_bytes(), embedded_len - 1),
+            Pkcs7PayloadKind::Oversized
+        );
+    }
+
+    #[test]
+    fn raw_der_and_nested_pkcs7_over_budget_make_zero_verify_or_decrypt_calls() {
+        let embedded = embedded_signed_data_der(b"Payload that must not be verified");
+        let over = embedded.len() - 1;
+        let limits = InnerMimeLimits {
+            max_depth: MAX_MIME_DEPTH,
+            max_parts: MAX_MIME_PARTS,
+            max_total_bytes: over,
+        };
+        let runner = no_command_runner();
+        let inspected = inspect_decrypted_payload_with_limits(
+            &embedded,
+            &SmimeConfig::default(),
+            &runner,
+            limits,
+        );
+        assert!(runner.calls().is_empty(), "calls={:?}", runner.calls());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert!(inspected.body_text.is_none());
+        assert!(inspected.verify.is_none());
+        let inner = inspected.inner.expect("inner");
+        assert!(inner.html.is_none());
+        assert!(inner.text.is_none());
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(&format!("MIME content size limit ({over} bytes)"))));
+
+        let enveloped = enveloped_data_content_info_der();
+        let over = enveloped.len() - 1;
+        let runner = no_command_runner();
+        let inspected = inspect_decrypted_payload_with_limits(
+            &enveloped,
+            &SmimeConfig::default(),
+            &runner,
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: over,
+            },
+        );
+        assert!(runner.calls().is_empty(), "calls={:?}", runner.calls());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert!(inspected.body_text.is_none());
+        assert!(inspected.verify.is_none());
+        let inner = inspected.inner.expect("inner");
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(&format!("MIME content size limit ({over} bytes)"))));
+
+        let runner = no_command_runner();
+        let inner = parse_inner_mime_content_with_limits(
+            &embedded,
+            &SmimeConfig::default(),
+            &runner,
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: embedded.len() - 1,
+            },
+        )
+        .expect("oversized nested DER is skipped");
+        assert!(runner.calls().is_empty(), "calls={:?}", runner.calls());
+        assert!(inner.html.is_none());
+        assert!(inner.text.is_none());
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit")));
+    }
+
+    #[test]
+    fn decoded_length_estimates_are_exact_for_base64_and_quoted_printable() {
+        let base64_cases: [(&[u8], usize); 6] = [
+            (b"TQ==", 1),
+            (b"TQ", 1),
+            (b"TWE=", 2),
+            (b"TWFu", 3),
+            (b"SGVs\r\nbG8=", 5),
+            (b"", 0),
+        ];
+        for (body, expected) in base64_cases {
+            assert_eq!(
+                estimate_decoded_len(body, Some("base64")),
+                expected,
+                "body={body:?}"
+            );
+            assert_eq!(
+                decode_cte(body, Some("base64")).unwrap().len(),
+                expected,
+                "body={body:?}"
+            );
+        }
+        let qp_cases: [(&[u8], usize); 6] = [
+            (b"=41", 1),
+            (b"a=\r\nb", 2),
+            (b"a=\nb", 2),
+            (b"=41=\r\n=42", 2),
+            (b"=ZZ", 3),
+            (b"plain", 5),
+        ];
+        for (body, expected) in qp_cases {
+            assert_eq!(
+                estimate_decoded_len(body, Some("quoted-printable")),
+                expected,
+                "body={body:?}"
+            );
+            assert_eq!(
+                decode_cte(body, Some("quoted-printable")).unwrap().len(),
+                expected,
+                "body={body:?}"
+            );
+        }
+        assert_eq!(
+            decode_cte(b"=41=\r\n=42", Some("quoted-printable")).unwrap(),
+            b"AB"
+        );
+        assert_eq!(decode_cte(b"T\tQ =\r\n=", Some("base64")).unwrap(), b"M");
+        assert_eq!(decode_cte(b"TQ", Some("base64")).unwrap(), b"M");
+    }
+
+    #[test]
+    fn small_budgets_accept_padded_base64_and_qp_without_dropping_following_parts() {
+        let cases: [(&str, &str, &[u8]); 2] =
+            [("base64", "M", b"M"), ("quoted-printable", "A", b"B")];
+        for (encoding, expected_body, expected_attachment) in cases {
+            let (first_body, second_body) = if encoding == "base64" {
+                ("TQ==", "TQ==")
+            } else {
+                ("=41", "=42")
+            };
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+--m\r\n\
+Content-Type: text/plain\r\n\
+Content-Transfer-Encoding: {encoding}\r\n\r\n\
+{first_body}\r\n\
+--m\r\n\
+Content-Type: application/octet-stream\r\n\
+Content-Disposition: attachment; filename=\"a.bin\"\r\n\
+Content-Transfer-Encoding: {encoding}\r\n\r\n\
+{second_body}\r\n\
+--m--\r\n"
+            );
+            let inspected = inspect_decrypted_payload_with_limits(
+                raw.as_bytes(),
+                &SmimeConfig::default(),
+                &no_command_runner(),
+                InnerMimeLimits {
+                    max_depth: MAX_MIME_DEPTH,
+                    max_parts: MAX_MIME_PARTS,
+                    max_total_bytes: 3,
+                },
+            );
+            assert!(
+                inspected.error.is_none(),
+                "encoding={encoding} error={:?}",
+                inspected.error
+            );
+            assert_eq!(inspected.body_text.as_deref(), Some(expected_body));
+            let inner = inspected.inner.expect("inner");
+            assert_eq!(inner.text.as_deref(), Some(expected_body));
+            assert_eq!(inner.attachments.len(), 1, "encoding={encoding}");
+            assert_eq!(inner.attachments[0].data, expected_attachment);
+            assert!(!inner
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("MIME content size limit")));
+        }
+    }
+
+    #[test]
+    fn small_budget_signature_part_and_pkcs7_use_exact_decoded_estimate() {
+        // 签名 part 的 MIME 头是瞬态数据，预算只按解码后 DER 2 字节 + 正文 2 字节 + 派生 body 2 字节计费。
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode([0x30u8, 0x01]);
+        assert_eq!(sig_b64, "MAE=");
+        let raw = format!(
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\n\
+Content-Type: text/plain\r\n\r\n\
+hi\r\n\
+--s\r\n\
+Content-Type: application/pkcs7-signature\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{sig_b64}\r\n\
+--s--\r\n"
+        );
+        let inspected = inspect_decrypted_payload_with_limits(
+            raw.as_bytes(),
+            &openssl_verify_config(None),
+            &verify_ok_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 6,
+            },
+        );
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert_eq!(inspected.body_text.as_deref(), Some("hi"));
+        assert!(inspected.verify.is_some());
+        let inner = inspected.inner.expect("inner");
+        assert_eq!(inner.text.as_deref(), Some("hi"));
+        assert!(!inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit")));
+
+        // PKCS#7 MIME：DER 长度 % 3 == 2 时带一个 '=' padding，旧估算会多算 1 字节。
+        let mut filler = Vec::new();
+        let der = loop {
+            let candidate = embedded_signed_data_der(&filler);
+            if candidate.len() % 3 == 2 {
+                break candidate;
+            }
+            filler.push(b'a');
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&der);
+        let wrapped = format!(
+            "Content-Type: application/pkcs7-mime; smime-type=signed-data\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{encoded}\r\n"
+        );
+        let entity = parse_entity(wrapped.as_bytes()).unwrap();
+        assert_eq!(
+            decode_pkcs7_entity_with_limit(&entity, der.len()).unwrap(),
+            Some(der.clone())
+        );
+        assert_eq!(
+            decode_pkcs7_entity_with_limit(&entity, der.len() - 1).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn html_to_text_is_single_pass_and_body_text_shares_budget_boundaries() {
+        assert_eq!(html_to_text("A &amp; B"), "A & B");
+        assert_eq!(html_to_text("&amp;lt; &lt;br&gt; &#39;"), "&lt; <br> '");
+        assert_eq!(
+            html_to_text_with_limit("A &amp; B", 5).as_deref(),
+            Some("A & B")
+        );
+        assert_eq!(html_to_text_with_limit("A &amp; B", 4), None);
+        assert_eq!(
+            html_to_text_with_limit("x<p>y</p>", 3).as_deref(),
+            Some("xy\n")
+        );
+        assert_eq!(html_to_text_with_limit("x<p>y</p>", 2), None);
+
+        // text-only：inner.text 与派生 body_text 各占 4 字节。
+        let text_raw = b"Content-Type: text/plain\r\n\r\nabcd";
+        let boundary = inspect_decrypted_payload_with_limits(
+            text_raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 4,
+            },
+        );
+        assert!(boundary.body_text.is_none());
+        let boundary_inner = boundary.inner.expect("inner");
+        assert_eq!(boundary_inner.text.as_deref(), Some("abcd"));
+        assert!(boundary_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (4 bytes)")));
+
+        let accepted = inspect_decrypted_payload_with_limits(
+            text_raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 8,
+            },
+        );
+        assert_eq!(accepted.body_text.as_deref(), Some("abcd"));
+        assert_eq!(accepted.inner.expect("inner").text.as_deref(), Some("abcd"));
+
+        // html-only：html 9 字节 + 派生文本 "Hi\n" 3 字节 = 12。
+        let html_raw = b"Content-Type: text/html\r\n\r\n<p>Hi</p>";
+        let boundary = inspect_decrypted_payload_with_limits(
+            html_raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 11,
+            },
+        );
+        assert!(boundary.body_text.is_none());
+        let boundary_inner = boundary.inner.expect("inner");
+        assert_eq!(boundary_inner.html.as_deref(), Some("<p>Hi</p>"));
+        assert!(boundary_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (11 bytes)")));
+        let accepted = inspect_decrypted_payload_with_limits(
+            html_raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 12,
+            },
+        );
+        assert_eq!(accepted.body_text.as_deref(), Some("Hi\n"));
+        assert_eq!(
+            accepted.inner.expect("inner").html.as_deref(),
+            Some("<p>Hi</p>")
+        );
+
+        // html + text 同时驻留：8 + 2 + 派生 text 2 = 12；body_text 优先纯文本克隆。
+        let alt_raw = b"Content-Type: multipart/alternative; boundary=a\r\n\r\n\
+--a\r\n\
+Content-Type: text/html\r\n\r\n\
+<p>H</p>\r\n\
+--a\r\n\
+Content-Type: text/plain\r\n\r\n\
+TT\r\n\
+--a--\r\n";
+        let boundary = inspect_decrypted_payload_with_limits(
+            alt_raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 11,
+            },
+        );
+        assert!(boundary.body_text.is_none());
+        let boundary_inner = boundary.inner.expect("inner");
+        assert_eq!(boundary_inner.html.as_deref(), Some("<p>H</p>"));
+        assert_eq!(boundary_inner.text.as_deref(), Some("TT"));
+        assert!(boundary_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (11 bytes)")));
+        let accepted = inspect_decrypted_payload_with_limits(
+            alt_raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 12,
+            },
+        );
+        assert_eq!(accepted.body_text.as_deref(), Some("TT"));
+        let accepted_inner = accepted.inner.expect("inner");
+        assert_eq!(accepted_inner.html.as_deref(), Some("<p>H</p>"));
+        assert_eq!(accepted_inner.text.as_deref(), Some("TT"));
+        assert!(!accepted_inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit")));
+    }
+
+    #[test]
+    fn invalid_utf8_base64_is_rejected_without_lossy_expansion() {
+        let mut invalid = vec![0xffu8; 4096];
+        let estimate = estimate_decoded_len(&invalid, Some("base64"));
+        assert_eq!(estimate, 3072);
+        assert!(matches!(
+            normalize_der_bytes(&invalid, estimate),
+            Err(DerNormalizeError::Invalid(_))
+        ));
+        assert_eq!(
+            normalize_der_bytes(&invalid, estimate - 1).unwrap_err(),
+            DerNormalizeError::Oversized
+        );
+        assert!(decode_cte(&invalid, Some("base64")).is_err());
+
+        // 估算刚好在预算内、解码立即因非法 UTF-8 字节失败，而不是先做 lossy 展开。
+        let mut raw =
+            b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0xffu8; 4096]);
+        let inspected = inspect_decrypted_payload_with_limits(
+            &raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: estimate,
+            },
+        );
+        assert!(inspected.body_text.is_none());
+        assert!(
+            inspected
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("invalid base64")),
+            "error={:?}",
+            inspected.error
+        );
+
+        // 非法字节出现在合法前缀之后仍拒绝，不做字符级清洗。
+        let mut tail_invalid = vec![b'A'; 4];
+        tail_invalid.extend_from_slice(&[0xff; 8]);
+        assert!(decode_cte(&tail_invalid, Some("base64")).is_err());
+        invalid.clear();
     }
 }
