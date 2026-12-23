@@ -6,7 +6,8 @@
 //! - 仅幂等命令（`FolderSync`/`Sync`/`ItemOperations`/`OPTIONS`）在 5xx 或网络错误时
 //!   做指数退避重试，最多重试 `max_retries` 次（默认 3 次，即最多 4 次请求）。
 //! - 不跟随 HTTP 重定向（`redirects(0)`）：EAS POST 业务命令被 3xx 改写成 GET/丢 body 是错误语义，
-//!   3xx 一律返回 `Error::Protocol`（含脱敏后的 Location）。
+//!   3xx 一律返回 `Error::Protocol`；普通 `post` 保留脱敏后的 Location，敏感请求
+//!   （`SendMail`、`post_without_response_snippet`）不回显响应体摘要或 Location。
 
 use std::fmt;
 use std::io::Read;
@@ -24,11 +25,34 @@ pub const PROTOCOL_VERSION: &str = "12.0";
 pub trait CommandTransport {
     /// POST 一个 EAS 命令；`idempotent == false` 时不得自动重试。
     fn post(&self, cmd: &str, body: &[u8], idempotent: bool) -> Result<Vec<u8>>;
+
+    /// POST 一个请求体可能包含邮件/草稿正文等敏感内容的 EAS 命令。
+    ///
+    /// 实现不得把服务端响应体摘要或 3xx `Location` 头拼入错误（仍保留 HTTP
+    /// 状态码、错误分类、重定向不跟随与重试语义）。默认委托 [`post`](Self::post)，
+    /// 便于离线 mock 无需逐一实现。
+    fn post_without_response_snippet(
+        &self,
+        cmd: &str,
+        body: &[u8],
+        idempotent: bool,
+    ) -> Result<Vec<u8>> {
+        self.post(cmd, body, idempotent)
+    }
 }
 
 impl CommandTransport for Transport {
     fn post(&self, cmd: &str, body: &[u8], idempotent: bool) -> Result<Vec<u8>> {
         Transport::post(self, cmd, body, idempotent)
+    }
+
+    fn post_without_response_snippet(
+        &self,
+        cmd: &str,
+        body: &[u8],
+        idempotent: bool,
+    ) -> Result<Vec<u8>> {
+        Transport::post_without_response_snippet(self, cmd, body, idempotent)
     }
 }
 
@@ -222,6 +246,31 @@ impl Transport {
     /// 错误约定：5xx 在幂等重试耗尽后归为 [`Error::Protocol`]（进程退出码 5，按服务器/协议错误处理）；
     /// 网络错误/超时耗尽才归为 [`Error::Network`]（进程退出码 4）。3xx 不跟随，归为 [`Error::Protocol`]。
     pub fn post(&self, cmd: &str, body: &[u8], idempotent: bool) -> Result<Vec<u8>> {
+        self.post_inner(cmd, body, idempotent, true)
+    }
+
+    /// 同 [`post`](Self::post)，但出错时不读取/回显服务端响应体摘要或 3xx `Location`。
+    ///
+    /// 用于请求体承载邮件或草稿正文的命令（`Sync` Add/Delete/bootstrap、
+    /// `ResolveRecipients` 等），避免服务端通过错误响应体或重定向 `Location`
+    /// 回显正文或收件人地址。HTTP 状态码、错误分类、3xx 不跟随、重试与幂等语义
+    /// 保持不变。
+    pub fn post_without_response_snippet(
+        &self,
+        cmd: &str,
+        body: &[u8],
+        idempotent: bool,
+    ) -> Result<Vec<u8>> {
+        self.post_inner(cmd, body, idempotent, false)
+    }
+
+    fn post_inner(
+        &self,
+        cmd: &str,
+        body: &[u8],
+        idempotent: bool,
+        include_snippet: bool,
+    ) -> Result<Vec<u8>> {
         let url = self.post_url(cmd);
         let authorization = self.authorization_header();
         let attempts = if idempotent {
@@ -232,7 +281,7 @@ impl Transport {
 
         let mut last_error: Option<Error> = None;
         for attempt in 0..attempts {
-            match self.attempt_post(&url, &authorization, body) {
+            match self.attempt_post(&url, &authorization, body, include_snippet) {
                 Ok(response_body) => return Ok(response_body),
                 Err(AttemptError::Fatal(err)) => return Err(err),
                 Err(AttemptError::Retryable(err)) => {
@@ -251,7 +300,8 @@ impl Transport {
     /// - URL 查询串在 `DeviceType` 之后追加 `SaveInSentItems=1`（仅在 `save_in_sent_items == true` 时）；
     /// - **不自动重试**：SendMail 非幂等，只发起一次请求；
     /// - 成功判据：HTTP 200（空/非空响应 body 都视为成功，body 不读取展示）；
-    /// - 3xx 不跟随；4xx/5xx 复用现有 [`map_http_status`] / [`map_redirect_status`] 脱敏错误路径。
+    /// - 3xx 不跟随且不回显 `Location`；4xx/5xx/3xx 均不读取响应体摘要，只保留
+    ///   HTTP 状态码与 [`Error::Protocol`]/[`Error::Auth`] 分类。
     pub fn send_mail(&self, raw_mime: &[u8], save_in_sent_items: bool) -> Result<()> {
         let mut url = self.post_url("SendMail");
         if save_in_sent_items {
@@ -319,6 +369,7 @@ impl Transport {
         url: &str,
         authorization: &str,
         body: &[u8],
+        include_snippet: bool,
     ) -> std::result::Result<Vec<u8>, AttemptError> {
         let secrets = self.secrets(Some(authorization));
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -345,12 +396,20 @@ impl Transport {
                         })?;
                     Ok(buffer)
                 } else {
-                    Err(response_to_attempt_error(status, response, &secret_refs))
+                    Err(response_to_attempt_error(
+                        status,
+                        response,
+                        &secret_refs,
+                        include_snippet,
+                    ))
                 }
             }
-            Err(ureq::Error::Status(status, response)) => {
-                Err(response_to_attempt_error(status, response, &secret_refs))
-            }
+            Err(ureq::Error::Status(status, response)) => Err(response_to_attempt_error(
+                status,
+                response,
+                &secret_refs,
+                include_snippet,
+            )),
             Err(ureq::Error::Transport(transport)) => {
                 let message =
                     sanitize_text(&transport.to_string(), &secret_refs, ERROR_SNIPPET_LIMIT);
@@ -385,12 +444,20 @@ impl Transport {
                     let _ = std::io::copy(&mut response.into_reader(), &mut std::io::sink());
                     Ok(())
                 } else {
-                    Err(response_to_attempt_error(status, response, &secret_refs))
+                    Err(response_to_attempt_error(
+                        status,
+                        response,
+                        &secret_refs,
+                        false,
+                    ))
                 }
             }
-            Err(ureq::Error::Status(status, response)) => {
-                Err(response_to_attempt_error(status, response, &secret_refs))
-            }
+            Err(ureq::Error::Status(status, response)) => Err(response_to_attempt_error(
+                status,
+                response,
+                &secret_refs,
+                false,
+            )),
             Err(ureq::Error::Transport(transport)) => {
                 let message =
                     sanitize_text(&transport.to_string(), &secret_refs, ERROR_SNIPPET_LIMIT);
@@ -418,12 +485,20 @@ impl Transport {
                         commands,
                     })
                 } else {
-                    Err(response_to_attempt_error(status, response, &secret_refs))
+                    Err(response_to_attempt_error(
+                        status,
+                        response,
+                        &secret_refs,
+                        true,
+                    ))
                 }
             }
-            Err(ureq::Error::Status(status, response)) => {
-                Err(response_to_attempt_error(status, response, &secret_refs))
-            }
+            Err(ureq::Error::Status(status, response)) => Err(response_to_attempt_error(
+                status,
+                response,
+                &secret_refs,
+                true,
+            )),
             Err(ureq::Error::Transport(transport)) => {
                 let message =
                     sanitize_text(&transport.to_string(), &secret_refs, ERROR_SNIPPET_LIMIT);
@@ -444,23 +519,37 @@ fn attempt_error_to_error(err: AttemptError) -> Error {
 
 /// 把非 2xx 响应转成错误：3xx 不自动跟随（重定向对 EAS POST 语义不成立），
 /// 其余交给 [`classify_http_status`]。
+///
+/// `include_snippet == false`（敏感请求）时不读取响应体摘要，3xx 也不读取/拼接
+/// `Location` 头，避免 URL 编码的正文或隐藏 Bcc 经重定向地址回显；仍保留 HTTP
+/// 状态码、错误分类与 `redirect not followed` 语义。普通路径继续保留脱敏后的
+/// `Location` 与响应摘要。
 fn response_to_attempt_error(
     status: u16,
     response: ureq::Response,
     secrets: &[&str],
+    include_snippet: bool,
 ) -> AttemptError {
     if (300..400).contains(&status) {
+        if !include_snippet {
+            return AttemptError::Fatal(map_redirect_status(status, None, ""));
+        }
         let location = response
             .header("Location")
             .map(|value| sanitize_text(value, secrets, ERROR_SNIPPET_LIMIT));
         let snippet = response_snippet(response, secrets);
         return AttemptError::Fatal(map_redirect_status(status, location.as_deref(), &snippet));
     }
-    let snippet = response_snippet(response, secrets);
+    let snippet = if include_snippet {
+        response_snippet(response, secrets)
+    } else {
+        String::new()
+    };
     classify_http_status(status, &snippet)
 }
 
-/// 纯函数：3xx 重定向（客户端不跟随）→ [`Error::Protocol`]，含状态码与脱敏后的 Location。
+/// 纯函数：3xx 重定向（客户端不跟随）→ [`Error::Protocol`]，含状态码；`location` 与
+/// `snippet` 仅普通诊断路径传入，敏感请求路径传 `None`/空串以避免回显。
 pub fn map_redirect_status(status: u16, location: Option<&str>, snippet: &str) -> Error {
     let mut details = Vec::new();
     if let Some(location) = location.filter(|value| !value.is_empty()) {
@@ -1057,6 +1146,47 @@ mod tests {
     }
 
     #[test]
+    fn post_without_response_snippet_omits_body_but_keeps_status_and_retry_semantics() {
+        let server = MockServer::start(vec![
+            MockResponse::status(500, "echoed response body"),
+            MockResponse::ok(vec![0x07]),
+            MockResponse::status(400, "echoed response body 400"),
+            MockResponse::status(302, "echoed redirect body").header("Location", "/next"),
+        ]);
+        let transport = test_transport(&server, Duration::from_secs(2), 1);
+
+        // 幂等请求仍会对 5xx 重试；成功后返回响应体。
+        let response = transport
+            .post_without_response_snippet("Sync", b"sensitive request", true)
+            .expect("retry ok");
+        assert_eq!(response, vec![0x07]);
+        assert_eq!(server.request_count(), 2);
+
+        // 4xx 保留状态码与 Protocol 分类，但不回显响应体摘要。
+        let err = transport
+            .post_without_response_snippet("Sync", b"sensitive request", true)
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("400"), "{message}");
+        assert!(!message.contains("echoed response body"), "{message}");
+        assert_eq!(server.request_count(), 3);
+
+        // 3xx 不跟随，保留状态码与语义，但不回显 Location 或响应体摘要。
+        let err = transport
+            .post_without_response_snippet("Sync", b"sensitive request", false)
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("302"), "{message}");
+        assert!(message.contains("redirect not followed"), "{message}");
+        assert!(!message.contains("Location"), "{message}");
+        assert!(!message.contains("/next"), "{message}");
+        assert!(!message.contains("echoed redirect body"), "{message}");
+        assert_eq!(server.request_count(), 4);
+    }
+
+    #[test]
     fn send_mail_posts_raw_mime_with_save_in_sent_items() {
         let server = MockServer::start(vec![MockResponse::ok(Vec::new())]);
         let transport = test_transport(&server, Duration::from_secs(2), 3);
@@ -1108,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn send_mail_5xx_does_not_retry_and_redacts_secrets() {
+    fn send_mail_5xx_does_not_retry_and_omits_response_body() {
         let auth = expected_auth();
         let token = auth
             .strip_prefix("Basic ")
@@ -1124,8 +1254,9 @@ mod tests {
         let err = transport.send_mail(b"raw mime", true).unwrap_err();
         assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
         let message = err.to_string();
-        assert!(message.contains("500"));
-        assert!(message.contains("***"));
+        assert!(message.contains("500"), "{message}");
+        assert!(!message.contains("send failed"), "{message}");
+        assert!(!message.contains("***"), "{message}");
         assert!(!message.contains(TEST_PASSWORD));
         assert!(!message.contains(&token));
         assert!(!message.contains("Basic "));
@@ -1134,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn send_mail_redirect_is_not_followed() {
+    fn send_mail_redirect_is_not_followed_and_omits_location() {
         let server = MockServer::start(vec![
             MockResponse::status(302, "moved").header("Location", "http://127.0.0.1/elsewhere"),
             MockResponse::ok(Vec::new()),
@@ -1146,7 +1277,9 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("302"));
         assert!(message.contains("redirect not followed"));
-        assert!(message.contains("127.0.0.1/elsewhere"));
+        assert!(!message.contains("Location"), "{message}");
+        assert!(!message.contains("moved"), "{message}");
+        assert!(!message.contains("127.0.0.1/elsewhere"), "{message}");
         let requests = server.requests();
         assert_eq!(requests.len(), 1, "3xx must not be followed");
         assert!(requests[0].target.contains("Cmd=SendMail"));
@@ -1154,13 +1287,48 @@ mod tests {
     }
 
     #[test]
+    fn send_mail_302_with_sensitive_location_omits_location_and_body() {
+        let location = "http://127.0.0.1/redirect?body=secret%09more&bcc=hidden%40example.com&raw=hidden@example.com";
+        let server = MockServer::start(vec![
+            MockResponse::status(302, "moved secret%09more").header("Location", location),
+            MockResponse::ok(Vec::new()),
+        ]);
+        let transport = test_transport(&server, Duration::from_secs(2), 3);
+
+        let err = transport.send_mail(b"raw mime", true).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("302"), "{message}");
+        assert!(message.contains("redirect not followed"), "{message}");
+        for forbidden in [
+            "Location",
+            "/redirect",
+            "secret",
+            "secret%09more",
+            "secret%20body",
+            "hidden",
+            "hidden%40example.com",
+            "hidden@example.com",
+            "moved",
+        ] {
+            assert!(!message.contains(forbidden), "{forbidden}: {message}");
+        }
+        assert_eq!(
+            server.request_count(),
+            1,
+            "3xx SendMail must not retry/follow"
+        );
+    }
+
+    #[test]
     fn send_mail_401_maps_to_auth_error() {
-        let server = MockServer::start(vec![MockResponse::status(401, "denied")]);
+        let server = MockServer::start(vec![MockResponse::status(401, "denied body")]);
         let transport = test_transport(&server, Duration::from_secs(2), 3);
 
         let err = transport.send_mail(b"raw mime", true).unwrap_err();
         assert!(matches!(err, Error::Auth(_)), "got {err:?}");
         assert!(err.to_string().contains("401"));
+        assert!(!err.to_string().contains("denied body"));
         assert_eq!(server.request_count(), 1);
     }
 

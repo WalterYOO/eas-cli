@@ -126,11 +126,12 @@ fn help_and_version_work_for_all_commands() {
         "top-level help must document pfx_password_env: {help}"
     );
     assert!(
-        help.contains("--pfx-password-stdin"),
-        "top-level help must document --pfx-password-stdin: {help}"
+        help.contains("--pfx-pass-stdin"),
+        "top-level help must document --pfx-pass-stdin: {help}"
     );
     assert!(!help.contains("pfx_pass_env"), "{help}");
-    assert!(!help.contains("--pfx-pass-stdin"), "{help}");
+    assert!(help.contains("--pfx-pass-stdin"), "{help}");
+    assert!(!help.contains("--pfx-password-stdin"), "{help}");
     assert!(!help.contains("list/read/show"), "{help}");
     assert!(!help.contains("server_id 1"), "{help}");
     assert!(help.contains("`watch` 抑制"), "{help}");
@@ -169,10 +170,11 @@ fn help_and_version_work_for_all_commands() {
     assert_eq!(send_help.status.code(), Some(0));
     let send_text = stdout(&send_help);
     assert!(
-        send_text.contains("--pfx-password-stdin"),
-        "send help must document --pfx-password-stdin: {send_text}"
+        send_text.contains("--pfx-pass-stdin"),
+        "send help must document --pfx-pass-stdin: {send_text}"
     );
-    assert!(!send_text.contains("--pfx-pass-stdin"), "{send_text}");
+    assert!(send_text.contains("--pfx-pass-stdin"), "{send_text}");
+    assert!(!send_text.contains("--pfx-password-stdin"), "{send_text}");
 
     let version = run(&["--version"], None, Stdio::null());
     assert_eq!(version.status.code(), Some(0));
@@ -1735,7 +1737,7 @@ fn export_migrates_old_v1_db_and_reports_out_of_range_with_sync_hint() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let columns: Vec<String> = conn
         .prepare("PRAGMA table_info(message)")
         .unwrap()
@@ -1745,6 +1747,7 @@ fn export_migrates_old_v1_db_and_reports_out_of_range_with_sync_hint() {
         .collect();
     assert!(columns.iter().any(|c| c == "body_html"));
     assert!(columns.iter().any(|c| c == "html_state"));
+    assert!(columns.iter().any(|c| c == "body_is_html"));
 }
 
 #[test]

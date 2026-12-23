@@ -184,6 +184,34 @@
 - Windows 未配置 pfx 时签名/加密可走原生证书库（`CurrentUser\My`），但收件人证书元数据解析仍
   需要 `openssl x509`。
 
+### 草稿（draft）
+
+- `invalid input: draft new requires at least one field (...)` / `draft edit requires at least one
+  change (...)`：补字段或变更参数（退出 1）。
+- `--bcc` 在 `draft new/edit` 被拒绝：`invalid input ... use eas-cli draft send <TARGET> --bcc`
+  （退出 1）；需要密送时在 `draft send` 传入。
+- `invalid input: draft send requires at least one recipient (To/Cc/--bcc)`（退出 1，不调用 SendMail）。
+- SyncKey 失效（`Collection/Status=3`）会报错并提示 `eas-cli sync -f 草稿箱`：不要重放
+  `draft new`/`draft edit`（Add 非幂等）。Add/Delete 的网络超时或响应异常同样结果不确定，先
+  `sync -f 草稿箱` 核对再决定。
+- `draft edit` 部分失败：Add 成功但删旧草稿失败时退出码仍为 **0**，`old_draft_deleted=false` +
+  warning（新 ServerId 与旧 ServerId 都在输出里）；不要重跑 `draft edit`，按 warning 手动
+  `eas-cli draft delete <旧> --id` 并 `sync -f 草稿箱`。
+- `draft send` 部分失败：SendMail 成功但删草稿失败时退出码仍为 **0**，`sent=true,
+  draft_deleted=false` + warning；**绝不重跑 `draft send`**（会重复发信），按 warning 手动删草稿；
+  SendMail 明确失败（HTTP 错误响应）时草稿保留并报错，可核实后重试；若为超时/网络错误等结果不确定
+  情况，邮件可能已投递，不要直接重试，先核实（收件箱/已发送或其他客户端）再决定；草稿不会自动删除。
+- 草稿 Sync 正文被截断（`Truncated=1`）时 `draft send/edit` 会按需 ItemOperations Fetch 全文；
+  Fetch 失败会在发送/编辑前报错，草稿不变。HTML 草稿的本地 `body_is_html` 可能由 Fetch Type 1/2
+  内容差异补全；外部客户端草稿若没有正文缓存会先 Fetch。
+- 远端 Add/Delete/SendMail 已成功但本地 DB 写入失败：命令退出 0，输出保留 `server_id` 等远端
+  结果 + warning（new/edit 的 `id=null`）；**不要重跑**对应命令（会重复创建/发信），按 warning
+  用 `eas-cli sync -f 草稿箱` 或 `eas-cli draft delete <server_id> --id --local` 恢复本地状态。
+- 外部 S/MIME 草稿（signed/encrypted 或含 `smime.p7m`/`smime.p7s` 特征）`draft edit`/`draft send`
+  会直接拒绝；这是有意行为（避免把 S/MIME 载荷当普通附件发出）；可用 `draft delete` 删除。
+- 草稿附件始终按当前 `FileReference` Fetch（认证 3、网络 4、协议 5 失败会在发送/编辑前报错，
+  草稿不变；不会静默丢失附件继续发送）。
+
 ### 状态变更（mark/move/delete）失败与结果不确定
 
 - **明确拒绝**（本地 DB 与 SyncKey 不变）：
@@ -262,6 +290,8 @@
 
 ## 已知限制（agent 需要知道）
 
+- 草稿：`draft edit` 是替换式（Add 新 + Delete 旧），成功后 ServerId 改变；`draft new/edit` 不支持
+  `--bcc`（服务器 Sync 不回传 Bcc）；Drafts 同步固定 `FilterType=0`；多客户端并发编辑 last-write-wins。
 - **SaveInSentItems 不生效**：服务器实测忽略 `SaveInSentItems=1`，发出的信不会出现在「已发送」；
   不要靠 sync 已发送确认发送成功（发送成功的依据是 `send` 退出 0 / `sent: 1 message`）。
 - **move 无 Sync 事件**：MoveItems 后服务器不会向源/目标文件夹下发 Sync 变更；客户端本地立即

@@ -209,7 +209,7 @@ fn format_available_folders(folders: &[StoredFolder]) -> String {
         .join(", ")
 }
 
-fn sync_one_folder(
+pub(crate) fn sync_one_folder(
     store: &Store,
     transport: &dyn CommandTransport,
     folder: &StoredFolder,
@@ -227,6 +227,12 @@ fn sync_one_folder(
     let mut updates = 0usize;
     let mut deletes = 0usize;
     let max_pages = options.max_pages.max(1);
+    // 草稿箱固定 FilterType=0：FilterType=6 会隐藏超过 3 个月的草稿（含 `sync --all`）。
+    let effective_filter_type = if folder.folder_type == 3 {
+        crate::eas::draft::DRAFTS_FILTER_TYPE
+    } else {
+        options.filter_type
+    };
 
     loop {
         let page_context = format!(
@@ -240,7 +246,7 @@ fn sync_one_folder(
             sync_key: &requested_key,
             collection_id: &folder.server_id,
             window_size: options.window_size,
-            filter_type: options.filter_type,
+            filter_type: effective_filter_type,
             truncation_size: options.truncation_size,
         })
         .map_err(|err| with_context(err, &page_context))?;
@@ -543,6 +549,18 @@ mod tests {
             .child_named(PAGE_AS, "CollectionId")
             .and_then(WbxmlNode::text_value)
             .expect("CollectionId in Sync request")
+            .to_string()
+    }
+
+    fn request_filter_type(body: &[u8]) -> String {
+        let nodes = wbxml::decode(body).expect("decode Sync request");
+        let root = &nodes[0];
+        root.child_named(PAGE_AS, "Collections")
+            .and_then(|node| node.child_named(PAGE_AS, "Collection"))
+            .and_then(|node| node.child_named(PAGE_AS, "Options"))
+            .and_then(|node| node.child_named(PAGE_AS, "FilterType"))
+            .and_then(WbxmlNode::text_value)
+            .expect("FilterType in Sync request")
             .to_string()
     }
 
@@ -1836,5 +1854,53 @@ mod tests {
         let value = serde_json::to_value(&outcome).unwrap();
         assert!(value["elapsed_ms"].is_u64());
         assert!(value["elapsed_ms"].is_number());
+    }
+    #[test]
+    fn drafts_folder_sync_always_uses_filter_type_zero() {
+        let db = TempDb::new("drafts_filter");
+        let store = Store::open(&db.path).unwrap();
+        let account = test_account();
+        let account_id = store
+            .upsert_account(
+                &account.email,
+                &account.server,
+                &account.device_id,
+                &account.device_type,
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[
+                    crate::eas::models::Folder {
+                        server_id: "1".to_string(),
+                        parent_id: "0".to_string(),
+                        display_name: "收件箱".to_string(),
+                        folder_type: 2,
+                    },
+                    crate::eas::models::Folder {
+                        server_id: "2".to_string(),
+                        parent_id: "0".to_string(),
+                        display_name: "草稿箱".to_string(),
+                        folder_type: 3,
+                    },
+                ],
+            )
+            .unwrap();
+        let inbox = &folders[0];
+        let drafts = &folders[1];
+        store.save_sync_key(inbox.id, "10").unwrap();
+        store.save_sync_key(drafts.id, "20").unwrap();
+
+        // 即使配置 filter_type=6，草稿箱请求也必须使用 FilterType=0；收件箱保持配置值。
+        let transport = MockTransport::new(vec![ok(Vec::new()), ok(Vec::new())]);
+        let options = default_options();
+        let mut progress = |_message: &str| {};
+        sync_one_folder(&store, &transport, drafts, &options, &mut progress).expect("sync drafts");
+        sync_one_folder(&store, &transport, inbox, &options, &mut progress).expect("sync inbox");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(request_filter_type(&requests[0].1), "0");
+        assert_eq!(request_filter_type(&requests[1].1), "6");
     }
 }

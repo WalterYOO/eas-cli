@@ -62,8 +62,13 @@ description: >-
   `垃圾邮件`）、实际 server_id（以 `folders`/本地库为准）或类型名（`inbox`/`收件箱` 无同名
   文件夹时映射到 type=2）。`sync` 每次先 FolderSync 刷新本地表；`watch` 校验监听目标只用已有
   本地表，检测到变化进入同步时才刷新；`folders` 只查询服务器，不写本地表。
+- **草稿**：`draft new/edit/send/delete` 固定操作**草稿箱（Folder Type=3）**，不使用 `-f`；草稿的
+  `TARGET` 默认草稿箱内顺序序号（1 = 最新），`--id` 规则同上。`draft edit` 是替换式编辑
+  （`Sync Add` 新 MIME 草稿 + `Sync Delete` 旧草稿），成功后 ServerId 会变化；详情见下方配方与
+  `references/commands.md`。
 - **顺序序号 seq**：文件夹内按 `received_at DESC, id DESC` 排名，`1` = 最新。`read`、`show`、
-  `attachments`、`download`、`mark`、`move`、`delete`、`smime show` 的位置参数默认按 seq 解析；
+  `attachments`、`download`、`mark`、`move`、`delete`、`smime show`、`draft edit/send/delete`
+  的位置参数默认按 seq 解析；
   `list` 没有目标位置参数（`list 1` 是用法错误，退出 2），只展示 seq 列（`--id` 增加本地 id 列）。
   seq 随同步、状态变化、移动、删除而漂移——**不要跨操作缓存 seq**；脚本化优先用 `--id`
   （本地数字 message id，或当前账号内 ServerId 唯一前缀），或在同一时刻解析并操作。
@@ -82,7 +87,7 @@ description: >-
 | 类型 | 命令 | 说明 |
 | --- | --- | --- |
 | 仅本地（不发网络请求） | `whoami` `version` `list` `search` `show` `attachments` | `whoami`/`version` 不打开 DB；后四者需已 `sync`，打开/创建/迁移本地 DB |
-| 联网 | `login` `folders` `sync` `download` `export` `send`（非 dry-run）`mark` `move` `delete` | 需配置账号 + 凭据（macOS Keychain / Windows Credential Manager 或 `EAS_PASSWORD`；Linux 无可用系统凭据库，需 `EAS_PASSWORD`） |
+| 联网 | `login` `folders` `sync` `download` `export` `send`（非 dry-run）`draft new/edit/send/delete`（`draft send --dry-run` 除外）`mark` `move` `delete` | 需配置账号 + 凭据（macOS Keychain / Windows Credential Manager 或 `EAS_PASSWORD`；Linux 无可用系统凭据库，需 `EAS_PASSWORD`） |
 | 混合 | `read` `smime show` `watch` `certs` | 见下 |
 
 - `read` 有两条**独立**的联网/凭据路径，且**正文阶段先执行**：
@@ -120,6 +125,9 @@ description: >-
   `--refresh` 会查 GAL。
 - `send --dry-run`：不联网、不取密码、不读 pfx/证书，但仍需已配置账号（读取 config 与正文/附件
   文件并构造 MIME）。
+- `draft send --dry-run`：不联网、不取密码、不读 pfx/证书、不 Fetch 服务器正文/附件；仍需已配置
+  账号和本地草稿行（输出基于本地缓存字段）。`draft new/edit/delete` 与控制面一样需先有草稿箱本地
+  SyncKey（缺失时先做 Sync bootstrap（`SyncKey=0`）取新 key；失败不改本地）。
 
 ## 常用配方
 
@@ -213,6 +221,51 @@ printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-fil
 - S/MIME：`--sign`、`--encrypt` 或两者同用（sign-then-encrypt）；`[smime] default_mode` 仅在未给
   这两个 flag 时生效。Windows 未配置 pfx 时可使用原生证书库身份/原生 CryptoAPI。详见
   `references/smime.md`。
+
+### 草稿（`draft new/edit/send/delete`；固定草稿箱 Type=3，不用 `-f`）
+
+```bash
+eas-cli draft new --to bob@example.com --subject "草稿" --body "draft body"
+eas-cli draft new --to bob@example.com --subject "HTML" --body "<b>hi</b>" --html --attach a.pdf
+eas-cli draft edit 1 --subject "改后主题" --body "edited body"
+eas-cli draft edit 1 --cc "" --text --no-attach
+eas-cli draft send 1 --dry-run
+eas-cli draft send 1 --bcc secret@example.com
+eas-cli draft delete 1
+```
+
+- 草稿箱按类型 type=3 解析（不写死 server_id）；`TARGET` 默认草稿箱内顺序序号（1=最新），`--id`
+  走本地 id / ServerId 唯一前缀。草稿修改/发送/删除会联网并需要本地 SyncKey（缺失时先做 Sync
+  bootstrap（`SyncKey=0`）取新 key，失败不改本地）；Drafts 同步固定 `FilterType=0`（`sync -f 草稿箱`/`sync --all` 都看得到
+  旧草稿）。
+- 外部 S/MIME 草稿（signed/encrypted 或含 `smime.p7m`/`smime.p7s` 特征）`draft edit`/`draft send`
+  直接拒绝（`draft delete` 可删）；草稿附件始终按当前 `FileReference` 经 ItemOperations Fetch
+  取字节（不信任 `local_path`），取不到则拒绝，不会静默少附件发送。
+- `draft new` 至少给一个字段（`--to/--cc/--subject/--body/--body-file/--attach`）；写入走
+  `Sync Add` + `Body.Type=4` 完整 MIME（不要期望 Email 字段单独写入）；`--html` 表示正文按
+  `text/html` 存储。
+- `draft edit` 是**替换式**：先 Add 新 MIME 草稿，成功后 Delete 旧草稿（`DeletesAsMoves=0`），
+  所以成功后 **ServerId 改变**；省略字段不变，空字符串/空列表清空，`--html`/`--text` 切换类型，
+  未给 `--attach` 保留现有附件、`--attach` 替换全部、`--no-attach` 清空；至少给一个变更参数。
+  Add 成功但删旧失败时退出码 0，输出 `old_draft_deleted=false` + warning，不重试 Add；按提示手动
+  `draft delete <旧> --id`。
+- `draft send` 至少 1 个收件人（To/Cc/`--bcc`）；复用 `send` 的 MIME/S/MIME 管线（`--sign`/
+  `--encrypt`/`--pfx`/`--pfx-pass-stdin`），`--bcc` 只本次生效且输出只显示数量；先 `SendMail`
+  再永久删除草稿。SendMail 成功但删草稿失败：退出码 0、`sent=true, draft_deleted=false` + warning，
+  **不要重跑 `draft send`**（会重复发信），按 warning 手动删草稿。
+- `draft new/edit` 不支持 `--bcc`（EAS Sync 不回传 Bcc，无法往返）：会以 `invalid input` 拒绝并
+  提示用 `draft send --bcc`。
+- `draft delete` 永久删除（`DeletesAsMoves=0`，不进已删除）；服务器不向增量 Sync 回传 Delete
+  事件，成功后本地直接删行。远端成功但本地删行失败时退出 0 + warning；用
+  `draft delete <server_id> --id --local` 只清理本地陈旧行（不联网、不取密码、不改 SyncKey，
+  `deleted=false, local_removed=true`）。Add/Delete 均非幂等、不重试；SyncKey 失效（Status=3）
+  报错先 `sync -f 草稿箱`，不要盲目重试。
+- 远端成功但本地写库失败或 Add 返回 ServerId 冲突（`draft new/edit` 的 `id=null`、`draft send/delete`
+  的 warning）退出码 0，输出保留 `server_id`/远端结果 + warning；**不要重跑**
+  `draft new/edit/send/delete`（会重复创建/发信），按 warning 里的 `sync`/`--local` 命令恢复。
+  `draft send` 的 `local_removed` 表示本地草稿行是否已清理（远端删成功但本地删行失败为 false）。
+- `draft send --dry-run` 只输出基于本地缓存的发送计划，不联网、不取密码、不 Fetch 服务器正文/
+  附件。
 
 ### 状态变更（本地校验 → 联网 → 本地更新；失败/不确定时先 sync 核对）
 
@@ -353,8 +406,13 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
   `server suggests...` 可能缺省；`--once` 在 `synced == 0`（含 Status=2 仅未监听变化）时输出
   `no_changes` 并退出 0。
 - HTML 转文本对纯图片/无文字 HTML 可能为空，用 `read --html` 看原始 HTML。
-- 数据库 schema v1→v2 自动迁移（新增 `body_html`/`html_state`，旧数据保留）；本地命令打开 DB 时
-  可能创建/迁移 schema。
+- 数据库 schema v1→v2 自动迁移（新增 `body_html`/`html_state`，旧数据保留）；v2→v3 自动迁移
+  （新增 `body_is_html`，旧数据保留）；本地命令打开 DB 时可能创建/迁移 schema。
+- **草稿**：`draft edit` 替换式编辑后 ServerId 变化；多客户端并发编辑为 last-write-wins；
+  `draft new/edit` 拒绝 `--bcc`（服务器不回传）；HTML/纯文本原生类型不可由 Sync Body.Type 判定
+  （本地 `body_is_html` 或 Fetch Type 1/2 差异）；Sync 截断的正文在 `draft send/edit` 时按需 Fetch
+  全文；服务器草稿默认 `Read=1`；外部 S/MIME 草稿不支持编辑/发送；`draft delete --local` 只清
+  本地行，不删远端。
 - **`--id` 与共享 DB**：同一数据目录所有账号共享 DB，`--config` 不隔离；`--id` 在当前账号范围解析
   （忽略 `-f`，其他账号视为未找到）；先用当前账号 `list`/`search`/`show` 确认归属，不要拿来源
   不明的缓存 id 直接变更/下载。

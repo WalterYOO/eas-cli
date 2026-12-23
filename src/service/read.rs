@@ -1440,6 +1440,7 @@ mod tests {
             body_state: BODY_STATE_MISSING.to_string(),
             body_html: None,
             html_state: BODY_STATE_MISSING.to_string(),
+            body_is_html: false,
             has_attachments: false,
             smime: None,
             attachments: vec![],

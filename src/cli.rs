@@ -28,7 +28,7 @@ use clap::{Parser, Subcommand};
   - 默认文件夹按文件夹类型解析为收件箱（不依赖 server_id）；-f/--folder 接受显示名或 server_id。\n  \
   - read 默认显示纯文本（为空时自动回退到 HTML 并转可读文本）；read --html 显示原始 HTML 正文。\n  \
   - S/MIME 收信：未配置 [smime] pfx_path 时，macOS 用登录钥匙串身份（security cms），Windows 用原生证书库 CurrentUser\\My（可用 [smime] cert_thumbprint 指定证书）；配置 pfx_path 时用 openssl（密码来自 pfx_password_env 默认 EAS_PFX_PASSWORD，仅传子进程环境，不入配置/日志）。\n  \
-  - S/MIME 发信：--sign/--encrypt 使用 [smime] pfx_path 或 --pfx PATH（openssl；密码来自 pfx_password_env 或 --pfx-password-stdin）；Windows 未配置 pfx_path 时签名取原生证书库 CurrentUser\\My 身份、加密走原生 CryptoAPI。\n  \
+  - S/MIME 发信：--sign/--encrypt 使用 [smime] pfx_path 或 --pfx PATH（openssl；密码来自 pfx_password_env 或 --pfx-pass-stdin）；Windows 未配置 pfx_path 时签名取原生证书库 CurrentUser\\My 身份、加密走原生 CryptoAPI。\n  \
   - 退出码：0 成功；1 一般/配置/数据库错误；2 用法错误；3 认证失败；4 网络错误；5 协议/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断。"
 )]
 pub struct Cli {
@@ -327,27 +327,52 @@ pub enum Command {
     ))]
     Send {
         /// 收件人地址（可重复，或用逗号分隔多个）
-        #[arg(long = "to", value_name = "ADDR", value_delimiter = ',')]
+        #[arg(
+            long = "to",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            allow_hyphen_values = true
+        )]
         to: Vec<String>,
 
         /// 抄送地址（可重复，或用逗号分隔多个）
-        #[arg(long = "cc", value_name = "ADDR", value_delimiter = ',')]
+        #[arg(
+            long = "cc",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            allow_hyphen_values = true
+        )]
         cc: Vec<String>,
 
         /// 密送地址（可重复，或用逗号分隔多个）；写入 MIME 的 Bcc 头供服务器路由，CLI 输出只显示数量不展示地址
-        #[arg(long = "bcc", value_name = "ADDR", value_delimiter = ',')]
+        #[arg(
+            long = "bcc",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            allow_hyphen_values = true
+        )]
         bcc: Vec<String>,
 
         /// 邮件主题
-        #[arg(long = "subject", value_name = "TEXT")]
+        #[arg(long = "subject", value_name = "TEXT", allow_hyphen_values = true)]
         subject: String,
 
         /// 正文文本（与 --body-file 二选一）
-        #[arg(long = "body", value_name = "TEXT", conflicts_with = "body_file")]
+        #[arg(
+            long = "body",
+            value_name = "TEXT",
+            conflicts_with = "body_file",
+            allow_hyphen_values = true
+        )]
         body: Option<String>,
 
         /// 从文件读取正文（UTF-8；`-` 表示标准输入；与 --body 二选一）
-        #[arg(long = "body-file", value_name = "PATH", conflicts_with = "body")]
+        #[arg(
+            long = "body-file",
+            value_name = "PATH",
+            conflicts_with = "body",
+            allow_hyphen_values = true
+        )]
         body_file: Option<PathBuf>,
 
         /// 正文按 text/html 发送（默认 text/plain）
@@ -355,7 +380,7 @@ pub enum Command {
         html: bool,
 
         /// 添加附件（可重复）
-        #[arg(long = "attach", value_name = "PATH")]
+        #[arg(long = "attach", value_name = "PATH", allow_hyphen_values = true)]
         attach: Vec<PathBuf>,
 
         /// 只构造并打印 MIME 头/摘要，不联网、不取密码、不读 pfx/证书
@@ -375,12 +400,12 @@ pub enum Command {
         encrypt: bool,
 
         /// 覆盖 [smime] pfx_path 的 PKCS#12 身份文件路径（配置后始终用 openssl）
-        #[arg(long = "pfx", value_name = "PATH")]
+        #[arg(long = "pfx", value_name = "PATH", allow_hyphen_values = true)]
         pfx: Option<PathBuf>,
 
         /// 从标准输入读取一行作为 PKCS#12 密码（不能与 --body-file - 同用）
-        #[arg(long = "pfx-password-stdin")]
-        pfx_password_stdin: bool,
+        #[arg(long = "pfx-pass-stdin")]
+        pfx_pass_stdin: bool,
     },
 
     /// 查询收件人 S/MIME 证书（缓存优先，缺失时查询 GAL 并写缓存）
@@ -460,10 +485,227 @@ pub enum Command {
         permanent: bool,
     },
 
+    /// 草稿操作（新建/替换式编辑/发送/永久删除；固定操作草稿箱 Type=3，不使用 -f）
+    Draft {
+        #[command(subcommand)]
+        action: DraftAction,
+    },
+
     /// S/MIME：解密 / 验签后显示邮件（或查看签名状态）
     Smime {
         #[command(subcommand)]
         action: SmimeAction,
+    },
+}
+
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum DraftAction {
+    /// 在草稿箱新建草稿（Sync Add + Body.Type=4 MIME；字段至少提供一个；不支持 --bcc）
+    ///
+    /// To/Cc/Subject/Body 均可省略；服务器允许无收件人/空主题/空正文。
+    /// 不支持 --bcc（EAS Sync 不回传 Bcc）；需要密送请在 `draft send` 使用 --bcc。
+    New {
+        /// 收件人地址（可重复，或用逗号分隔多个；省略表示无收件人）
+        #[arg(
+            long = "to",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            allow_hyphen_values = true
+        )]
+        to: Vec<String>,
+
+        /// 抄送地址（可重复，或用逗号分隔多个）
+        #[arg(
+            long = "cc",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            allow_hyphen_values = true
+        )]
+        cc: Vec<String>,
+
+        /// 不支持：草稿不保留 Bcc（仅 `draft send --bcc` 本次发送生效）
+        #[arg(
+            long = "bcc",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            hide = true,
+            allow_hyphen_values = true
+        )]
+        bcc: Vec<String>,
+
+        /// 邮件主题（省略表示空主题）
+        #[arg(long = "subject", value_name = "TEXT", allow_hyphen_values = true)]
+        subject: Option<String>,
+
+        /// 正文文本（与 --body-file 二选一；省略表示空正文）
+        #[arg(
+            long = "body",
+            value_name = "TEXT",
+            conflicts_with = "body_file",
+            allow_hyphen_values = true
+        )]
+        body: Option<String>,
+
+        /// 从文件读取正文（UTF-8；`-` 表示标准输入；与 --body 二选一）
+        #[arg(
+            long = "body-file",
+            value_name = "PATH",
+            conflicts_with = "body",
+            allow_hyphen_values = true
+        )]
+        body_file: Option<PathBuf>,
+
+        /// 正文按 text/html 存储（默认 text/plain）
+        #[arg(long = "html")]
+        html: bool,
+
+        /// 添加附件（可重复）
+        #[arg(long = "attach", value_name = "PATH", allow_hyphen_values = true)]
+        attach: Vec<PathBuf>,
+    },
+
+    /// 替换式编辑草稿（Sync Add 新 MIME 草稿 + Sync Delete 旧草稿；ServerId 会变化）
+    ///
+    /// 省略字段保持不变；空字符串/空列表清空；--html/--text 切换正文类型；
+    /// 未给 --attach 保留现有附件，--attach 替换全部，--no-attach 清空。
+    /// 不支持 --bcc（仅 `draft send --bcc` 本次发送生效）。
+    Edit {
+        /// 顺序序号（默认草稿箱内 1 = 最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
+
+        /// 收件人地址（可重复/逗号分隔；省略不变，空字符串清空）
+        #[arg(
+            long = "to",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            allow_hyphen_values = true
+        )]
+        to: Option<Vec<String>>,
+
+        /// 抄送地址（可重复/逗号分隔；省略不变，空字符串清空）
+        #[arg(
+            long = "cc",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            allow_hyphen_values = true
+        )]
+        cc: Option<Vec<String>>,
+
+        /// 不支持：草稿不保留 Bcc（仅 `draft send --bcc` 本次发送生效）
+        #[arg(
+            long = "bcc",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            hide = true,
+            allow_hyphen_values = true
+        )]
+        bcc: Vec<String>,
+
+        /// 邮件主题（省略不变，空字符串清空）
+        #[arg(long = "subject", value_name = "TEXT", allow_hyphen_values = true)]
+        subject: Option<String>,
+
+        /// 新正文文本（省略不变；与 --body-file 二选一）
+        #[arg(
+            long = "body",
+            value_name = "TEXT",
+            conflicts_with = "body_file",
+            allow_hyphen_values = true
+        )]
+        body: Option<String>,
+
+        /// 从文件读取新正文（UTF-8；`-` 表示标准输入；与 --body 二选一）
+        #[arg(
+            long = "body-file",
+            value_name = "PATH",
+            conflicts_with = "body",
+            allow_hyphen_values = true
+        )]
+        body_file: Option<PathBuf>,
+
+        /// 正文类型切换为 text/html（与 --text 二选一）
+        #[arg(long = "html", conflicts_with = "text")]
+        html: bool,
+
+        /// 正文类型切换为 text/plain（与 --html 二选一）
+        #[arg(long = "text", conflicts_with = "html")]
+        text: bool,
+
+        /// 替换全部附件（可重复；省略则保留现有附件）
+        #[arg(
+            long = "attach",
+            value_name = "PATH",
+            conflicts_with = "no_attach",
+            allow_hyphen_values = true
+        )]
+        attach: Vec<PathBuf>,
+
+        /// 清空全部附件（与 --attach 二选一）
+        #[arg(long = "no-attach", conflicts_with = "attach")]
+        no_attach: bool,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+    },
+
+    /// 发送草稿（复用 SendMail/MIME/S-MIME 管线；成功后永久删除草稿）
+    ///
+    /// 发送前至少需要 1 个收件人（To/Cc/--bcc）；Bcc 仅本次发送生效且输出只显示数量。
+    /// SendMail 成功但删草稿失败时退出码仍为 0（sent=true, draft_deleted=false + warning）。
+    Send {
+        /// 顺序序号（默认草稿箱内 1 = 最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
+
+        /// 密送地址（可重复，或用逗号分隔多个）；仅本次发送生效，输出只显示数量
+        #[arg(
+            long = "bcc",
+            value_name = "ADDR",
+            value_delimiter = ',',
+            allow_hyphen_values = true
+        )]
+        bcc: Vec<String>,
+
+        /// 对邮件做 S/MIME 签名
+        #[arg(long = "sign")]
+        sign: bool,
+
+        /// 对邮件做 S/MIME 加密（缺证书时失败不发送）
+        #[arg(long = "encrypt")]
+        encrypt: bool,
+
+        /// 覆盖 [smime] pfx_path 的 PKCS#12 身份文件路径
+        #[arg(long = "pfx", value_name = "PATH", allow_hyphen_values = true)]
+        pfx: Option<PathBuf>,
+
+        /// 从标准输入读取一行作为 PKCS#12 密码
+        #[arg(long = "pfx-pass-stdin")]
+        pfx_pass_stdin: bool,
+
+        /// 只输出解析后的字段/收件人/附件元信息计划；不联网、不取密码、不读 pfx/证书、不 Fetch
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+    },
+
+    /// 永久删除草稿（Sync Delete，DeletesAsMoves=0；不进入已删除文件夹）
+    Delete {
+        /// 顺序序号（默认草稿箱内 1 = 最新）；--id 时为本地 message id 或 ServerId 唯一前缀
+        #[arg(value_name = "TARGET", allow_negative_numbers = true)]
+        target: String,
+
+        /// 按本地 message id 或 ServerId 唯一前缀解析 TARGET（兼容旧用法）
+        #[arg(long = "id")]
+        by_id: bool,
+
+        /// 仅清理本地草稿行（远端草稿已删除但本地清理失败后的恢复；不访问服务器/不取密码）
+        #[arg(long = "local")]
+        local: bool,
     },
 }
 
@@ -1052,7 +1294,7 @@ mod tests {
                 sign: false,
                 encrypt: false,
                 pfx: None,
-                pfx_password_stdin: false,
+                pfx_pass_stdin: false,
             }
         );
     }
@@ -1103,7 +1345,7 @@ mod tests {
                 sign: false,
                 encrypt: false,
                 pfx: None,
-                pfx_password_stdin: false,
+                pfx_pass_stdin: false,
             }
         );
     }
@@ -1175,7 +1417,7 @@ mod tests {
             "--encrypt",
             "--pfx",
             "id.p12",
-            "--pfx-password-stdin",
+            "--pfx-pass-stdin",
         ])
         .expect("parse smime send");
         assert_eq!(
@@ -1194,7 +1436,7 @@ mod tests {
                 sign: true,
                 encrypt: true,
                 pfx: Some(PathBuf::from("id.p12")),
-                pfx_password_stdin: true,
+                pfx_pass_stdin: true,
             }
         );
     }
@@ -1566,6 +1808,195 @@ mod tests {
         ] {
             let err = parse(&args).expect_err("usage error");
             assert_eq!(err.exit_code(), 2, "args={args:?}: {err}");
+        }
+    }
+    #[test]
+    fn send_accepts_hyphen_leading_values_and_pfx_pass_stdin() {
+        let cli = parse(&[
+            "eas-cli",
+            "send",
+            "--to",
+            "-odd@example.com",
+            "--cc",
+            "--cc@example.com",
+            "--bcc",
+            "--hidden@example.com",
+            "--subject",
+            "--subject text",
+            "--body",
+            "---body starts with dashes",
+            "--attach",
+            "-note.txt",
+            "--pfx",
+            "-identity.p12",
+            "--pfx-pass-stdin",
+        ])
+        .expect("parse send with hyphen-leading values");
+        match cli.command {
+            Command::Send {
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+                attach,
+                pfx,
+                pfx_pass_stdin,
+                ..
+            } => {
+                assert_eq!(to, vec!["-odd@example.com".to_string()]);
+                assert_eq!(cc, vec!["--cc@example.com".to_string()]);
+                assert_eq!(bcc, vec!["--hidden@example.com".to_string()]);
+                assert_eq!(subject, "--subject text");
+                assert_eq!(body.as_deref(), Some("---body starts with dashes"));
+                assert_eq!(attach, vec![PathBuf::from("-note.txt")]);
+                assert_eq!(pfx, Some(PathBuf::from("-identity.p12")));
+                assert!(pfx_pass_stdin);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = parse(&[
+            "eas-cli",
+            "send",
+            "--to",
+            "bob@example.com",
+            "--subject",
+            "s",
+            "--body-file",
+            "-body.txt",
+            "--dry-run",
+        ])
+        .expect("parse send body-file with hyphen path");
+        match cli.command {
+            Command::Send { body_file, .. } => {
+                assert_eq!(body_file, Some(PathBuf::from("-body.txt")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn draft_commands_accept_hyphen_leading_values_and_local_flag() {
+        let cli = parse(&[
+            "eas-cli",
+            "draft",
+            "new",
+            "--to",
+            "-odd@example.com",
+            "--cc",
+            "--cc@example.com",
+            "--subject",
+            "--draft subject",
+            "--body",
+            "---draft body",
+            "--attach",
+            "-draft.txt",
+        ])
+        .expect("parse draft new hyphen values");
+        match cli.command {
+            Command::Draft {
+                action:
+                    DraftAction::New {
+                        to,
+                        cc,
+                        subject,
+                        body,
+                        attach,
+                        ..
+                    },
+            } => {
+                assert_eq!(to, vec!["-odd@example.com".to_string()]);
+                assert_eq!(cc, vec!["--cc@example.com".to_string()]);
+                assert_eq!(subject.as_deref(), Some("--draft subject"));
+                assert_eq!(body.as_deref(), Some("---draft body"));
+                assert_eq!(attach, vec![PathBuf::from("-draft.txt")]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = parse(&[
+            "eas-cli",
+            "draft",
+            "edit",
+            "1",
+            "--to",
+            "--to@example.com",
+            "--subject",
+            "--edited subject",
+            "--body",
+            "---edited body",
+            "--attach",
+            "-edited.txt",
+        ])
+        .expect("parse draft edit hyphen values");
+        match cli.command {
+            Command::Draft {
+                action:
+                    DraftAction::Edit {
+                        to,
+                        subject,
+                        body,
+                        attach,
+                        ..
+                    },
+            } => {
+                assert_eq!(to, Some(vec!["--to@example.com".to_string()]));
+                assert_eq!(subject.as_deref(), Some("--edited subject"));
+                assert_eq!(body.as_deref(), Some("---edited body"));
+                assert_eq!(attach, vec![PathBuf::from("-edited.txt")]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = parse(&[
+            "eas-cli",
+            "draft",
+            "send",
+            "1",
+            "--bcc",
+            "--hidden@example.com",
+            "--pfx",
+            "-identity.p12",
+            "--pfx-pass-stdin",
+            "--dry-run",
+        ])
+        .expect("parse draft send hyphen values");
+        match cli.command {
+            Command::Draft {
+                action:
+                    DraftAction::Send {
+                        bcc,
+                        pfx,
+                        pfx_pass_stdin,
+                        dry_run,
+                        ..
+                    },
+            } => {
+                assert_eq!(bcc, vec!["--hidden@example.com".to_string()]);
+                assert_eq!(pfx, Some(PathBuf::from("-identity.p12")));
+                assert!(pfx_pass_stdin);
+                assert!(dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = parse(&["eas-cli", "draft", "delete", "2:old", "--id", "--local"])
+            .expect("parse draft delete --local");
+        match cli.command {
+            Command::Draft {
+                action:
+                    DraftAction::Delete {
+                        target,
+                        by_id,
+                        local,
+                    },
+            } => {
+                assert_eq!(target, "2:old");
+                assert!(by_id);
+                assert!(local);
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }

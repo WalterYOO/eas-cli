@@ -21,7 +21,7 @@
 | P8 | S/MIME 解密/验签 | ✅ 8a/8b 完成 2026-12-22（钥匙串解密 + 真实公司 pfx 签名+加密实测通过） | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
 | P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
-| P11 | 草稿功能（创建/编辑/发送/删除） | 🔄 P11a 已完成（2026-12-23）；P11b 待开始 | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
+| P11 | 草稿功能（创建/编辑/发送/删除） | 🔄 P11a/P11b 已完成（2026-12-23）；P11c 待验收 | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
 | P12 | EML 导出（原始 MIME） | 🔄 P12a、P12b 已完成（2026-12-23）；P12c 待做 | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
 
@@ -421,15 +421,17 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 
 ### 11b 实现（开发 worker；离线）
 
+状态：**已完成（2026-12-23）**；六轮独立 Codex 审查通过（最终 `review/p11b` @ `8cbab8d`）；合并 main 后离线验收全绿。
+
 任务：
-- [ ] schema v3：`message.body_is_html INTEGER NOT NULL DEFAULT 0`；`SCHEMA_VERSION=3`；v2→v3 自动迁移（保留旧数据，幂等）；CLI 建草稿时写入该列；同步/补全时按 11a 结论维护（Sync 的 Body.Type 只是请求偏好，不能判定原生 HTML）；迁移/旧库保留测试。
-- [ ] `eas/draft.rs`（纯函数，便于单测）：草稿 Sync Add 请求编码——`AirSyncBase.Body{Type=4, Data=<完整 RFC822 MIME，CRLF>}` + 可选 `ClientId`；起草 MIME（Subject/To/Cc/正文纯文本或 HTML/附件 multipart/mixed，按 11a 实测格式）；Sync Delete 请求编码（`DeletesAsMoves=0`）；`Responses/Add{ClientId, ServerId, Status}` / `Responses/Delete{ServerId, Status}` 解析；整体 Status 与 SyncKey 严格校验（失效 key Status=3 不得重放 Add）；WBXML 单测 + 脱敏夹具字节比对。不实现草稿 Change。
-- [ ] `service/draft.rs`：草稿箱按 Type=3 解析（不写死 id）；Drafts Sync 强制 `FilterType=0`；SyncKey 缺失时 bootstrap（失败不改本地）；`new`/`edit`/`send`/`delete` 编排；本地 `message` 行插入/更新/删除；TARGET 默认草稿箱顺序序号/--id；正文不全时用 ItemOperations Fetch 补全（HTML 草稿 Type=1 纯文本、Type=2 原始 HTML；纯文本草稿两者一致）；`draft edit` 为**替换式**：Add 新 MIME 草稿成功后再 Delete 旧草稿，新增/删除部分失败语义（新成功旧失败 → 保留新旧本地行并报告 `old_draft_deleted=false`，不自动重试；Add 失败则旧草稿保留）；`draft send` 对带附件草稿按 DESIGN 规则处理（不支持 S/MIME/编辑冲突时拒绝并提示）；无收件人拒发；错误不含正文/凭据。
-- [ ] `service/sync.rs`：Drafts 使用 `FilterType=0`；草稿正文类型/截断处理（Sync 截断时按需 Fetch 补全）；按 ServerId upsert，避免本地刚建草稿被覆盖或重复；Delete 无增量事件，本地删除需配合 Sync Delete 响应处理。
-- [ ] `draft send`：复用 P5/P8 MIME 与 S/MIME 管线（`--sign/--encrypt/--pfx/--pfx-pass-stdin`、`[smime] default_mode`、`--dry-run`、`--bcc` 仅本次发送且输出不泄露地址）；SendMail 成功后 Sync Delete 草稿（`DeletesAsMoves=0`）；SendMail 失败保留草稿；SendMail 成功但删草稿失败 → exit 0 + `sent=true, draft_deleted=false` + warning、保留本地行、绝不重试 SendMail；Add/Delete 均非幂等不自动重试。
-- [ ] CLI：`cli.rs` 新增 `draft new/edit/send/delete`（按 DESIGN §6：new/edit 支持 `--to/--cc/--subject/--body/--body-file/--html/--attach`；edit 支持 `--no-attach`、`--text`；send 支持 `--bcc/--sign/--encrypt/--pfx/--pfx-pass-stdin/--dry-run`；`draft new/edit` 拒绝 `--bcc` 并提示 `draft send --bcc`；`--id`/`--json`）；`main.rs` human/JSON 输出与退出码；JSON 字段覆盖 id/server_id/old_server_id/old_draft_deleted/body_is_html/sent/draft_deleted/warning 等。
-- [ ] 文档（协调者在代码集成后更新；开发 worker 不改文档）：README 草稿用法、`skills/eas-cli/SKILL.md` 与 `skills/eas-cli/references/commands.md`（补 `draft new/edit/send/delete` 用法、替换式编辑语义、`--bcc` 限制、草稿箱同步注意点）、CHANGELOG 草稿条目；更新 DESIGN 中与 11a 实测不符的细节。
-- [ ] 离线验收：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；测试覆盖新建/替换式编辑（含部分失败）/发送/删除成功与失败、JSON、Bcc 隐私、部分失败不重试、schema 迁移、无效 SyncKey、无收件人/缺本地行拒绝、Drafts FilterType=0；不联网、不用真实凭据、不提交真实邮件夹具。
+- [x] schema v3：`message.body_is_html INTEGER NOT NULL DEFAULT 0`；`SCHEMA_VERSION=3`；v2→v3 自动迁移（保留旧数据，幂等）；CLI 建草稿时写入该列；同步/补全时按 11a 结论维护（Sync 的 Body.Type 只是请求偏好，不能判定原生 HTML）；迁移/旧库保留测试。
+- [x] `eas/draft.rs`（纯函数，便于单测）：草稿 Sync Add 请求编码——`AirSyncBase.Body{Type=4, Data=<完整 RFC822 MIME，CRLF>}` + 可选 `ClientId`；起草 MIME（Subject/To/Cc/正文纯文本或 HTML/附件 multipart/mixed，按 11a 实测格式）；Sync Delete 请求编码（`DeletesAsMoves=0`）；`Responses/Add{ClientId, ServerId, Status}` / `Responses/Delete{ServerId, Status}` 解析；整体 Status 与 SyncKey 严格校验（失效 key Status=3 不得重放 Add）；WBXML 单测 + 脱敏夹具字节比对。不实现草稿 Change。
+- [x] `service/draft.rs`：草稿箱按 Type=3 解析（不写死 id）；Drafts Sync 强制 `FilterType=0`；SyncKey 缺失时 bootstrap（失败不改本地）；`new`/`edit`/`send`/`delete` 编排；本地 `message` 行插入/更新/删除；TARGET 默认草稿箱顺序序号/--id；正文不全时用 ItemOperations Fetch 补全（HTML 草稿 Type=1 纯文本、Type=2 原始 HTML；纯文本草稿两者一致）；`draft edit` 为**替换式**：Add 新 MIME 草稿成功后再 Delete 旧草稿，新增/删除部分失败语义（新成功旧失败 → 保留新旧本地行并报告 `old_draft_deleted=false`，不自动重试；Add 失败则旧草稿保留）；`draft send`/`draft edit` 对外部 S/MIME 草稿拒绝并提示（`draft delete` 可删）；草稿附件强制绑定 FileReference/按需 Fetch，取不到拒绝；本地 DB 部分失败保留远端结果并输出恢复命令（`id=null`/warning，`--local` 清理陈旧行）；无收件人拒发；错误不含正文、Bcc/凭据。
+- [x] `service/sync.rs`：Drafts 使用 `FilterType=0`；草稿正文类型/截断处理（Sync 截断时按需 Fetch 补全）；按 ServerId upsert，避免本地刚建草稿被覆盖或重复；Delete 无增量事件，本地删除需配合 Sync Delete 响应处理。
+- [x] `draft send`：复用 P5/P8 MIME 与 S/MIME 管线（`--sign/--encrypt/--pfx/--pfx-pass-stdin`、`[smime] default_mode`、`--dry-run`、`--bcc` 仅本次发送且输出不泄露地址）；SendMail 成功后 Sync Delete 草稿（`DeletesAsMoves=0`）；SendMail 失败保留草稿；SendMail 成功但删草稿失败 → exit 0 + `sent=true, draft_deleted=false` + warning、保留本地行、绝不重试 SendMail；Add/Delete 均非幂等不自动重试。
+- [x] CLI：`cli.rs` 新增 `draft new/edit/send/delete`（按 DESIGN §6：new/edit 支持 `--to/--cc/--subject/--body/--body-file/--html/--attach`；edit 支持 `--no-attach`、`--text`；send 支持 `--bcc/--sign/--encrypt/--pfx/--pfx-pass-stdin/--dry-run`；`draft new/edit` 拒绝 `--bcc` 并提示 `draft send --bcc`；`draft delete --local` 本地恢复；`--id`/`--json`）；`main.rs` human/JSON 输出与退出码；JSON 字段覆盖 id（可 null）/server_id/old_server_id/old_draft_deleted/body_is_html/sent/draft_deleted/deleted/local_removed/warning 等。
+- [x] 文档（协调者在代码集成后更新；开发 worker 不改文档）：README 草稿用法、`skills/eas-cli/SKILL.md` 与 `skills/eas-cli/references/commands.md`（补 `draft new/edit/send/delete` 用法、替换式编辑语义、`--bcc` 限制、草稿箱同步注意点）、CHANGELOG 草稿条目；更新 DESIGN 中与 11a 实测不符的细节。
+- [x] 离线验收：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；测试覆盖新建/替换式编辑（含部分失败）/发送/删除成功与失败、JSON、Bcc 隐私、部分失败不重试、schema 迁移、无效 SyncKey、无收件人/缺本地行拒绝、Drafts FilterType=0；不联网、不用真实凭据、不提交真实邮件夹具。
 
 **验收（离线）**：上述命令全绿且新增测试覆盖；独立审查（review worker，Codex）无 blocker/should-fix 或已复审通过。
 
