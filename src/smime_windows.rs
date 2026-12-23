@@ -456,6 +456,16 @@ pub(crate) fn verify_detached_with_backend(
     candidates: &[Vec<u8>],
     config: &SmimeConfig,
 ) -> VerifyOutcome {
+    let refs: Vec<&[u8]> = candidates.iter().map(Vec::as_slice).collect();
+    verify_detached_candidates_with_backend(backend, sig_der, &refs, config)
+}
+
+fn verify_detached_candidates_with_backend(
+    backend: &dyn WindowsStoreBackend,
+    sig_der: &[u8],
+    candidates: &[&[u8]],
+    config: &SmimeConfig,
+) -> VerifyOutcome {
     let signer = backend.extract_signer_info(sig_der, true);
     if let Err(message) = check_ca_file_config(config) {
         return VerifyOutcome {
@@ -2093,6 +2103,20 @@ pub(crate) fn verify_detached_native(
     config: &SmimeConfig,
 ) -> VerifyOutcome {
     verify_detached_with_backend(&windows_impl::WindowsCertStore, sig_der, candidates, config)
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_detached_slices_native(
+    sig_der: &[u8],
+    candidates: &[&[u8]],
+    config: &SmimeConfig,
+) -> VerifyOutcome {
+    verify_detached_candidates_with_backend(
+        &windows_impl::WindowsCertStore,
+        sig_der,
+        candidates,
+        config,
+    )
 }
 
 #[cfg(windows)]
