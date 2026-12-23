@@ -1,0 +1,2269 @@
+//! 共享 HTML 文档解析层（DESIGN §6.1.2 / P15b）。
+//!
+//! 纯函数：用 HTML5 DOM 解析器（`scraper` / `html5ever`）把邮件 HTML（或纯文本）
+//! 转成内部 AST（`DocAst` / `DocBlock`），供后续 `render/text.rs`、`render/agent.rs`
+//! 与 `render/preview.rs` 复用；对外 wire 格式（`eas-blocks-v1`）由 `render/agent.rs`
+//! 负责，本模块不产出 JSON 也不产出 HTML。
+//!
+//! 约定：
+//! - 不解析外部/内嵌样式表，只读取元素的行内 `style`（用于强调/颜色摘要与表头判定）；
+//! - 剥离 `<style>`/`<script>`/注释/隐藏 preheader（`display:none`/`visibility:hidden`/
+//!   `hidden`/`aria-hidden`/`mso-hide:all`）与编辑器 `class`（仅用于引用容器识别）；
+//! - 所有进入 AST 的文本都先经 [`sanitize_text`] 清理 C0/C1 控制字符（保留 `\n`/`\t`）；
+//! - 表格按展开后的矩形网格处理，带健壮性上限与嵌套表深度上限（详见常量）。
+
+use std::collections::HashSet;
+
+use scraper::node::Node;
+use scraper::{ElementRef, Html};
+
+/// 表格展开后最多允许的行数（超出则整表降级为顺序文本块）。
+pub const MAX_TABLE_ROWS: usize = 2000;
+/// 表格展开后最多允许的列数。
+pub const MAX_TABLE_COLS: usize = 200;
+/// 表格展开后的单元格总数上限（`rows * cols`）。
+pub const MAX_TABLE_CELLS: usize = 100_000;
+/// 单个 `rowspan`/`colspan` 的取值上限。
+pub const MAX_SPAN: usize = 200;
+/// 嵌套表格最大深度：顶层表深度 0，深度 ≤ 3 的嵌套表扁平化进外层单元格。
+pub const MAX_TABLE_NEST_DEPTH: usize = 3;
+
+/// 文档 AST（内部结构，非对外 wire schema）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocAst {
+    pub blocks: Vec<DocBlock>,
+    /// 正文中安全链接，按首次出现顺序去重（按 URL）。
+    pub links: Vec<DocLink>,
+    /// 正文中内嵌（`cid:`）图片元数据，按首次出现顺序按 content_id 去重。
+    pub images: Vec<DocImage>,
+    pub warnings: Vec<String>,
+}
+
+/// 一个块级元素。所有 block 都可带 `quoted` 表示引用历史；内部保留引用层级。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocBlock {
+    pub kind: DocBlockKind,
+    /// 是否属于引用历史（块引用/客户端引用容器/`-----原始邮件-----` 之后）。
+    pub quoted: bool,
+    /// 引用层级（0 表示非引用；内部用于保留嵌套 `<blockquote>` 层级）。
+    pub quote_depth: u8,
+}
+
+/// 块类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocBlockKind {
+    Paragraph { spans: Vec<DocSpan> },
+    List { ordered: bool, items: Vec<ListItem> },
+    Table(DocTable),
+    Image(DocImage),
+    Code { text: String },
+}
+
+/// 带强调/颜色/链接摘要的行内文本片段。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DocSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub color: Option<String>,
+    pub background: Option<String>,
+    pub link: Option<String>,
+}
+
+/// 列表项（内部保留行内样式，序列化时取 [`ListItem::plain_text`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListItem {
+    pub spans: Vec<DocSpan>,
+}
+
+impl ListItem {
+    pub fn plain_text(&self) -> String {
+        self.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+}
+
+/// 链接（文本 + URL）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocLink {
+    pub text: String,
+    pub url: String,
+}
+
+/// 图片元数据。`content_id` 已去掉 `cid:` 前缀与尖括号/首尾空白。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocImage {
+    /// 原始 `src`（已净化控制字符）。
+    pub src: String,
+    /// 规范化后的 Content-ID（仅 `cid:` 引用有值）。
+    pub content_id: Option<String>,
+    pub alt: String,
+    /// 文件名提示：优先 `data-filename`/`data-name`/`filename` 属性，
+    /// 否则从 `cid:` 本地部分推导（如 `image001.png@...`）；最终名称由附件映射决定。
+    pub name: Option<String>,
+}
+
+/// 表格块。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DocTable {
+    /// 表头（单行）；未识别到表头时为空数组（首行保留在 `rows` 中）。
+    pub headers: Vec<String>,
+    /// 数据行（表头已剔除）。
+    pub rows: Vec<Vec<String>>,
+    /// 合并源单元格，`row`/`col` 为 0-based（相对数据网格 `rows` 左上角）。
+    pub spans: Vec<TableSpan>,
+}
+
+/// 表格合并单元格来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableSpan {
+    pub row: usize,
+    pub col: usize,
+    pub rowspan: usize,
+    pub colspan: usize,
+}
+
+impl DocBlock {
+    /// 文本近似（用于测试与纯文本降级；渲染器按需使用 spans）。
+    pub fn plain_text(&self) -> String {
+        match &self.kind {
+            DocBlockKind::Paragraph { spans } => {
+                spans.iter().map(|span| span.text.as_str()).collect()
+            }
+            DocBlockKind::List { items, .. } => items
+                .iter()
+                .map(|item| item.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            DocBlockKind::Table(table) => table
+                .rows
+                .iter()
+                .map(|row| row.join(" "))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            DocBlockKind::Image(image) => image
+                .name
+                .clone()
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    if image.alt.is_empty() {
+                        None
+                    } else {
+                        Some(image.alt.clone())
+                    }
+                })
+                .unwrap_or_else(|| image.content_id.clone().unwrap_or_default()),
+            DocBlockKind::Code { text } => text.clone(),
+        }
+    }
+}
+
+/// 共享文本净化：CRLF/孤立 CR 归一为 LF；剥离 ESC/CSI/OSC 序列；清理全部 C0/C1
+/// 控制字符（含 DEL），仅保留 `\n` 与 `\t`。供 AST 解析与后续终端/agent 渲染复用。
+pub fn sanitize_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(ch),
+            '\u{1b}' => match chars.peek().copied() {
+                Some('[') => {
+                    // CSI: 参数/中间字节到 0x40..=0x7E 的终止字节。
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC: 到 BEL 或 ST (ESC \) 结束。
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\u{07}' {
+                            break;
+                        }
+                        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 规范化 Content-ID / `cid:` 引用：去首尾空白、可选 `cid:` 前缀、尖括号。
+pub fn normalize_content_id(value: &str) -> Option<String> {
+    let cleaned = sanitize_text(value);
+    let mut s = cleaned.trim();
+    if s.get(..4)
+        .map(|prefix| prefix.eq_ignore_ascii_case("cid:"))
+        .unwrap_or(false)
+    {
+        s = s[4..].trim();
+    }
+    let s = s.trim_matches(|ch| ch == '<' || ch == '>').trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// 解析 HTML 文档为 `DocAst`。空 HTML/解析失败时回退 `html_text::html_to_text`。
+pub fn parse_html_document(html: &str) -> DocAst {
+    if html.trim().is_empty() {
+        return parse_plain_text(&crate::html_text::html_to_text(html));
+    }
+    let document = Html::parse_document(html);
+    let root = document.root_element();
+    let body = find_element(root, "body").unwrap_or(root);
+
+    let mut ctx = Ctx::new();
+    let base_style = TextStyle::default();
+    walk_element(body, &mut ctx, &base_style);
+    ctx.flush_paragraph();
+    let suppressed = ctx.suppressed;
+    let mut ast = ctx.into_ast();
+
+    if ast.blocks.is_empty() && !suppressed {
+        let text = crate::html_text::html_to_text(html);
+        if !text.trim().is_empty() {
+            let mut fallback = parse_plain_text(&text);
+            ast.blocks.append(&mut fallback.blocks);
+            push_warning(
+                &mut ast.warnings,
+                "HTML 解析结果为空，已回退纯文本".to_string(),
+            );
+        }
+    }
+    ast
+}
+
+/// 纯文本正文 → AST：按空行分段，段内保留换行；识别引用分隔符并标记 `quoted`。
+pub fn parse_plain_text(text: &str) -> DocAst {
+    let sanitized = sanitize_text(text);
+    let mut ast = DocAst::default();
+    let mut quote_after = false;
+    let mut current = String::new();
+
+    let flush = |current: &mut String, ast: &mut DocAst, quote_after: &mut bool| {
+        let paragraph = current.trim();
+        if !paragraph.is_empty() {
+            if is_quote_separator_text(paragraph) {
+                *quote_after = true;
+            }
+            let (quoted, depth) = quote_state(*quote_after, 0);
+            ast.blocks.push(DocBlock {
+                kind: DocBlockKind::Paragraph {
+                    spans: vec![DocSpan {
+                        text: paragraph.to_string(),
+                        ..DocSpan::default()
+                    }],
+                },
+                quoted,
+                quote_depth: depth,
+            });
+        }
+        current.clear();
+    };
+
+    for line in sanitized.split('\n') {
+        if line.trim().is_empty() {
+            flush(&mut current, &mut ast, &mut quote_after);
+        } else {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+        }
+    }
+    flush(&mut current, &mut ast, &mut quote_after);
+    ast
+}
+
+/// 统一正文入口：优先非空 HTML；HTML 无有效块时回退纯文本。
+pub fn parse_body(html: Option<&str>, text: Option<&str>) -> DocAst {
+    if let Some(html) = html {
+        if !html.trim().is_empty() {
+            let ast = parse_html_document(html);
+            if !ast.blocks.is_empty() {
+                return ast;
+            }
+            if let Some(text) = text {
+                let plain = parse_plain_text(text);
+                if !plain.blocks.is_empty() {
+                    return plain;
+                }
+            }
+            return ast;
+        }
+    }
+    text.map(parse_plain_text).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// 内部状态
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct TextStyle {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    code: bool,
+    color: Option<String>,
+    background: Option<String>,
+    link: Option<String>,
+}
+
+impl TextStyle {
+    fn to_span(&self, text: String) -> DocSpan {
+        DocSpan {
+            text,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strike: self.strike,
+            code: self.code,
+            color: self.color.clone(),
+            background: self.background.clone(),
+            link: self.link.clone(),
+        }
+    }
+}
+
+struct AnchorAccum {
+    url: String,
+    text: String,
+}
+
+struct Ctx {
+    blocks: Vec<DocBlock>,
+    inline: Vec<DocSpan>,
+    links: Vec<DocLink>,
+    link_urls: HashSet<String>,
+    images: Vec<DocImage>,
+    image_cids: HashSet<String>,
+    warnings: Vec<String>,
+    quote_depth: u8,
+    quote_after: bool,
+    suppressed: bool,
+    anchors: Vec<AnchorAccum>,
+}
+
+impl Ctx {
+    fn new() -> Self {
+        Ctx {
+            blocks: Vec::new(),
+            inline: Vec::new(),
+            links: Vec::new(),
+            link_urls: HashSet::new(),
+            images: Vec::new(),
+            image_cids: HashSet::new(),
+            warnings: Vec::new(),
+            quote_depth: 0,
+            quote_after: false,
+            suppressed: false,
+            anchors: Vec::new(),
+        }
+    }
+
+    fn into_ast(self) -> DocAst {
+        DocAst {
+            blocks: self.blocks,
+            links: self.links,
+            images: self.images,
+            warnings: self.warnings,
+        }
+    }
+
+    fn push_block(&mut self, kind: DocBlockKind) {
+        let (quoted, quote_depth) = quote_state(self.quote_after, self.quote_depth);
+        self.blocks.push(DocBlock {
+            kind,
+            quoted,
+            quote_depth,
+        });
+    }
+
+    fn flush_paragraph(&mut self) {
+        if self.inline.is_empty() {
+            return;
+        }
+        let raw = std::mem::take(&mut self.inline);
+        let spans = normalize_spans(raw);
+        if spans.is_empty() {
+            return;
+        }
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        if is_quote_separator_text(&text) {
+            self.quote_after = true;
+        }
+        self.push_block(DocBlockKind::Paragraph { spans });
+    }
+}
+
+fn quote_state(quote_after: bool, quote_depth: u8) -> (bool, u8) {
+    if quote_depth > 0 {
+        (true, quote_depth)
+    } else if quote_after {
+        (true, 1)
+    } else {
+        (false, 0)
+    }
+}
+
+fn push_warning(warnings: &mut Vec<String>, message: String) {
+    if !warnings.iter().any(|existing| existing == &message) {
+        warnings.push(message);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 基础工具
+// ---------------------------------------------------------------------------
+
+fn find_element<'a>(root: ElementRef<'a>, tag: &str) -> Option<ElementRef<'a>> {
+    if root.value().name() == tag {
+        return Some(root);
+    }
+    for child in root.children() {
+        if let Some(child_el) = ElementRef::wrap(child) {
+            if let Some(found) = find_element(child_el, tag) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn is_noise_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "head"
+            | "title"
+            | "meta"
+            | "link"
+            | "base"
+            | "noscript"
+            | "template"
+            | "svg"
+            | "math"
+            | "iframe"
+            | "frame"
+            | "frameset"
+            | "object"
+            | "embed"
+            | "applet"
+            | "canvas"
+    )
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "section"
+            | "article"
+            | "main"
+            | "header"
+            | "footer"
+            | "aside"
+            | "nav"
+            | "center"
+            | "address"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "dt"
+            | "dd"
+            | "figure"
+            | "figcaption"
+            | "form"
+            | "fieldset"
+            | "legend"
+            | "blockquote"
+            | "li"
+            | "tr"
+            | "td"
+            | "th"
+            | "caption"
+            | "details"
+            | "summary"
+    )
+}
+
+fn is_hidden(el: ElementRef) -> bool {
+    if el.attr("hidden").is_some() {
+        return true;
+    }
+    if el
+        .attr("aria-hidden")
+        .map(|value| value.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(style) = el.attr("style") {
+        for (property, value) in parse_inline_style(style) {
+            let normalized = value.to_ascii_lowercase();
+            match property.as_str() {
+                "display" if normalized == "none" => return true,
+                "visibility" if normalized == "hidden" || normalized == "collapse" => return true,
+                "mso-hide" if normalized == "all" => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// 解析行内 `style` 为 `(property, value)`（属性小写，值去 `!important` 与首尾空白）。
+/// 仅用于强调/颜色摘要与表头判定；不作安全净化（预览 HTML 净化在 `render/preview.rs`）。
+fn parse_inline_style(style: &str) -> Vec<(String, String)> {
+    let mut declarations = Vec::new();
+    for part in style.split(';') {
+        let Some((property, value)) = part.split_once(':') else {
+            continue;
+        };
+        let property = property.trim().to_ascii_lowercase();
+        if property.is_empty() {
+            continue;
+        }
+        let mut value = sanitize_text(value).trim().to_string();
+        if value.len() >= 10 {
+            let lower = value.to_ascii_lowercase();
+            if lower.ends_with("!important") {
+                let cut = value.len() - "!important".len();
+                value = value[..cut].trim().to_string();
+            }
+        }
+        if value.len() > 128 {
+            value.truncate(128);
+        }
+        if !value.is_empty() {
+            declarations.push((property, value));
+        }
+    }
+    declarations
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut last_space = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    out
+}
+
+fn collapse_whitespace_trim(input: &str) -> String {
+    collapse_whitespace(input).trim().to_string()
+}
+
+fn safe_url(href: &str) -> Option<String> {
+    let cleaned = sanitize_text(href).replace('\t', "");
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let compact: String = cleaned
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && !ch.is_control())
+        .collect();
+    if compact.starts_with("http://")
+        || compact.starts_with("https://")
+        || compact.starts_with("mailto:")
+    {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+fn is_bold_weight(value: &str) -> Option<bool> {
+    let normalized = value.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "bold" | "bolder" => Some(true),
+        "normal" | "lighter" => Some(false),
+        _ => normalized.parse::<u32>().ok().map(|weight| weight >= 600),
+    }
+}
+
+fn apply_tag_style(parent: &TextStyle, el: ElementRef) -> TextStyle {
+    let tag = el.value().name();
+    let mut style = parent.clone();
+    match tag {
+        "b" | "strong" => style.bold = true,
+        "i" | "em" | "cite" | "var" => style.italic = true,
+        "u" | "ins" => style.underline = true,
+        "s" | "strike" | "del" => style.strike = true,
+        "code" | "kbd" | "samp" | "tt" => style.code = true,
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => style.bold = true,
+        _ => {}
+    }
+    if tag == "font" {
+        if let Some(color) = el.attr("color") {
+            let color = sanitize_text(color).trim().to_ascii_lowercase();
+            if !color.is_empty() {
+                style.color = Some(color);
+            }
+        }
+    }
+    if let Some(raw_style) = el.attr("style") {
+        for (property, value) in parse_inline_style(raw_style) {
+            match property.as_str() {
+                "color" => {
+                    let normalized = collapse_whitespace_trim(&value).to_ascii_lowercase();
+                    if !normalized.is_empty()
+                        && !matches!(
+                            normalized.as_str(),
+                            "inherit" | "initial" | "unset" | "currentcolor"
+                        )
+                    {
+                        style.color = Some(normalized);
+                    }
+                }
+                "background-color" => {
+                    let normalized = collapse_whitespace_trim(&value).to_ascii_lowercase();
+                    if is_visible_color(&normalized) {
+                        style.background = Some(normalized);
+                    }
+                }
+                "font-weight" => {
+                    if let Some(bold) = is_bold_weight(&value) {
+                        style.bold = bold;
+                    }
+                }
+                "font-style" => {
+                    let normalized = value.trim().to_ascii_lowercase();
+                    if normalized == "italic" || normalized == "oblique" {
+                        style.italic = true;
+                    } else if normalized == "normal" {
+                        style.italic = false;
+                    }
+                }
+                "text-decoration" | "text-decoration-line" => {
+                    let normalized = value.to_ascii_lowercase();
+                    if normalized.contains("underline") {
+                        style.underline = true;
+                    }
+                    if normalized.contains("line-through") {
+                        style.strike = true;
+                    }
+                    if normalized.trim() == "none" {
+                        style.underline = false;
+                        style.strike = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    style
+}
+
+fn is_visible_color(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(
+            value,
+            "transparent" | "none" | "inherit" | "initial" | "unset"
+        )
+        && value != "rgba(0, 0, 0, 0)"
+        && value != "rgba(0,0,0,0)"
+}
+
+fn is_quote_container(el: ElementRef) -> bool {
+    let tag = el.value().name();
+    if tag == "blockquote" {
+        return true;
+    }
+    for attr in ["id", "class"] {
+        if let Some(value) = el.attr(attr) {
+            for token in value.split_whitespace() {
+                let token = token.to_ascii_lowercase();
+                if token.contains("quote")
+                    || token.contains("cite-prefix")
+                    || token.contains("rplyfwdmsg")
+                    || token.contains("originalmessage")
+                    || token.contains("original-message")
+                    || token.contains("original_message")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_quote_separator_text(text: &str) -> bool {
+    text.lines().any(is_quote_separator_line)
+}
+
+fn is_quote_separator_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let stripped: String = lower
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-')
+        .collect();
+    matches!(
+        stripped.as_str(),
+        "originalmessage" | "originalmail" | "原始邮件" | "原始郵件"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 行内文本与 span
+// ---------------------------------------------------------------------------
+
+fn same_style(a: &DocSpan, b: &DocSpan) -> bool {
+    a.bold == b.bold
+        && a.italic == b.italic
+        && a.underline == b.underline
+        && a.strike == b.strike
+        && a.code == b.code
+        && a.color == b.color
+        && a.background == b.background
+        && a.link == b.link
+}
+
+fn break_span() -> DocSpan {
+    DocSpan {
+        text: "\n".to_string(),
+        ..DocSpan::default()
+    }
+}
+
+fn push_inline_text(spans: &mut Vec<DocSpan>, style: &TextStyle, raw: &str) {
+    let collapsed = collapse_whitespace(&sanitize_text(raw));
+    if collapsed.is_empty() {
+        return;
+    }
+    push_span(spans, style.to_span(collapsed));
+}
+
+fn push_span(spans: &mut Vec<DocSpan>, span: DocSpan) {
+    if span.text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if same_style(last, &span) && last.text != "\n" && span.text != "\n" {
+            last.text.push_str(&span.text);
+            return;
+        }
+    }
+    spans.push(span);
+}
+
+fn append_break(spans: &mut Vec<DocSpan>) {
+    spans.push(break_span());
+}
+
+fn normalize_spans(raw: Vec<DocSpan>) -> Vec<DocSpan> {
+    let mut out: Vec<DocSpan> = Vec::new();
+    let mut pending_space = false;
+    let mut at_line_start = true;
+    let mut saw_any = false;
+
+    let push_char = |out: &mut Vec<DocSpan>, style: &DocSpan, ch: char| {
+        if let Some(last) = out.last_mut() {
+            if same_style(last, style) && last.text != "\n" {
+                last.text.push(ch);
+                return;
+            }
+        }
+        let mut span = style.clone();
+        span.text = ch.to_string();
+        out.push(span);
+    };
+
+    for span in raw.iter() {
+        if span.text == "\n" {
+            pending_space = false;
+            at_line_start = true;
+            if saw_any {
+                // 折叠连续空行到最多一个硬换行由原始 br 决定；这里保留每个 br。
+                out.push(break_span());
+            }
+            continue;
+        }
+        for ch in span.text.chars() {
+            if ch == ' ' {
+                pending_space = true;
+                continue;
+            }
+            if pending_space {
+                if !at_line_start && saw_any {
+                    push_char(&mut out, span, ' ');
+                }
+                pending_space = false;
+            }
+            push_char(&mut out, span, ch);
+            at_line_start = false;
+            saw_any = true;
+        }
+    }
+
+    // 去掉行尾与开头/结尾的换行。
+    while matches!(out.last(), Some(span) if span.text == "\n") {
+        out.pop();
+    }
+    while matches!(out.first(), Some(span) if span.text == "\n") {
+        out.remove(0);
+    }
+    out
+}
+
+fn spans_plain_text(spans: &[DocSpan]) -> String {
+    spans.iter().map(|span| span.text.as_str()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// DOM 遍历：段落 / 列表 / 引用 / 图片 / code
+// ---------------------------------------------------------------------------
+
+fn walk_children(el: ElementRef, ctx: &mut Ctx, style: &TextStyle) {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(text) => {
+                let cleaned = sanitize_text(&text.text);
+                let collapsed = collapse_whitespace(&cleaned);
+                if collapsed.is_empty() {
+                    continue;
+                }
+                for anchor in ctx.anchors.iter_mut() {
+                    anchor.text.push_str(&collapsed);
+                }
+                push_inline_text(&mut ctx.inline, style, &text.text);
+            }
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    walk_element(child_el, ctx, style);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn walk_element(el: ElementRef, ctx: &mut Ctx, style: &TextStyle) {
+    let tag = el.value().name();
+    if is_hidden(el) {
+        ctx.suppressed = true;
+        return;
+    }
+    if is_noise_tag(tag) {
+        ctx.suppressed = true;
+        return;
+    }
+
+    if tag == "br" {
+        append_break(&mut ctx.inline);
+        return;
+    }
+
+    if is_quote_container(el) {
+        ctx.flush_paragraph();
+        ctx.quote_depth = ctx.quote_depth.saturating_add(1);
+        let child_style = apply_tag_style(style, el);
+        walk_children(el, ctx, &child_style);
+        ctx.flush_paragraph();
+        ctx.quote_depth = ctx.quote_depth.saturating_sub(1);
+        return;
+    }
+
+    match tag {
+        "hr" => {
+            ctx.flush_paragraph();
+        }
+        "img" => {
+            if let Some(image) = parse_doc_image(el) {
+                if image.content_id.is_some() {
+                    ctx.flush_paragraph();
+                    record_image(ctx, image.clone());
+                    ctx.push_block(DocBlockKind::Image(image));
+                }
+            }
+        }
+        "a" => {
+            let href = el.attr("href").and_then(safe_url);
+            let child_style = apply_tag_style(style, el);
+            match href {
+                Some(url) => {
+                    let mut linked_style = child_style;
+                    linked_style.link = Some(url.clone());
+                    ctx.anchors.push(AnchorAccum {
+                        url,
+                        text: String::new(),
+                    });
+                    walk_children(el, ctx, &linked_style);
+                    if let Some(anchor) = ctx.anchors.pop() {
+                        let text = collapse_whitespace_trim(&anchor.text);
+                        record_link(ctx, text, anchor.url);
+                    }
+                }
+                None => walk_children(el, ctx, &child_style),
+            }
+        }
+        "ul" | "ol" => {
+            ctx.flush_paragraph();
+            handle_list(el, ctx, style, tag == "ol");
+            ctx.flush_paragraph();
+        }
+        "table" => {
+            ctx.flush_paragraph();
+            handle_table(el, ctx);
+            ctx.flush_paragraph();
+        }
+        "pre" => {
+            ctx.flush_paragraph();
+            let text = collect_pre_text(el);
+            if !text.trim().is_empty() {
+                ctx.push_block(DocBlockKind::Code { text });
+            }
+            ctx.flush_paragraph();
+        }
+        tag if is_block_tag(tag) => {
+            ctx.flush_paragraph();
+            let child_style = apply_tag_style(style, el);
+            walk_children(el, ctx, &child_style);
+            ctx.flush_paragraph();
+        }
+        _ => {
+            let child_style = apply_tag_style(style, el);
+            walk_children(el, ctx, &child_style);
+        }
+    }
+}
+
+fn collect_pre_text(el: ElementRef) -> String {
+    let mut raw = String::new();
+    collect_pre_text_into(el, &mut raw);
+    let sanitized = sanitize_text(&raw);
+    sanitized
+        .trim_matches(|ch| ch == '\n' || ch == '\r')
+        .to_string()
+}
+
+fn collect_pre_text_into(el: ElementRef, out: &mut String) {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(text) => out.push_str(&text.text),
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    let tag = child_el.value().name();
+                    if is_hidden(child_el) || is_noise_tag(tag) {
+                        continue;
+                    }
+                    if tag == "br" {
+                        out.push('\n');
+                    } else if is_block_tag(tag) {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        collect_pre_text_into(child_el, out);
+                    } else {
+                        collect_pre_text_into(child_el, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 列表
+// ---------------------------------------------------------------------------
+
+fn handle_list(el: ElementRef, ctx: &mut Ctx, style: &TextStyle, ordered: bool) {
+    let mut items: Vec<ListItem> = Vec::new();
+    let mut nested_lists: Vec<(ElementRef, bool)> = Vec::new();
+    collect_list_entries(el, ctx, style, &mut items, &mut nested_lists);
+    if !items.is_empty() {
+        ctx.push_block(DocBlockKind::List { ordered, items });
+    }
+    for (nested, nested_ordered) in nested_lists {
+        handle_list(nested, ctx, style, nested_ordered);
+    }
+}
+
+fn collect_list_entries<'a>(
+    el: ElementRef<'a>,
+    ctx: &mut Ctx,
+    style: &TextStyle,
+    items: &mut Vec<ListItem>,
+    nested_lists: &mut Vec<(ElementRef<'a>, bool)>,
+) {
+    for child in el.children() {
+        let Some(child_el) = ElementRef::wrap(child) else {
+            // 直接文本节点（畸形列表）忽略空白，非空则作为一个项。
+            if let Node::Text(text) = child.value() {
+                let collapsed = collapse_whitespace_trim(&sanitize_text(&text.text));
+                if !collapsed.is_empty() {
+                    items.push(ListItem {
+                        spans: vec![DocSpan {
+                            text: collapsed,
+                            ..DocSpan::default()
+                        }],
+                    });
+                }
+            }
+            continue;
+        };
+        let tag = child_el.value().name();
+        if is_hidden(child_el) || is_noise_tag(tag) {
+            ctx.suppressed = true;
+            continue;
+        }
+        match tag {
+            "li" => {
+                let mut spans = Vec::new();
+                let item_style = apply_tag_style(style, child_el);
+                collect_inline_spans(child_el, ctx, &item_style, &mut spans, nested_lists);
+                let spans = normalize_spans(spans);
+                if !spans.is_empty() {
+                    items.push(ListItem { spans });
+                }
+            }
+            "ul" | "ol" => nested_lists.push((child_el, tag == "ol")),
+            _ => {
+                // 非 li 包装：继续向下找 li / 嵌套列表。
+                collect_list_entries(child_el, ctx, style, items, nested_lists);
+            }
+        }
+    }
+}
+
+/// 收集列表项（或内联场景）的行内 spans，跳过嵌套列表并把其元素记入 `nested_lists`。
+fn collect_inline_spans<'a>(
+    el: ElementRef<'a>,
+    ctx: &mut Ctx,
+    style: &TextStyle,
+    spans: &mut Vec<DocSpan>,
+    nested_lists: &mut Vec<(ElementRef<'a>, bool)>,
+) {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(text) => push_inline_text(spans, style, &text.text),
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    let tag = child_el.value().name();
+                    if is_hidden(child_el) || is_noise_tag(tag) {
+                        ctx.suppressed = true;
+                        continue;
+                    }
+                    match tag {
+                        "ul" | "ol" => nested_lists.push((child_el, tag == "ol")),
+                        "br" => append_break(spans),
+                        "img" => {
+                            if let Some(image) = parse_doc_image(child_el) {
+                                record_image(ctx, image);
+                            }
+                        }
+                        "table" => {
+                            let text = extract_cell_text(child_el, 0, ctx);
+                            if !text.is_empty() {
+                                push_inline_text(spans, style, &text);
+                            }
+                        }
+                        "a" => {
+                            let mut child_style = apply_tag_style(style, child_el);
+                            let href = child_el.attr("href").and_then(safe_url);
+                            if let Some(url) = &href {
+                                child_style.link = Some(url.clone());
+                            }
+                            let start = spans.len();
+                            collect_inline_spans(child_el, ctx, &child_style, spans, nested_lists);
+                            if let Some(url) = href {
+                                let text =
+                                    collapse_whitespace_trim(&spans_plain_text(&spans[start..]));
+                                record_link(ctx, text, url);
+                            }
+                        }
+                        tag if is_block_tag(tag) => {
+                            let child_style = apply_tag_style(style, child_el);
+                            collect_inline_spans(child_el, ctx, &child_style, spans, nested_lists);
+                            append_break(spans);
+                        }
+                        _ => {
+                            let child_style = apply_tag_style(style, child_el);
+                            collect_inline_spans(child_el, ctx, &child_style, spans, nested_lists);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 图片与链接登记
+// ---------------------------------------------------------------------------
+
+fn parse_doc_image(el: ElementRef) -> Option<DocImage> {
+    let src_raw = el.attr("src")?;
+    let src = sanitize_text(src_raw).trim().to_string();
+    if src.is_empty() {
+        return None;
+    }
+    let is_cid = src
+        .get(..4)
+        .map(|prefix| prefix.eq_ignore_ascii_case("cid:"))
+        .unwrap_or(false);
+    let content_id = if is_cid {
+        normalize_content_id(&src)
+    } else {
+        None
+    };
+    let alt = sanitize_text(el.attr("alt").unwrap_or(""))
+        .trim()
+        .to_string();
+    let name = image_name_hint(el, content_id.as_deref());
+    Some(DocImage {
+        src,
+        content_id,
+        alt,
+        name,
+    })
+}
+
+fn image_name_hint(el: ElementRef, content_id: Option<&str>) -> Option<String> {
+    for attr in ["data-filename", "data-name", "filename"] {
+        if let Some(value) = el.attr(attr) {
+            let cleaned = sanitize_text(value).trim().to_string();
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    let cid = content_id?;
+    let local = cid.split('@').next().unwrap_or(cid);
+    if local.contains('.') && !local.chars().any(char::is_whitespace) && local.len() <= 128 {
+        Some(local.to_string())
+    } else {
+        None
+    }
+}
+
+fn record_link(ctx: &mut Ctx, text: String, url: String) {
+    if ctx.link_urls.insert(url.clone()) {
+        ctx.links.push(DocLink { text, url });
+    }
+}
+
+fn record_image(ctx: &mut Ctx, image: DocImage) {
+    let Some(cid) = image.content_id.clone() else {
+        return;
+    };
+    if ctx.image_cids.insert(cid) {
+        ctx.images.push(image);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 表格
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableLimit {
+    Rows,
+    Cols,
+    Cells,
+}
+
+impl TableLimit {
+    fn message(self) -> String {
+        match self {
+            TableLimit::Rows => {
+                format!("表格超过上限（行数 > {}），已降级为文本", MAX_TABLE_ROWS)
+            }
+            TableLimit::Cols => {
+                format!("表格超过上限（列数 > {}），已降级为文本", MAX_TABLE_COLS)
+            }
+            TableLimit::Cells => format!(
+                "表格超过上限（展开后单元格数 > {}），已降级为文本",
+                MAX_TABLE_CELLS
+            ),
+        }
+    }
+}
+
+struct GridOutcome {
+    grid: Vec<Vec<String>>,
+    header_rows: usize,
+    spans: Vec<TableSpan>,
+}
+
+struct CellPlan<'a> {
+    row: usize,
+    col: usize,
+    rowspan: usize,
+    colspan: usize,
+    is_th: bool,
+    el: ElementRef<'a>,
+}
+
+fn handle_table(el: ElementRef, ctx: &mut Ctx) {
+    match build_table_grid(el, 0, ctx) {
+        Ok(None) => {}
+        Ok(Some(outcome)) => {
+            let headers = compute_headers(&outcome.grid, outcome.header_rows);
+            let rows = if outcome.header_rows <= outcome.grid.len() {
+                outcome.grid[outcome.header_rows..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let table = DocTable {
+                headers,
+                rows,
+                spans: outcome.spans,
+            };
+            ctx.push_block(DocBlockKind::Table(table));
+            collect_table_media(el, ctx);
+        }
+        Err(limit) => {
+            push_warning(&mut ctx.warnings, limit.message());
+            let rows = collect_table_rows(el);
+            let mut row_texts = Vec::new();
+            for (tr, _) in rows {
+                let mut cells = Vec::new();
+                for child in tr.children() {
+                    if let Some(cell) = ElementRef::wrap(child) {
+                        let tag = cell.value().name();
+                        if tag == "td" || tag == "th" {
+                            cells.push(extract_cell_text(cell, 0, ctx));
+                        }
+                    }
+                }
+                let joined = collapse_whitespace_trim(&cells.join(" "));
+                if !joined.is_empty() {
+                    row_texts.push(joined);
+                }
+            }
+            collect_table_media(el, ctx);
+            for text in row_texts {
+                ctx.push_block(DocBlockKind::Paragraph {
+                    spans: vec![DocSpan {
+                        text,
+                        ..DocSpan::default()
+                    }],
+                });
+            }
+        }
+    }
+}
+
+fn collect_table_rows<'a>(table: ElementRef<'a>) -> Vec<(ElementRef<'a>, bool)> {
+    let mut header_rows = Vec::new();
+    let mut body_rows = Vec::new();
+    collect_table_rows_rec(table, false, &mut header_rows, &mut body_rows);
+    header_rows.extend(body_rows);
+    header_rows
+}
+
+fn collect_table_rows_rec<'a>(
+    el: ElementRef<'a>,
+    in_thead: bool,
+    header_rows: &mut Vec<(ElementRef<'a>, bool)>,
+    body_rows: &mut Vec<(ElementRef<'a>, bool)>,
+) {
+    for child in el.children() {
+        let Some(child_el) = ElementRef::wrap(child) else {
+            continue;
+        };
+        let tag = child_el.value().name();
+        if is_hidden(child_el) || is_noise_tag(tag) {
+            continue;
+        }
+        match tag {
+            "tr" => {
+                if in_thead {
+                    header_rows.push((child_el, true));
+                } else {
+                    body_rows.push((child_el, false));
+                }
+            }
+            "thead" => collect_table_rows_rec(child_el, true, header_rows, body_rows),
+            "tbody" | "tfoot" => collect_table_rows_rec(child_el, false, header_rows, body_rows),
+            "caption" | "colgroup" | "col" | "table" => {}
+            _ => {}
+        }
+    }
+}
+
+fn parse_span_attribute(el: ElementRef, attr: &str, ctx: &mut Ctx) -> usize {
+    let Some(raw) = el.attr(attr) else {
+        return 1;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 1;
+    }
+    let parsed = match trimmed.parse::<i64>() {
+        Ok(value) if value >= 1 => value as usize,
+        _ => return 1,
+    };
+    if parsed > MAX_SPAN {
+        push_warning(
+            &mut ctx.warnings,
+            format!(
+                "表格 {attr} 超过 MAX_SPAN={}，已截断为 {}",
+                MAX_SPAN, MAX_SPAN
+            ),
+        );
+        MAX_SPAN
+    } else {
+        parsed
+    }
+}
+
+fn build_table_grid(
+    table: ElementRef,
+    depth: usize,
+    ctx: &mut Ctx,
+) -> Result<Option<GridOutcome>, TableLimit> {
+    let rows = collect_table_rows(table);
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if rows.len() > MAX_TABLE_ROWS {
+        return Err(TableLimit::Rows);
+    }
+    let row_count = rows.len();
+    let mut occupancy = vec![vec![false; MAX_TABLE_COLS]; row_count];
+    let mut plans: Vec<CellPlan> = Vec::new();
+    let mut max_cols = 0usize;
+
+    for (row_index, (tr, _in_thead)) in rows.iter().enumerate() {
+        let mut col = 0usize;
+        for child in tr.children() {
+            let Some(cell) = ElementRef::wrap(child) else {
+                continue;
+            };
+            let tag = cell.value().name();
+            if tag != "td" && tag != "th" {
+                continue;
+            }
+            while col < MAX_TABLE_COLS && occupancy[row_index][col] {
+                col += 1;
+            }
+            if col >= MAX_TABLE_COLS {
+                return Err(TableLimit::Cols);
+            }
+            let rowspan_raw = parse_span_attribute(cell, "rowspan", ctx);
+            let colspan_raw = parse_span_attribute(cell, "colspan", ctx);
+            let rowspan = rowspan_raw.min(row_count - row_index).max(1);
+            let colspan = colspan_raw;
+            if col + colspan > MAX_TABLE_COLS {
+                return Err(TableLimit::Cols);
+            }
+            let new_max_cols = max_cols.max(col + colspan);
+            if row_count.saturating_mul(new_max_cols) > MAX_TABLE_CELLS {
+                return Err(TableLimit::Cells);
+            }
+            for row_occ in occupancy.iter_mut().skip(row_index).take(rowspan) {
+                for slot in row_occ.iter_mut().skip(col).take(colspan) {
+                    *slot = true;
+                }
+            }
+            plans.push(CellPlan {
+                row: row_index,
+                col,
+                rowspan,
+                colspan,
+                is_th: tag == "th",
+                el: cell,
+            });
+            col += colspan;
+            max_cols = new_max_cols;
+        }
+    }
+
+    if max_cols == 0 {
+        return Ok(None);
+    }
+
+    let header_rows = determine_header_rows(&rows, &plans, row_count);
+
+    let mut grid = vec![vec![String::new(); max_cols]; row_count];
+    for plan in &plans {
+        let text = extract_cell_text(plan.el, depth, ctx);
+        for row_cells in grid.iter_mut().skip(plan.row).take(plan.rowspan) {
+            for slot in row_cells.iter_mut().skip(plan.col).take(plan.colspan) {
+                *slot = text.clone();
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    for plan in &plans {
+        if plan.row >= header_rows && (plan.rowspan > 1 || plan.colspan > 1) {
+            spans.push(TableSpan {
+                row: plan.row - header_rows,
+                col: plan.col,
+                rowspan: plan.rowspan,
+                colspan: plan.colspan,
+            });
+        }
+    }
+
+    Ok(Some(GridOutcome {
+        grid,
+        header_rows,
+        spans,
+    }))
+}
+
+fn determine_header_rows(
+    rows: &[(ElementRef, bool)],
+    plans: &[CellPlan],
+    row_count: usize,
+) -> usize {
+    let thead_rows = rows.iter().take_while(|(_, in_thead)| *in_thead).count();
+    if thead_rows > 0 {
+        return thead_rows;
+    }
+    if row_count == 0 {
+        return 0;
+    }
+    let first_row: Vec<&CellPlan> = plans.iter().filter(|plan| plan.row == 0).collect();
+    if first_row.is_empty() {
+        return 0;
+    }
+    if first_row.iter().all(|plan| plan.is_th) {
+        return 1;
+    }
+    if first_row.iter().all(|plan| cell_all_bold(plan.el)) {
+        return 1;
+    }
+    let first_bg = cell_background(first_row[0].el);
+    if first_bg.is_some()
+        && first_row
+            .iter()
+            .all(|plan| cell_background(plan.el) == first_bg)
+    {
+        return 1;
+    }
+    0
+}
+
+fn cell_background(cell: ElementRef) -> Option<String> {
+    let style = cell.attr("style")?;
+    for (property, value) in parse_inline_style(style) {
+        if property == "background-color" {
+            let normalized = collapse_whitespace_trim(&value).to_ascii_lowercase();
+            if is_visible_color(&normalized) {
+                return Some(normalized);
+            }
+        }
+    }
+    None
+}
+
+fn cell_all_bold(cell: ElementRef) -> bool {
+    let base_bold = cell_style_bold(cell).unwrap_or(false);
+    let mut saw_text = false;
+    let mut all_bold = true;
+    check_all_bold_children(cell, base_bold, &mut saw_text, &mut all_bold);
+    saw_text && all_bold
+}
+
+fn cell_style_bold(el: ElementRef) -> Option<bool> {
+    let style = el.attr("style")?;
+    let mut bold = None;
+    for (property, value) in parse_inline_style(style) {
+        if property == "font-weight" {
+            if let Some(value) = is_bold_weight(&value) {
+                bold = Some(value);
+            }
+        }
+    }
+    bold
+}
+
+fn check_all_bold_children(
+    el: ElementRef,
+    inherited_bold: bool,
+    saw_text: &mut bool,
+    all_bold: &mut bool,
+) {
+    if !*all_bold {
+        return;
+    }
+    for child in el.children() {
+        match child.value() {
+            Node::Text(text) => {
+                if !sanitize_text(&text.text).trim().is_empty() {
+                    *saw_text = true;
+                    if !inherited_bold {
+                        *all_bold = false;
+                        return;
+                    }
+                }
+            }
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    let tag = child_el.value().name();
+                    if is_hidden(child_el) || is_noise_tag(tag) {
+                        continue;
+                    }
+                    let mut bold = inherited_bold;
+                    if tag == "b" || tag == "strong" {
+                        bold = true;
+                    }
+                    if let Some(style_bold) = cell_style_bold(child_el) {
+                        bold = style_bold;
+                    }
+                    check_all_bold_children(child_el, bold, saw_text, all_bold);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compute_headers(grid: &[Vec<String>], header_rows: usize) -> Vec<String> {
+    if header_rows == 0 || grid.is_empty() {
+        return Vec::new();
+    }
+    let cols = grid[0].len();
+    let mut headers = Vec::with_capacity(cols);
+    for col in 0..cols {
+        let mut parts: Vec<String> = Vec::new();
+        for row in grid.iter().take(header_rows.min(grid.len())) {
+            let text = row.get(col).map(String::as_str).unwrap_or("");
+            if text.is_empty() {
+                continue;
+            }
+            if parts.iter().any(|existing| existing == text) {
+                continue;
+            }
+            parts.push(text.to_string());
+        }
+        headers.push(parts.join(" / "));
+    }
+    headers
+}
+
+fn flatten_grid_rows(grid: &[Vec<String>], out: &mut String) {
+    for row in grid {
+        for cell in row {
+            if !cell.is_empty() {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str(cell);
+            }
+        }
+    }
+}
+
+fn extract_cell_text(el: ElementRef, table_depth: usize, ctx: &mut Ctx) -> String {
+    if is_hidden(el) {
+        ctx.suppressed = true;
+        return String::new();
+    }
+    let mut out = String::new();
+    walk_cell_children(el, table_depth, ctx, &mut out);
+    collapse_whitespace_trim(&out)
+}
+
+fn walk_cell_children(el: ElementRef, table_depth: usize, ctx: &mut Ctx, out: &mut String) {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(text) => {
+                let cleaned = sanitize_text(&text.text);
+                if !cleaned.is_empty() {
+                    out.push_str(&cleaned);
+                }
+            }
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    let tag = child_el.value().name();
+                    if is_hidden(child_el) || is_noise_tag(tag) {
+                        ctx.suppressed = true;
+                        continue;
+                    }
+                    match tag {
+                        "br" => out.push(' '),
+                        "table" => {
+                            let nested_depth = table_depth + 1;
+                            if nested_depth > MAX_TABLE_NEST_DEPTH {
+                                push_warning(
+                                    &mut ctx.warnings,
+                                    format!(
+                                        "嵌套表格深度超过 MAX_TABLE_NEST_DEPTH={}，已按纯文本摊平",
+                                        MAX_TABLE_NEST_DEPTH
+                                    ),
+                                );
+                                append_plain_text(child_el, out);
+                            } else {
+                                match build_table_grid(child_el, nested_depth, ctx) {
+                                    Ok(Some(nested)) => flatten_grid_rows(&nested.grid, out),
+                                    Ok(None) => {}
+                                    Err(_) => {
+                                        push_warning(
+                                            &mut ctx.warnings,
+                                            "嵌套表格超过上限，已按纯文本摊平".to_string(),
+                                        );
+                                        append_plain_text(child_el, out);
+                                    }
+                                }
+                            }
+                        }
+                        "p" | "div" | "li" | "tr" | "td" | "th" | "section" | "article"
+                        | "header" | "footer" | "blockquote" | "pre" | "ul" | "ol" | "h1"
+                        | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            out.push(' ');
+                            walk_cell_children(child_el, table_depth, ctx, out);
+                            out.push(' ');
+                        }
+                        _ => walk_cell_children(child_el, table_depth, ctx, out),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn append_plain_text(el: ElementRef, out: &mut String) {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(text) => {
+                let cleaned = sanitize_text(&text.text);
+                if !cleaned.is_empty() {
+                    out.push_str(&cleaned);
+                }
+            }
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    let tag = child_el.value().name();
+                    if is_hidden(child_el) || is_noise_tag(tag) {
+                        continue;
+                    }
+                    if tag == "br" || is_block_tag(tag) {
+                        out.push(' ');
+                    }
+                    append_plain_text(child_el, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_table_media(el: ElementRef, ctx: &mut Ctx) {
+    for child in el.children() {
+        let Some(child_el) = ElementRef::wrap(child) else {
+            continue;
+        };
+        let tag = child_el.value().name();
+        if is_hidden(child_el) || is_noise_tag(tag) {
+            ctx.suppressed = true;
+            continue;
+        }
+        if tag == "img" {
+            if let Some(image) = parse_doc_image(child_el) {
+                record_image(ctx, image);
+            }
+            continue;
+        }
+        if tag == "a" {
+            if let Some(url) = child_el.attr("href").and_then(safe_url) {
+                let mut raw = String::new();
+                append_plain_text(child_el, &mut raw);
+                let text = collapse_whitespace_trim(&sanitize_text(&raw));
+                record_link(ctx, text, url);
+            }
+        }
+        collect_table_media(child_el, ctx);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 单测
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paragraphs(ast: &DocAst) -> Vec<String> {
+        ast.blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                DocBlockKind::Paragraph { spans } => {
+                    Some(spans.iter().map(|span| span.text.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn first_table(ast: &DocAst) -> &DocTable {
+        ast.blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                DocBlockKind::Table(table) => Some(table),
+                _ => None,
+            })
+            .expect("table block")
+    }
+
+    #[test]
+    fn parses_paragraphs_cjk_and_entities() {
+        let ast = parse_html_document(
+            "<p>你好，世界！ &amp; &#20013;&#25991;</p><p>第二段&nbsp;结束</p>",
+        );
+        assert_eq!(paragraphs(&ast), vec!["你好，世界！ & 中文", "第二段 结束"]);
+        assert!(ast.warnings.is_empty());
+    }
+
+    #[test]
+    fn malformed_html_is_tolerated() {
+        let ast = parse_html_document("<p>第一段<p>第二段 <b>粗<b>体</div>");
+        let texts = paragraphs(&ast);
+        assert!(texts.iter().any(|text| text.contains("第一段")));
+        assert!(texts.iter().any(|text| text.contains("第二段")));
+        assert!(texts.iter().any(|text| text.contains("粗体")));
+    }
+
+    #[test]
+    fn strips_style_script_comments_and_preheader() {
+        let html = r#"
+            <style>.hdr { font-weight: bold; }</style>
+            <div style="display:none">隐藏 preheader 预览文本</div>
+            <div style="visibility: hidden">也隐藏</div>
+            <!-- 注释内容 -->
+            <script>alert('x')</script>
+            <p class="editor-class" style="color:#112233">正文<span style="font-weight:bold">加粗</span></p>
+        "#;
+        let ast = parse_html_document(html);
+        assert_eq!(paragraphs(&ast), vec!["正文加粗"]);
+        let DocBlockKind::Paragraph { spans } = &ast.blocks[0].kind else {
+            panic!("paragraph");
+        };
+        assert_eq!(spans[0].color.as_deref(), Some("#112233"));
+        assert!(spans[1].bold);
+    }
+
+    #[test]
+    fn emphasis_color_and_links() {
+        let ast = parse_html_document(
+            r#"<p><a href="https://example.com/?a=1&amp;b=2">示例<i>链接</i></a>
+               <a href="javascript:alert(1)">坏链接</a>
+               <u style="background-color: #FFFF00">下划线</u></p>"#,
+        );
+        let texts = paragraphs(&ast);
+        assert_eq!(texts[0].trim(), "示例链接 坏链接 下划线");
+        assert_eq!(
+            ast.links,
+            vec![DocLink {
+                text: "示例链接".to_string(),
+                url: "https://example.com/?a=1&b=2".to_string()
+            }]
+        );
+        let DocBlockKind::Paragraph { spans } = &ast.blocks[0].kind else {
+            panic!("paragraph");
+        };
+        assert!(spans
+            .iter()
+            .any(|span| span.link.as_deref() == Some("https://example.com/?a=1&b=2")));
+        assert!(spans.iter().any(|span| span.italic && span.link.is_some()));
+        assert!(spans
+            .iter()
+            .any(|span| span.underline && span.background.as_deref() == Some("#ffff00")));
+    }
+
+    #[test]
+    fn lists_ordered_unordered_and_nested() {
+        let ast = parse_html_document(
+            "<ul><li>甲</li><li>乙<ul><li>乙-1</li></ul></li></ul><ol><li>一</li><li>二</li></ol>",
+        );
+        let lists: Vec<(bool, Vec<String>)> = ast
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                DocBlockKind::List { ordered, items } => Some((
+                    *ordered,
+                    items.iter().map(|item| item.plain_text()).collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lists,
+            vec![
+                (false, vec!["甲".to_string(), "乙".to_string()]),
+                (false, vec!["乙-1".to_string()]),
+                (true, vec!["一".to_string(), "二".to_string()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_images_with_cid() {
+        let ast = parse_html_document(
+            r#"<p>看图 <img src="cid:image001.png@01DABC" alt="示意"> 结束</p>"#,
+        );
+        assert_eq!(paragraphs(&ast), vec!["看图", "结束"]);
+        assert_eq!(ast.images.len(), 1);
+        let image = &ast.images[0];
+        assert_eq!(image.content_id.as_deref(), Some("image001.png@01DABC"));
+        assert_eq!(image.alt, "示意");
+        assert_eq!(image.name.as_deref(), Some("image001.png"));
+        assert!(ast
+            .blocks
+            .iter()
+            .any(|block| matches!(&block.kind, DocBlockKind::Image(img) if img.content_id.as_deref() == Some("image001.png@01DABC"))));
+    }
+
+    #[test]
+    fn table_merged_cells_and_zero_based_spans() {
+        let html = r#"<table>
+            <thead><tr><th>列 A</th><th>列 B</th><th>列 C</th></tr></thead>
+            <tbody>
+              <tr><td rowspan="2">合并行</td><td>B1</td><td>C1</td></tr>
+              <tr><td colspan="2">跨列</td></tr>
+              <tr><td>D1</td><td>D2</td><td>D3</td></tr>
+            </tbody>
+        </table>"#;
+        let ast = parse_html_document(html);
+        let table = first_table(&ast);
+        assert_eq!(table.headers, vec!["列 A", "列 B", "列 C"]);
+        assert_eq!(
+            table.rows,
+            vec![
+                vec!["合并行", "B1", "C1"],
+                vec!["合并行", "跨列", "跨列"],
+                vec!["D1", "D2", "D3"],
+            ]
+        );
+        assert_eq!(
+            table.spans,
+            vec![
+                TableSpan {
+                    row: 0,
+                    col: 0,
+                    rowspan: 2,
+                    colspan: 1
+                },
+                TableSpan {
+                    row: 1,
+                    col: 1,
+                    rowspan: 1,
+                    colspan: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn table_empty_cells_and_no_header() {
+        let ast = parse_html_document(
+            "<table><tr><td>a</td><td></td></tr><tr><td></td><td>b</td></tr></table>",
+        );
+        let table = first_table(&ast);
+        assert!(table.headers.is_empty());
+        assert_eq!(table.rows, vec![vec!["a", ""], vec!["", "b"]]);
+        assert!(table.spans.is_empty());
+    }
+
+    #[test]
+    fn table_class_style_header_is_ignored() {
+        let html = r#"
+            <style>.header-cell { font-weight: bold; background-color: #eee; }</style>
+            <table>
+              <tr><td class="header-cell">H1</td><td class="header-cell">H2</td></tr>
+              <tr><td>V1</td><td>V2</td></tr>
+            </table>
+        "#;
+        let ast = parse_html_document(html);
+        let table = first_table(&ast);
+        assert!(table.headers.is_empty());
+        assert_eq!(table.rows, vec![vec!["H1", "H2"], vec!["V1", "V2"]]);
+    }
+
+    #[test]
+    fn table_header_detection_variants() {
+        // 首行全 <th>
+        let th = parse_html_document(
+            "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
+        );
+        assert_eq!(first_table(&th).headers, vec!["A", "B"]);
+        assert_eq!(first_table(&th).rows, vec![vec!["1", "2"]]);
+
+        // 首行全部 <b>/<strong> 包裹
+        let bold = parse_html_document(
+            "<table><tr><td><b>A</b></td><td><strong>B</strong></td></tr><tr><td>1</td><td>2</td></tr></table>",
+        );
+        assert_eq!(first_table(&bold).headers, vec!["A", "B"]);
+        assert_eq!(first_table(&bold).rows, vec![vec!["1", "2"]]);
+
+        // 首行全部行内 font-weight:bold
+        let style_bold = parse_html_document(
+            r#"<table><tr><td style="font-weight:700">A</td><td><span style="font-weight: bold">B</span></td></tr><tr><td>1</td><td>2</td></tr></table>"#,
+        );
+        assert_eq!(first_table(&style_bold).headers, vec!["A", "B"]);
+
+        // 首行统一行内背景色
+        let bg = parse_html_document(
+            r#"<table><tr><td style="background-color:#F0F0F0">A</td><td style="background-color: #f0f0f0">B</td></tr><tr><td>1</td><td>2</td></tr></table>"#,
+        );
+        assert_eq!(first_table(&bg).headers, vec!["A", "B"]);
+
+        // 混合（一个粗体一个普通）不算表头
+        let mixed = parse_html_document(
+            "<table><tr><td><b>A</b></td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>",
+        );
+        assert!(first_table(&mixed).headers.is_empty());
+    }
+
+    #[test]
+    fn table_multi_row_thead_dedupes_consecutive_text() {
+        let html = r#"<table>
+            <thead>
+              <tr><th>项目</th><th colspan="2">金额</th></tr>
+              <tr><th>项目</th><th>本月</th><th>上月</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>房租</td><td>100</td><td>90</td></tr>
+            </tbody>
+        </table>"#;
+        let ast = parse_html_document(html);
+        let table = first_table(&ast);
+        assert_eq!(table.headers, vec!["项目", "金额 / 本月", "金额 / 上月"]);
+        assert_eq!(table.rows, vec![vec!["房租", "100", "90"]]);
+        assert!(table.spans.is_empty());
+    }
+
+    #[test]
+    fn thead_rowspan_header_merge_expands_into_headers_without_spans() {
+        let html = r#"<table>
+            <thead>
+              <tr><th rowspan="2">名称</th><th colspan="2">数值</th></tr>
+              <tr><th>低</th><th>高</th></tr>
+            </thead>
+            <tbody><tr><td>x</td><td>1</td><td>2</td></tr></tbody>
+        </table>"#;
+        let ast = parse_html_document(html);
+        let table = first_table(&ast);
+        assert_eq!(table.headers, vec!["名称", "数值 / 低", "数值 / 高"]);
+        assert_eq!(table.rows, vec![vec!["x", "1", "2"]]);
+        assert!(table.spans.is_empty());
+    }
+
+    #[test]
+    fn table_large_span_is_clamped_with_warning() {
+        let ast = parse_html_document(
+            r#"<table><tr><td colspan="1000">宽</td></tr><tr><td rowspan="500">高</td><td>x</td></tr><tr><td>y</td><td>z</td></tr></table>"#,
+        );
+        let table = first_table(&ast);
+        assert_eq!(table.rows.len(), 3);
+        assert_eq!(table.rows[0].len(), MAX_SPAN);
+        assert!(table
+            .spans
+            .iter()
+            .any(|span| span.row == 0 && span.col == 0 && span.colspan == MAX_SPAN));
+        // rowspan 被截断到剩余行数（3 - 1 = 2）。
+        assert!(table
+            .spans
+            .iter()
+            .any(|span| span.row == 1 && span.col == 0 && span.rowspan == 2));
+        assert_eq!(table.rows[2][0], "高");
+        assert!(ast
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MAX_SPAN")));
+    }
+
+    #[test]
+    fn table_span_boundary_and_invalid_values() {
+        let html = r#"<table>
+            <tr><th>h1</th><th>h2</th></tr>
+            <tr><td rowspan="0" colspan="-2">A</td><td rowspan="99">B</td></tr>
+            <tr><td>C</td><td>D</td></tr>
+        </table>"#;
+        let ast = parse_html_document(html);
+        let table = first_table(&ast);
+        // B 的 rowspan 在第二数据行占用 col 1，导致 D 右移到 col 2，网格为 3 列。
+        assert_eq!(table.headers, vec!["h1", "h2", ""]);
+        // rowspan=0/-2 按 1，colspan 非法按 1；rowspan=99 截断到表边界（2 行）。
+        assert_eq!(table.rows[0], vec!["A", "B", ""]);
+        assert_eq!(table.rows[1], vec!["C", "B", "D"]);
+        let spans: Vec<TableSpan> = table
+            .spans
+            .iter()
+            .copied()
+            .filter(|span| span.col == 1)
+            .collect();
+        assert_eq!(
+            spans,
+            vec![TableSpan {
+                row: 0,
+                col: 1,
+                rowspan: 2,
+                colspan: 1
+            }]
+        );
+        assert!(ast.warnings.iter().all(|w| !w.contains("非法")));
+    }
+
+    #[test]
+    fn nested_table_is_flattened() {
+        let html = r#"<table>
+            <tr><td>外层</td><td>
+                <table><tr><td>内1</td><td>内2</td></tr><tr><td>内3</td><td>内4</td></tr></table>
+            </td></tr>
+        </table>"#;
+        let ast = parse_html_document(html);
+        assert_eq!(ast.blocks.len(), 1);
+        let table = first_table(&ast);
+        assert_eq!(table.rows, vec![vec!["外层", "内1 内2 内3 内4"]]);
+        assert!(ast.warnings.is_empty());
+    }
+
+    #[test]
+    fn nested_table_depth_limit_flattens_and_warns() {
+        // top=0, nested1=1, nested2=2, nested3=3, nested4=4 (> 3)
+        let html = r#"<table><tr><td>L0
+            <table><tr><td>L1
+                <table><tr><td>L2
+                    <table><tr><td>L3
+                        <table><tr><td>L4</td></tr></table>
+                    </td></tr></table>
+                </td></tr></table>
+            </td></tr></table>
+        </td></tr></table>"#;
+        let ast = parse_html_document(html);
+        let table = first_table(&ast);
+        let cell = &table.rows[0][0];
+        assert!(cell.contains("L0"));
+        assert!(cell.contains("L1"));
+        assert!(cell.contains("L2"));
+        assert!(cell.contains("L3"));
+        assert!(cell.contains("L4"));
+        assert!(ast
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MAX_TABLE_NEST_DEPTH")));
+    }
+
+    #[test]
+    fn nested_table_over_limit_falls_back_to_plain_text() {
+        let mut inner_cells = String::new();
+        for index in 0..=(MAX_TABLE_COLS + 5) {
+            inner_cells.push_str(&format!("<td>{index}</td>"));
+        }
+        let html = format!(
+            "<table><tr><td>外层</td><td><table><tr>{inner_cells}</tr></table></td></tr></table>"
+        );
+        let ast = parse_html_document(&html);
+        let table = first_table(&ast);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0][0], "外层");
+        assert!(table.rows[0][1].contains("0"));
+        assert!(ast
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("嵌套表格超过上限")));
+    }
+
+    #[test]
+    fn table_row_limit_degrades_to_text_blocks() {
+        let mut html = String::from("<table>");
+        for index in 0..=MAX_TABLE_ROWS {
+            html.push_str(&format!("<tr><td>行{index}</td><td>值{index}</td></tr>"));
+        }
+        html.push_str("</table>");
+        let ast = parse_html_document(&html);
+        assert!(ast
+            .blocks
+            .iter()
+            .all(|block| !matches!(block.kind, DocBlockKind::Table(_))));
+        assert_eq!(ast.blocks.len(), MAX_TABLE_ROWS + 1);
+        assert_eq!(ast.blocks[0].plain_text(), "行0 值0");
+        assert!(ast.warnings.iter().any(|warning| warning.contains("行数")));
+    }
+
+    #[test]
+    fn table_col_limit_degrades() {
+        let mut html = String::from("<table><tr>");
+        for index in 0..=MAX_TABLE_COLS {
+            html.push_str(&format!("<td>{index}</td>"));
+        }
+        html.push_str("</tr></table>");
+        let ast = parse_html_document(&html);
+        assert!(ast
+            .blocks
+            .iter()
+            .all(|block| !matches!(block.kind, DocBlockKind::Table(_))));
+        assert!(ast.warnings.iter().any(|warning| warning.contains("列数")));
+    }
+
+    #[test]
+    fn table_cell_count_limit_degrades() {
+        let rows = MAX_TABLE_CELLS / MAX_TABLE_COLS + 1; // 501 行 × 200 列 > 100_000
+        let mut html = String::from("<table>");
+        for _ in 0..rows {
+            html.push_str(&format!(
+                "<tr><td colspan=\"{}\">x</td></tr>",
+                MAX_TABLE_COLS
+            ));
+        }
+        html.push_str("</table>");
+        let ast = parse_html_document(&html);
+        assert!(ast
+            .blocks
+            .iter()
+            .all(|block| !matches!(block.kind, DocBlockKind::Table(_))));
+        assert_eq!(ast.blocks.len(), rows);
+        assert!(ast
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("单元格")));
+    }
+
+    #[test]
+    fn code_block_from_pre() {
+        let ast = parse_html_document(
+            "<p>前</p><pre>fn main() {\n    println!(\"hi\");\n}</pre><p>后</p>",
+        );
+        let code = ast
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                DocBlockKind::Code { text } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(code, "fn main() {\n    println!(\"hi\");\n}");
+        assert_eq!(paragraphs(&ast), vec!["前", "后"]);
+    }
+
+    #[test]
+    fn quote_recognition_blockquote_containers_and_separator() {
+        let blockquote = parse_html_document(
+            "<p>新内容</p><blockquote><p>旧内容</p><blockquote><p>更旧</p></blockquote></blockquote>",
+        );
+        assert!(!blockquote.blocks[0].quoted);
+        assert!(blockquote.blocks[1].quoted);
+        assert_eq!(blockquote.blocks[1].quote_depth, 1);
+        assert!(blockquote.blocks[2].quoted);
+        assert_eq!(blockquote.blocks[2].quote_depth, 2);
+
+        let gmail =
+            parse_html_document(r#"<p>回复</p><div class="gmail_quote"><p>原邮件</p></div>"#);
+        assert!(!gmail.blocks[0].quoted);
+        assert!(gmail.blocks[1].quoted);
+
+        let separator =
+            parse_html_document("<p>最新回复</p><p>-----原始邮件-----</p><p>旧正文</p><p>更早</p>");
+        assert!(!separator.blocks[0].quoted);
+        assert!(separator.blocks[1].quoted);
+        assert!(separator.blocks[2].quoted);
+        assert!(separator.blocks[3].quoted);
+    }
+
+    #[test]
+    fn english_separator_and_outlook_container() {
+        let english = parse_html_document(
+            "<div>reply</div><div>-------- Original Message --------</div><div>old</div>",
+        );
+        assert!(!english.blocks[0].quoted);
+        assert!(english.blocks[1].quoted);
+        assert!(english.blocks[2].quoted);
+
+        let outlook = parse_html_document(r#"<div>new</div><div id="divRplyFwdMsg">From: x</div>"#);
+        assert!(!outlook.blocks[0].quoted);
+        assert!(outlook.blocks[1].quoted);
+    }
+
+    #[test]
+    fn sanitize_text_removes_controls_and_escape_sequences() {
+        assert_eq!(sanitize_text("a\u{0000}b\u{0007}c"), "abc");
+        assert_eq!(sanitize_text("x\r\ny\rz\tw"), "x\ny\nz\tw");
+        assert_eq!(sanitize_text("a\u{009b}31m\u{0085}b"), "a31mb");
+        assert_eq!(
+            sanitize_text("\u{001b}[31mred\u{001b}[0m \u{001b}]0;title\u{0007}ok"),
+            "red ok"
+        );
+        // DEL 与 C1 控制字符被去掉
+        assert_eq!(sanitize_text("a\u{007f}b\u{0080}c"), "abc");
+    }
+
+    #[test]
+    fn control_chars_in_html_are_sanitized() {
+        let ast = parse_html_document("<p>前\u{001b}[31m红\u{0000}字</p>");
+        assert_eq!(paragraphs(&ast), vec!["前红字"]);
+    }
+
+    #[test]
+    fn plain_text_and_empty_html_fallback() {
+        let empty = parse_html_document("");
+        assert!(empty.blocks.is_empty());
+
+        let plain = parse_html_document("just plain text");
+        assert_eq!(paragraphs(&plain), vec!["just plain text"]);
+
+        let text_ast = parse_plain_text("第一段\n第二行\n\n第二段");
+        let texts = paragraphs(&text_ast);
+        assert_eq!(texts, vec!["第一段\n第二行", "第二段"]);
+
+        let fallback = parse_body(None, Some("纯文本正文"));
+        assert_eq!(paragraphs(&fallback), vec!["纯文本正文"]);
+
+        let body = parse_body(Some("<p>HTML</p>"), Some("plain"));
+        assert_eq!(paragraphs(&body), vec!["HTML"]);
+
+        // HTML 只有隐藏 preheader 时不回退显示它。
+        let hidden_only = parse_html_document(r#"<div style="display:none">preheader</div>"#);
+        assert!(hidden_only.blocks.is_empty());
+    }
+
+    #[test]
+    fn preformatted_plain_text_keeps_lines_and_marks_quotes() {
+        let ast = parse_plain_text("正文\n\n-----原始邮件-----\n旧内容");
+        assert_eq!(ast.blocks.len(), 2);
+        assert!(!ast.blocks[0].quoted);
+        assert!(ast.blocks[1].quoted);
+        assert_eq!(ast.blocks[1].plain_text(), "-----原始邮件-----\n旧内容");
+    }
+}
