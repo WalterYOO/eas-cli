@@ -27,6 +27,9 @@ pub const MAX_TABLE_CELLS: usize = 100_000;
 pub const MAX_SPAN: usize = 200;
 /// 嵌套表格最大深度：顶层表深度 0，深度 ≤ 3 的嵌套表扁平化进外层单元格。
 pub const MAX_TABLE_NEST_DEPTH: usize = 3;
+/// 表格合并单元格展开后累计的文本复制字节预算；超限整表降级为顺序文本块，
+/// 避免单个大跨度单元格把文本复制成大量 `String` 导致内存膨胀。
+pub const MAX_TABLE_EXPANDED_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
 /// 文档 AST（内部结构，非对外 wire schema）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -137,12 +140,14 @@ impl DocBlock {
                 .map(|item| item.plain_text())
                 .collect::<Vec<_>>()
                 .join("\n"),
-            DocBlockKind::Table(table) => table
-                .rows
-                .iter()
-                .map(|row| row.join(" "))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            DocBlockKind::Table(table) => {
+                let mut lines = Vec::new();
+                if !table.headers.is_empty() {
+                    lines.push(table.headers.join(" "));
+                }
+                lines.extend(table.rows.iter().map(|row| row.join(" ")));
+                lines.join("\n")
+            }
             DocBlockKind::Image(image) => image
                 .name
                 .clone()
@@ -160,8 +165,8 @@ impl DocBlock {
     }
 }
 
-/// 共享文本净化：CRLF/孤立 CR 归一为 LF；剥离 ESC/CSI/OSC 序列；清理全部 C0/C1
-/// 控制字符（含 DEL），仅保留 `\n` 与 `\t`。供 AST 解析与后续终端/agent 渲染复用。
+/// 共享文本净化：CRLF/孤立 CR 归一为 LF；剥离 7 位/8 位 CSI/OSC 序列；清理全部
+/// C0/C1 控制字符（含 DEL），仅保留 `\n` 与 `\t`。供 AST 解析与后续终端/agent 渲染复用。
 pub fn sanitize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -176,34 +181,45 @@ pub fn sanitize_text(input: &str) -> String {
             '\n' | '\t' => out.push(ch),
             '\u{1b}' => match chars.peek().copied() {
                 Some('[') => {
-                    // CSI: 参数/中间字节到 0x40..=0x7E 的终止字节。
                     chars.next();
-                    for c in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&c) {
-                            break;
-                        }
-                    }
+                    consume_csi(&mut chars);
                 }
                 Some(']') => {
-                    // OSC: 到 BEL 或 ST (ESC \) 结束。
                     chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\u{07}' {
-                            break;
-                        }
-                        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
+                    consume_osc(&mut chars);
                 }
                 _ => {}
             },
+            // 8 位 C1 CSI / OSC introducer。
+            '\u{009b}' => consume_csi(&mut chars),
+            '\u{009d}' => consume_osc(&mut chars),
             ch if ch.is_control() => {}
             ch => out.push(ch),
         }
     }
     out
+}
+
+/// CSI：参数/中间字节到 0x40..=0x7E 的终止字节。
+fn consume_csi<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>) {
+    for c in chars.by_ref() {
+        if ('\u{40}'..='\u{7e}').contains(&c) {
+            break;
+        }
+    }
+}
+
+/// OSC：到 BEL、7 位 ST (ESC \\) 或 8 位 ST (U+009C) 结束。
+fn consume_osc<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>) {
+    while let Some(c) = chars.next() {
+        if c == '\u{07}' || c == '\u{009c}' {
+            break;
+        }
+        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
 }
 
 /// 规范化 Content-ID / `cid:` 引用：去首尾空白、可选 `cid:` 前缀、尖括号。
@@ -254,7 +270,8 @@ pub fn parse_html_document(html: &str) -> DocAst {
     ast
 }
 
-/// 纯文本正文 → AST：按空行分段，段内保留换行；识别引用分隔符并标记 `quoted`。
+/// 纯文本正文 → AST：按空行分段，段内保留换行；识别引用分隔符并在分隔符处拆分段落，
+/// 分隔符之前保持原状态，分隔符及其后标记 `quoted`。
 pub fn parse_plain_text(text: &str) -> DocAst {
     let sanitized = sanitize_text(text);
     let mut ast = DocAst::default();
@@ -264,20 +281,40 @@ pub fn parse_plain_text(text: &str) -> DocAst {
     let flush = |current: &mut String, ast: &mut DocAst, quote_after: &mut bool| {
         let paragraph = current.trim();
         if !paragraph.is_empty() {
-            if is_quote_separator_text(paragraph) {
-                *quote_after = true;
+            let lines: Vec<&str> = paragraph.split('\n').collect();
+            let separator_index = lines.iter().position(|line| is_quote_separator_line(line));
+            let push_plain = |content: &str, quoted: bool, ast: &mut DocAst| {
+                ast.blocks.push(DocBlock {
+                    kind: DocBlockKind::Paragraph {
+                        spans: vec![DocSpan {
+                            text: content.to_string(),
+                            ..DocSpan::default()
+                        }],
+                    },
+                    quoted,
+                    quote_depth: if quoted { 1 } else { 0 },
+                });
+            };
+            match separator_index {
+                Some(index) => {
+                    let before = lines[..index].join("\n");
+                    let before = before.trim();
+                    if !before.is_empty() {
+                        let (quoted, _) = quote_state(*quote_after, 0);
+                        push_plain(before, quoted, ast);
+                    }
+                    *quote_after = true;
+                    let quoted_text = lines[index..].join("\n");
+                    let quoted_text = quoted_text.trim();
+                    if !quoted_text.is_empty() {
+                        push_plain(quoted_text, true, ast);
+                    }
+                }
+                None => {
+                    let (quoted, _) = quote_state(*quote_after, 0);
+                    push_plain(paragraph, quoted, ast);
+                }
             }
-            let (quoted, depth) = quote_state(*quote_after, 0);
-            ast.blocks.push(DocBlock {
-                kind: DocBlockKind::Paragraph {
-                    spans: vec![DocSpan {
-                        text: paragraph.to_string(),
-                        ..DocSpan::default()
-                    }],
-                },
-                quoted,
-                quote_depth: depth,
-            });
         }
         current.clear();
     };
@@ -411,11 +448,23 @@ impl Ctx {
         if spans.is_empty() {
             return;
         }
-        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
-        if is_quote_separator_text(&text) {
+        let lines = split_spans_by_lines(&spans);
+        let separator_index = lines
+            .iter()
+            .position(|line| is_quote_separator_line(&spans_plain_text(line)));
+        if let Some(index) = separator_index {
+            let before = normalize_spans(join_spans_lines(&lines[..index]));
+            if !before.is_empty() {
+                self.push_block(DocBlockKind::Paragraph { spans: before });
+            }
             self.quote_after = true;
+            let after = normalize_spans(join_spans_lines(&lines[index..]));
+            if !after.is_empty() {
+                self.push_block(DocBlockKind::Paragraph { spans: after });
+            }
+        } else {
+            self.push_block(DocBlockKind::Paragraph { spans });
         }
-        self.push_block(DocBlockKind::Paragraph { spans });
     }
 }
 
@@ -559,8 +608,8 @@ fn parse_inline_style(style: &str) -> Vec<(String, String)> {
                 value = value[..cut].trim().to_string();
             }
         }
-        if value.len() > 128 {
-            value.truncate(128);
+        if value.chars().count() > 128 {
+            value = value.chars().take(128).collect();
         }
         if !value.is_empty() {
             declarations.push((property, value));
@@ -727,10 +776,6 @@ fn is_quote_container(el: ElementRef) -> bool {
     false
 }
 
-fn is_quote_separator_text(text: &str) -> bool {
-    text.lines().any(is_quote_separator_line)
-}
-
 fn is_quote_separator_line(line: &str) -> bool {
     let lower = line.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -850,6 +895,43 @@ fn normalize_spans(raw: Vec<DocSpan>) -> Vec<DocSpan> {
 
 fn spans_plain_text(spans: &[DocSpan]) -> String {
     spans.iter().map(|span| span.text.as_str()).collect()
+}
+
+/// 把段落 spans 按硬换行（`<br>`）拆成按行的 span 列表（保留各行样式）。
+fn split_spans_by_lines(spans: &[DocSpan]) -> Vec<Vec<DocSpan>> {
+    let mut lines: Vec<Vec<DocSpan>> = vec![Vec::new()];
+    for span in spans {
+        if span.text == "\n" {
+            lines.push(Vec::new());
+            continue;
+        }
+        let mut first = true;
+        for part in span.text.split('\n') {
+            if !first {
+                lines.push(Vec::new());
+            }
+            first = false;
+            if !part.is_empty() {
+                let mut piece = span.clone();
+                piece.text = part.to_string();
+                if let Some(line) = lines.last_mut() {
+                    line.push(piece);
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn join_spans_lines(lines: &[Vec<DocSpan>]) -> Vec<DocSpan> {
+    let mut out = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push(break_span());
+        }
+        out.extend(line.iter().cloned());
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1205,6 +1287,7 @@ enum TableLimit {
     Rows,
     Cols,
     Cells,
+    TextBytes,
 }
 
 impl TableLimit {
@@ -1219,6 +1302,10 @@ impl TableLimit {
             TableLimit::Cells => format!(
                 "表格超过上限（展开后单元格数 > {}），已降级为文本",
                 MAX_TABLE_CELLS
+            ),
+            TableLimit::TextBytes => format!(
+                "表格展开文本字节超过上限（> {}），已降级为文本",
+                MAX_TABLE_EXPANDED_TEXT_BYTES
             ),
         }
     }
@@ -1243,16 +1330,21 @@ fn handle_table(el: ElementRef, ctx: &mut Ctx) {
     match build_table_grid(el, 0, ctx) {
         Ok(None) => {}
         Ok(Some(outcome)) => {
-            let headers = compute_headers(&outcome.grid, outcome.header_rows);
-            let rows = if outcome.header_rows <= outcome.grid.len() {
-                outcome.grid[outcome.header_rows..].to_vec()
+            let GridOutcome {
+                mut grid,
+                header_rows,
+                spans,
+            } = outcome;
+            let headers = compute_headers(&grid, header_rows);
+            let rows = if header_rows <= grid.len() {
+                grid.split_off(header_rows)
             } else {
                 Vec::new()
             };
             let table = DocTable {
                 headers,
                 rows,
-                spans: outcome.spans,
+                spans,
             };
             ctx.push_block(DocBlockKind::Table(table));
             collect_table_media(el, ctx);
@@ -1335,11 +1427,25 @@ fn parse_span_attribute(el: ElementRef, attr: &str, ctx: &mut Ctx) -> usize {
     if trimmed.is_empty() {
         return 1;
     }
-    let parsed = match trimmed.parse::<i64>() {
-        Ok(value) if value >= 1 => value as usize,
-        _ => return 1,
-    };
-    if parsed > MAX_SPAN {
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return 1;
+    }
+    // 手动饱和解析：避免超 i64::MAX 被当非法值，也避免 32 位平台 as usize 截断。
+    let mut value: usize = 0;
+    for byte in digits.bytes() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add((byte - b'0') as usize);
+        if value > MAX_SPAN {
+            value = MAX_SPAN + 1;
+            break;
+        }
+    }
+    if value == 0 {
+        return 1;
+    }
+    if value > MAX_SPAN {
         push_warning(
             &mut ctx.warnings,
             format!(
@@ -1349,8 +1455,27 @@ fn parse_span_attribute(el: ElementRef, attr: &str, ctx: &mut Ctx) -> usize {
         );
         MAX_SPAN
     } else {
-        parsed
+        value
     }
+}
+
+/// 在 `row_occupancy` 中从 `from` 起查找第一段连续 `colspan` 个空闲列的起始列。
+fn find_free_span_from(row_occupancy: &[bool], from: usize, colspan: usize) -> Option<usize> {
+    if colspan == 0 || colspan > row_occupancy.len() {
+        return None;
+    }
+    let max_start = row_occupancy.len() - colspan;
+    let mut start = from;
+    while start <= max_start {
+        if !row_occupancy[start..start + colspan]
+            .iter()
+            .any(|occupied| *occupied)
+        {
+            return Some(start);
+        }
+        start += 1;
+    }
+    None
 }
 
 fn build_table_grid(
@@ -1380,37 +1505,30 @@ fn build_table_grid(
             if tag != "td" && tag != "th" {
                 continue;
             }
-            while col < MAX_TABLE_COLS && occupancy[row_index][col] {
-                col += 1;
-            }
-            if col >= MAX_TABLE_COLS {
-                return Err(TableLimit::Cols);
-            }
             let rowspan_raw = parse_span_attribute(cell, "rowspan", ctx);
             let colspan_raw = parse_span_attribute(cell, "colspan", ctx);
             let rowspan = rowspan_raw.min(row_count - row_index).max(1);
             let colspan = colspan_raw;
-            if col + colspan > MAX_TABLE_COLS {
-                return Err(TableLimit::Cols);
-            }
-            let new_max_cols = max_cols.max(col + colspan);
+            let start_col =
+                find_free_span_from(&occupancy[row_index], col, colspan).ok_or(TableLimit::Cols)?;
+            let new_max_cols = max_cols.max(start_col + colspan);
             if row_count.saturating_mul(new_max_cols) > MAX_TABLE_CELLS {
                 return Err(TableLimit::Cells);
             }
             for row_occ in occupancy.iter_mut().skip(row_index).take(rowspan) {
-                for slot in row_occ.iter_mut().skip(col).take(colspan) {
+                for slot in row_occ.iter_mut().skip(start_col).take(colspan) {
                     *slot = true;
                 }
             }
             plans.push(CellPlan {
                 row: row_index,
-                col,
+                col: start_col,
                 rowspan,
                 colspan,
                 is_th: tag == "th",
                 el: cell,
             });
-            col += colspan;
+            col = start_col + colspan;
             max_cols = new_max_cols;
         }
     }
@@ -1422,8 +1540,15 @@ fn build_table_grid(
     let header_rows = determine_header_rows(&rows, &plans, row_count);
 
     let mut grid = vec![vec![String::new(); max_cols]; row_count];
+    let mut expanded_text_bytes: usize = 0;
     for plan in &plans {
         let text = extract_cell_text(plan.el, depth, ctx);
+        let area = plan.rowspan.saturating_mul(plan.colspan);
+        let added_bytes = text.len().saturating_mul(area);
+        expanded_text_bytes = expanded_text_bytes.saturating_add(added_bytes);
+        if expanded_text_bytes > MAX_TABLE_EXPANDED_TEXT_BYTES {
+            return Err(TableLimit::TextBytes);
+        }
         for row_cells in grid.iter_mut().skip(plan.row).take(plan.rowspan) {
             for slot in row_cells.iter_mut().skip(plan.col).take(plan.colspan) {
                 *slot = text.clone();
@@ -1585,12 +1710,16 @@ fn flatten_grid_rows(grid: &[Vec<String>], out: &mut String) {
     for row in grid {
         for cell in row {
             if !cell.is_empty() {
-                if !out.is_empty() && !out.ends_with(' ') {
-                    out.push(' ');
-                }
+                push_separator_space(out);
                 out.push_str(cell);
             }
         }
+    }
+}
+
+fn push_separator_space(out: &mut String) {
+    if !out.is_empty() && !out.chars().last().map(char::is_whitespace).unwrap_or(false) {
+        out.push(' ');
     }
 }
 
@@ -1624,6 +1753,7 @@ fn walk_cell_children(el: ElementRef, table_depth: usize, ctx: &mut Ctx, out: &m
                         "br" => out.push(' '),
                         "table" => {
                             let nested_depth = table_depth + 1;
+                            push_separator_space(out);
                             if nested_depth > MAX_TABLE_NEST_DEPTH {
                                 push_warning(
                                     &mut ctx.warnings,
@@ -1646,6 +1776,7 @@ fn walk_cell_children(el: ElementRef, table_depth: usize, ctx: &mut Ctx, out: &m
                                     }
                                 }
                             }
+                            push_separator_space(out);
                         }
                         "p" | "div" | "li" | "tr" | "td" | "th" | "section" | "article"
                         | "header" | "footer" | "blockquote" | "pre" | "ul" | "ol" | "h1"
@@ -2220,13 +2351,39 @@ mod tests {
     fn sanitize_text_removes_controls_and_escape_sequences() {
         assert_eq!(sanitize_text("a\u{0000}b\u{0007}c"), "abc");
         assert_eq!(sanitize_text("x\r\ny\rz\tw"), "x\ny\nz\tw");
-        assert_eq!(sanitize_text("a\u{009b}31m\u{0085}b"), "a31mb");
+        assert_eq!(sanitize_text("a\u{009b}31m\u{0085}b"), "ab");
         assert_eq!(
             sanitize_text("\u{001b}[31mred\u{001b}[0m \u{001b}]0;title\u{0007}ok"),
             "red ok"
         );
+        // 8 位 C1 OSC introducer (U+009D) 与 C1 ST (U+009C) 终止符。
+        assert_eq!(sanitize_text("a\u{009d}0;title\u{009c}b"), "ab");
+        assert_eq!(sanitize_text("a\u{001b}]0;t\u{009c}b"), "ab");
+        assert_eq!(sanitize_text("a\u{009b}31m\u{009d}x\u{009c}bc"), "abc");
         // DEL 与 C1 控制字符被去掉
         assert_eq!(sanitize_text("a\u{007f}b\u{0080}c"), "abc");
+    }
+
+    #[test]
+    fn inline_style_truncates_long_multibyte_value_by_chars() {
+        let long = "中".repeat(300);
+        let declarations =
+            parse_inline_style(&format!("color: {long}; font-family: {long}!important"));
+        assert_eq!(declarations.len(), 2);
+        assert_eq!(declarations[0].0, "color");
+        assert_eq!(declarations[0].1.chars().count(), 128);
+        assert!(declarations[0].1.chars().all(|ch| ch == '中'));
+        assert_eq!(declarations[1].0, "font-family");
+        assert_eq!(declarations[1].1.chars().count(), 128);
+
+        let ast = parse_html_document(&format!(r#"<p style="color: {long}">中文</p>"#));
+        let DocBlockKind::Paragraph { spans } = &ast.blocks[0].kind else {
+            panic!("paragraph");
+        };
+        assert_eq!(
+            spans[0].color.as_deref().map(|color| color.chars().count()),
+            Some(128)
+        );
     }
 
     #[test]
@@ -2265,5 +2422,167 @@ mod tests {
         assert!(!ast.blocks[0].quoted);
         assert!(ast.blocks[1].quoted);
         assert_eq!(ast.blocks[1].plain_text(), "-----原始邮件-----\n旧内容");
+    }
+
+    #[test]
+    fn quote_separator_splits_mixed_paragraph_and_plain_text() {
+        let html = parse_html_document("<p>新回复<br>-----原始邮件-----<br>旧正文</p>");
+        assert_eq!(html.blocks.len(), 2);
+        assert!(!html.blocks[0].quoted);
+        assert_eq!(html.blocks[0].plain_text(), "新回复");
+        assert!(html.blocks[1].quoted);
+        assert_eq!(html.blocks[1].plain_text(), "-----原始邮件-----\n旧正文");
+
+        let plain = parse_plain_text("正文\n-----原始邮件-----\n旧内容");
+        assert_eq!(plain.blocks.len(), 2);
+        assert!(!plain.blocks[0].quoted);
+        assert_eq!(plain.blocks[0].plain_text(), "正文");
+        assert!(plain.blocks[1].quoted);
+        assert_eq!(plain.blocks[1].plain_text(), "-----原始邮件-----\n旧内容");
+
+        let styled = parse_html_document("<p><b>新</b><br>-----原始邮件-----<br>旧</p>");
+        assert_eq!(styled.blocks.len(), 2);
+        assert!(!styled.blocks[0].quoted);
+        let DocBlockKind::Paragraph { spans } = &styled.blocks[0].kind else {
+            panic!("paragraph");
+        };
+        assert_eq!(spans_plain_text(spans), "新");
+        assert!(spans.iter().all(|span| span.bold));
+        assert!(styled.blocks[1].quoted);
+    }
+
+    #[test]
+    fn table_colspan_skips_rowspan_occupied_columns() {
+        let html = r#"<table>
+            <tr><td rowspan="2">A</td><td>B</td><td rowspan="2">C</td></tr>
+            <tr><td colspan="2">D</td></tr>
+        </table>"#;
+        let ast = parse_html_document(html);
+        let table = first_table(&ast);
+        assert!(table.headers.is_empty());
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0], vec!["A", "B", "C", "", ""]);
+        assert_eq!(table.rows[1], vec!["A", "", "C", "D", "D"]);
+        assert_eq!(table.rows[1][2], "C");
+        assert_eq!(
+            table.spans,
+            vec![
+                TableSpan {
+                    row: 0,
+                    col: 0,
+                    rowspan: 2,
+                    colspan: 1
+                },
+                TableSpan {
+                    row: 0,
+                    col: 2,
+                    rowspan: 2,
+                    colspan: 1
+                },
+                TableSpan {
+                    row: 1,
+                    col: 3,
+                    rowspan: 1,
+                    colspan: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn table_span_huge_number_saturates_and_warns() {
+        let huge = "99999999999999999999999999999999999999999999999999";
+        let html =
+            format!(r#"<table><tr><td colspan="{huge}">x</td></tr><tr><td>y</td></tr></table>"#);
+        let ast = parse_html_document(&html);
+        let table = first_table(&ast);
+        assert_eq!(table.rows[0].len(), MAX_SPAN);
+        assert_eq!(table.rows[0][0], "x");
+        assert!(ast
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MAX_SPAN")));
+
+        let plus =
+            parse_html_document(r#"<table><tr><td rowspan="+400">x</td><td>y</td></tr></table>"#);
+        assert!(plus
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MAX_SPAN")));
+    }
+
+    #[test]
+    fn table_expanded_text_budget_degrades_large_merged_cell() {
+        let cell_text = "a".repeat(1024);
+        let mut html = String::from("<table>");
+        html.push_str(&format!(
+            r#"<tr><td rowspan="200" colspan="200">{cell_text}</td></tr>"#
+        ));
+        for _ in 1..200 {
+            html.push_str("<tr></tr>");
+        }
+        html.push_str("</table>");
+        let ast = parse_html_document(&html);
+        assert!(ast
+            .blocks
+            .iter()
+            .all(|block| !matches!(&block.kind, DocBlockKind::Table(_))));
+        assert!(ast
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("展开文本")));
+        assert!(ast
+            .blocks
+            .iter()
+            .any(|block| block.plain_text().contains("aaaa")));
+    }
+
+    #[test]
+    fn nested_table_flatten_preserves_space_boundaries() {
+        let normal = parse_html_document(
+            "<table><tr><td>前<table><tr><td>内</td></tr></table>后</td></tr></table>",
+        );
+        assert_eq!(first_table(&normal).rows[0][0], "前 内 后");
+        assert!(normal.warnings.is_empty());
+
+        // 深度超限路径：顶层 0 → 1 → 2 → 3，第 3 层单元格内的表深度 4。
+        let deep = parse_html_document(
+            "<table><tr><td><table><tr><td><table><tr><td><table><tr><td>前<table><tr><td>深</td></tr></table>后</td></tr></table></td></tr></table></td></tr></table></td></tr></table>",
+        );
+        assert_eq!(first_table(&deep).rows[0][0], "前 深 后");
+        assert!(deep
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MAX_TABLE_NEST_DEPTH")));
+
+        // 嵌套表自身超限路径。
+        let mut inner_cells = String::new();
+        for index in 0..=MAX_TABLE_COLS {
+            inner_cells.push_str(&format!("<td>{index}</td>"));
+        }
+        let html =
+            format!("<table><tr><td>前<table><tr>{inner_cells}</tr></table>后</td></tr></table>");
+        let limited = parse_html_document(&html);
+        let cell = &first_table(&limited).rows[0][0];
+        assert!(cell.starts_with("前 "), "cell = {cell:?}");
+        assert!(cell.ends_with(" 后"), "cell = {cell:?}");
+        assert!(cell.contains(" 0 "));
+        assert!(limited
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("嵌套表格超过上限")));
+    }
+
+    #[test]
+    fn table_plain_text_includes_headers() {
+        let ast = parse_html_document(
+            "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
+        );
+        let block = ast
+            .blocks
+            .iter()
+            .find(|block| matches!(&block.kind, DocBlockKind::Table(_)))
+            .unwrap();
+        assert_eq!(block.plain_text(), "A B\n1 2");
     }
 }
