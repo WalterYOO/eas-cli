@@ -1429,12 +1429,16 @@ enum DerNormalizeError {
     Invalid(String),
 }
 
-/// 顶层/裸 DER PKCS#7 载荷的四类尺寸受检分类。
+/// 顶层/裸 DER PKCS#7 载荷的尺寸受检分类。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Pkcs7PayloadKind {
-    Detached,
+    /// detached signedData，携带已规范化的 DER，供验签直接使用。
+    Detached(Vec<u8>),
+    /// opaque signedData，携带已规范化的 DER，供提取 eContent 使用。
     Opaque(Vec<u8>),
     Enveloped,
+    /// 输入不是可解析的 PKCS#7 DER/base64/MIME，携带拒绝原因。
+    Invalid(String),
     Oversized,
 }
 
@@ -1471,11 +1475,13 @@ fn classify_normalized_der(der: Vec<u8>) -> Pkcs7PayloadKind {
             if signed_data_has_embedded_content(&der) {
                 Pkcs7PayloadKind::Opaque(der)
             } else {
-                Pkcs7PayloadKind::Detached
+                Pkcs7PayloadKind::Detached(der)
             }
         }
         Some(CmsContentKind::EnvelopedData) => Pkcs7PayloadKind::Enveloped,
-        None => Pkcs7PayloadKind::Detached,
+        // 规范化得到的 DER 仍交给 detached 验签路径处理（与旧行为一致），
+        // 由验签阶段给出具体失败原因。
+        None => Pkcs7PayloadKind::Detached(der),
     }
 }
 
@@ -1492,15 +1498,15 @@ fn classify_pkcs7_mime_entity(
                     if signed_data_has_embedded_content(&der) {
                         Pkcs7PayloadKind::Opaque(der)
                     } else {
-                        Pkcs7PayloadKind::Detached
+                        Pkcs7PayloadKind::Detached(der)
                     }
                 }
                 Some(CmsContentKind::EnvelopedData) => Pkcs7PayloadKind::Enveloped,
-                None => Pkcs7PayloadKind::Detached,
+                None => Pkcs7PayloadKind::Detached(der),
             }
         }
         Ok(None) => Pkcs7PayloadKind::Oversized,
-        Err(_) => Pkcs7PayloadKind::Detached,
+        Err(message) => Pkcs7PayloadKind::Invalid(message),
     }
 }
 
@@ -1523,7 +1529,7 @@ pub(crate) fn classify_top_level_pkcs7_payload(bytes: &[u8], max_bytes: usize) -
     match normalize_der_bytes(bytes, max_bytes) {
         Ok(der) => classify_normalized_der(der),
         Err(DerNormalizeError::Oversized) => Pkcs7PayloadKind::Oversized,
-        Err(DerNormalizeError::Invalid(_)) => Pkcs7PayloadKind::Detached,
+        Err(DerNormalizeError::Invalid(message)) => Pkcs7PayloadKind::Invalid(message),
     }
 }
 
@@ -8191,9 +8197,10 @@ Content-Transfer-Encoding: base64\r\n\r\n\
             Pkcs7PayloadKind::Enveloped
         );
 
-        // signedData 结构没有 eContent 时仍视为 detached，避免误当 opaque。
-        let detached_b64 =
-            base64::engine::general_purpose::STANDARD.encode(signed_data_content_info_der());
+        // signedData 结构没有 eContent 时仍视为 detached，避免误当 opaque；
+        // MIME 包封的 Base64 解码结果随变体带回，供后续直接验签。
+        let detached = signed_data_content_info_der();
+        let detached_b64 = base64::engine::general_purpose::STANDARD.encode(&detached);
         let raw = format!(
             "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
 Content-Transfer-Encoding: base64\r\n\r\n\
@@ -8201,7 +8208,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         );
         assert_eq!(
             classify_top_level_pkcs7_payload(raw.as_bytes(), MAX_MIME_TOTAL_BYTES),
-            Pkcs7PayloadKind::Detached
+            Pkcs7PayloadKind::Detached(detached)
         );
     }
 
@@ -8753,22 +8760,44 @@ AAAA\r\n\
         );
 
         let detached = signed_data_content_info_der();
+        let detached_len = detached.len();
         assert_eq!(
-            classify_top_level_pkcs7_payload(&detached, detached.len()),
-            Pkcs7PayloadKind::Detached
+            classify_top_level_pkcs7_payload(&detached, detached_len),
+            Pkcs7PayloadKind::Detached(detached.clone())
         );
         assert_eq!(
-            classify_top_level_pkcs7_payload(&detached, detached.len() - 1),
+            classify_top_level_pkcs7_payload(&detached, detached_len - 1),
+            Pkcs7PayloadKind::Oversized
+        );
+
+        let detached_encoded = base64::engine::general_purpose::STANDARD.encode(&detached);
+        assert_eq!(
+            classify_top_level_pkcs7_payload(detached_encoded.as_bytes(), detached_len),
+            Pkcs7PayloadKind::Detached(detached.clone())
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(detached_encoded.as_bytes(), detached_len - 1),
             Pkcs7PayloadKind::Oversized
         );
 
         let enveloped = enveloped_data_content_info_der();
+        let enveloped_len = enveloped.len();
         assert_eq!(
-            classify_top_level_pkcs7_payload(&enveloped, enveloped.len()),
+            classify_top_level_pkcs7_payload(&enveloped, enveloped_len),
             Pkcs7PayloadKind::Enveloped
         );
         assert_eq!(
-            classify_top_level_pkcs7_payload(&enveloped, enveloped.len() - 1),
+            classify_top_level_pkcs7_payload(&enveloped, enveloped_len - 1),
+            Pkcs7PayloadKind::Oversized
+        );
+
+        let enveloped_encoded = base64::engine::general_purpose::STANDARD.encode(&enveloped);
+        assert_eq!(
+            classify_top_level_pkcs7_payload(enveloped_encoded.as_bytes(), enveloped_len),
+            Pkcs7PayloadKind::Enveloped
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(enveloped_encoded.as_bytes(), enveloped_len - 1),
             Pkcs7PayloadKind::Oversized
         );
 
@@ -8783,6 +8812,34 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         );
         assert_eq!(
             classify_top_level_pkcs7_payload(wrapped.as_bytes(), embedded_len - 1),
+            Pkcs7PayloadKind::Oversized
+        );
+
+        let wrapped_detached = format!(
+            "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{detached_encoded}\r\n"
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(wrapped_detached.as_bytes(), detached_len),
+            Pkcs7PayloadKind::Detached(detached.clone())
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(wrapped_detached.as_bytes(), detached_len - 1),
+            Pkcs7PayloadKind::Oversized
+        );
+
+        let wrapped_enveloped = format!(
+            "Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{enveloped_encoded}\r\n"
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(wrapped_enveloped.as_bytes(), enveloped_len),
+            Pkcs7PayloadKind::Enveloped
+        );
+        assert_eq!(
+            classify_top_level_pkcs7_payload(wrapped_enveloped.as_bytes(), enveloped_len - 1),
             Pkcs7PayloadKind::Oversized
         );
     }
