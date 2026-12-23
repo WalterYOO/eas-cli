@@ -15,8 +15,8 @@ use crate::eas::transport::CommandTransport;
 use crate::error::{Error, Result};
 use crate::service::read::require_message_exact;
 use crate::smime::{
-    self, append_warning, CommandRunner, SignerInfo, SmimeKind, SmimeResult, SmimeStatus,
-    SmimeVerifyStatus, VerifyOutcome,
+    self, append_warning, CommandRunner, InnerMime, SignerInfo, SmimeKind, SmimeResult,
+    SmimeStatus, SmimeVerifyStatus, VerifyOutcome,
 };
 use crate::store::{MessageIdentity, Store, StoredAttachment, StoredMessage};
 
@@ -236,6 +236,7 @@ fn missing_attachment_outcome(
                 message.id, message.server_id
             )),
             body_authoritative: false,
+            inner: None,
         },
         fetched,
     }
@@ -329,6 +330,7 @@ fn handle_encrypted(
             warning,
             error,
             body_authoritative: inspected.body_authoritative,
+            inner: inspected.inner,
         },
         fetched,
     })
@@ -364,6 +366,7 @@ fn handle_signed(
                     warning: None,
                     error: Some(err.to_string()),
                     body_authoritative: false,
+                    inner: None,
                 },
                 fetched,
             })
@@ -372,17 +375,22 @@ fn handle_signed(
     let candidates = body_candidates(message.body_text.as_deref());
     let mut body_text = message.body_text.clone();
     let mut body_authoritative = false;
+    let mut inner: Option<InnerMime> = None;
     let mut parse_warning: Option<String> = None;
-    let verify = match smime::opaque_signed_data_der(&bytes) {
+    let verify = match smime::top_level_opaque_signed_data_der(&bytes) {
         Some(der) => {
             // opaque signedData 一旦识别成功，正文只来自 eContent；即使内容为空/仅附件，
-            // 也不能回退到缓存的外部正文或 HTML。
+            // 也不能回退到缓存的外部正文或 HTML（与文件名无关，只看 CMS 结构）。
             body_authoritative = true;
             body_text = None;
             let opaque = smime::verify_opaque_signed_data(&der, config, runner);
+            inner = Some(InnerMime::default());
             if let Some(content) = &opaque.content {
-                match smime::body_text_from_content(content) {
-                    Ok(text) => body_text = text,
+                match smime::parse_inner_mime_content(content, config, runner) {
+                    Ok(parsed) => {
+                        body_text = smime::inner_body_text(&parsed);
+                        inner = Some(parsed);
+                    }
                     Err(message) => {
                         parse_warning =
                             Some(format!("failed to parse signed MIME content: {message}"));
@@ -413,6 +421,7 @@ fn handle_signed(
             warning,
             error: verify.error,
             body_authoritative,
+            inner,
         },
         fetched,
     })
@@ -1212,6 +1221,13 @@ mod tests {
             outcome.result.body_text.as_deref(),
             Some("Opaque signed body\r\n")
         );
+        let inner = outcome.result.inner_mime().expect("opaque inner mime");
+        assert_eq!(inner.html, None);
+        assert_eq!(inner.text.as_deref(), Some("Opaque signed body\r\n"));
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("only plain text")));
         assert_eq!(
             outcome.result.signer.unwrap().email.as_deref(),
             Some("alice@example.com")
@@ -1359,6 +1375,8 @@ mod tests {
         assert!(outcome.result.signer.is_some());
         assert_eq!(outcome.result.body_text, None);
         assert!(!outcome.result.body_authoritative);
+        // 顶层 detached 签名不经过内层 MIME 正文路径。
+        assert!(outcome.result.inner_mime().is_none());
     }
 
     #[test]
@@ -1884,5 +1902,237 @@ mod tests {
         assert!(err.to_string().contains("changed locally"), "{err}");
         assert!(transport.requests().is_empty());
         assert!(runner.calls().is_empty());
+    }
+
+    #[test]
+    fn decrypt_message_preserves_inner_mime_html_cid_and_attachment() {
+        let (db, store, folder_id) = setup("decrypt_inner_html");
+        let p7m_path = db.dir.join("smime.p7m");
+        fs::write(&p7m_path, b"fake-p7m-der").unwrap();
+        let plain = b"Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n\
+--mix\r\n\
+Content-Type: multipart/related; boundary=\"rel\"\r\n\r\n\
+--rel\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Inner HTML <img src=\"cid:pic@example.com\"></p>\r\n\
+--rel\r\n\
+Content-Type: image/png; name=\"pic.png\"\r\n\
+Content-ID: <pic@example.com>\r\n\
+Content-Disposition: inline; filename=\"pic.png\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+iVBORw0KGgo=\r\n\
+--rel--\r\n\
+--mix\r\n\
+Content-Type: application/pdf; name=\"doc.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"doc.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+JVBERi0=\r\n\
+--mix--\r\n"
+            .to_vec();
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:enc-inner-html",
+            None,
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "ref-p7m", Some(11))],
+        );
+        mark_attachment_local(&store, id, &p7m_path.to_string_lossy());
+        let message = store.get_message(id).unwrap().unwrap();
+        let before = message.clone();
+
+        let pfx = db.dir.join("id.p12");
+        fs::write(&pfx, b"p12").unwrap();
+        let config = SmimeConfig {
+            pfx_path: Some(pfx),
+            pfx_password_env: Some("EAS_TEST_PFX_PW_SERVICE_INNER".to_string()),
+            ca_file: None,
+            default_mode: None,
+            cert_thumbprint: None,
+        };
+        std::env::set_var("EAS_TEST_PFX_PW_SERVICE_INNER", "pw");
+        let runner = success_runner(plain);
+        let transport = MockTransport::new(vec![]);
+        let outcome = decrypt_message(
+            &store,
+            &identity_for_message(&store, id),
+            &transport,
+            &message,
+            &config,
+            &runner,
+        )
+        .expect("decrypt");
+        std::env::remove_var("EAS_TEST_PFX_PW_SERVICE_INNER");
+
+        assert_eq!(outcome.result.status, SmimeStatus::Decrypted);
+        assert!(outcome.result.body_authoritative);
+        let inner = outcome.result.inner_mime().expect("inner mime");
+        assert_eq!(
+            inner.html.as_deref(),
+            Some("<p>Inner HTML <img src=\"cid:pic@example.com\"></p>")
+        );
+        assert_eq!(inner.text, None);
+        assert_eq!(inner.inline_parts.len(), 1);
+        assert_eq!(
+            inner.inline_parts[0].content_id.as_deref(),
+            Some("pic@example.com")
+        );
+        assert_eq!(inner.inline_parts[0].mime, "image/png");
+        assert_eq!(
+            inner.inline_parts[0].data,
+            vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+        );
+        assert_eq!(inner.attachments.len(), 1);
+        assert_eq!(inner.attachments[0].filename.as_deref(), Some("doc.pdf"));
+        assert_eq!(inner.attachments[0].data, b"%PDF-");
+        assert!(outcome.result.warning.is_none());
+        assert!(outcome.result.error.is_none());
+        // 解密明文不写回 DB。
+        let after = store.get_message(id).unwrap().unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn signed_opaque_p7s_preserves_inner_html_cid_and_attachment() {
+        let opaque_content = b"Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n\
+--mix\r\n\
+Content-Type: multipart/related; boundary=\"rel\"\r\n\r\n\
+--rel\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Opaque HTML <img src=\"cid:o@example.com\"></p>\r\n\
+--rel\r\n\
+Content-Type: image/gif\r\n\
+Content-ID: <o@example.com>\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+R0lGODlh\r\n\
+--rel--\r\n\
+--mix\r\n\
+Content-Type: text/plain; name=\"notes.txt\"\r\n\
+Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n\
+notes body\r\n\
+--mix--\r\n";
+        let p7s = opaque_signed_p7s(opaque_content);
+        let (db, store, folder_id) = setup("signed_opaque_inner");
+        let p7s_path = db.dir.join("smime.p7s");
+        fs::write(&p7s_path, &p7s).unwrap();
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:signed-opaque-inner",
+            Some("stale external body"),
+            Some("signed"),
+            vec![attachment("smime.p7s", "ref-p7s", Some(p7s.len() as u32))],
+        );
+        mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
+        let message = store.get_message(id).unwrap().unwrap();
+        let runner = MockRunner::new(|_program, args| {
+            if args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=CA\n".to_vec(),
+                ));
+            }
+            fs::write(arg_value(args, "-out").unwrap(), opaque_content).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let transport = MockTransport::new(vec![]);
+        let outcome = decrypt_message(
+            &store,
+            &identity_for_message(&store, id),
+            &transport,
+            &message,
+            &openssl_verify_config(),
+            &runner,
+        )
+        .expect("verify opaque signed");
+        assert_eq!(outcome.result.status, SmimeStatus::Verified);
+        assert!(outcome.result.body_authoritative);
+        let inner = outcome.result.inner_mime().expect("inner mime");
+        assert_eq!(
+            inner.html.as_deref(),
+            Some("<p>Opaque HTML <img src=\"cid:o@example.com\"></p>")
+        );
+        assert_eq!(inner.text, None);
+        assert_eq!(inner.inline_parts.len(), 1);
+        assert_eq!(
+            inner.inline_parts[0].content_id.as_deref(),
+            Some("o@example.com")
+        );
+        assert_eq!(inner.inline_parts[0].mime, "image/gif");
+        assert_eq!(inner.inline_parts[0].data, b"GIF89a");
+        assert_eq!(inner.attachments.len(), 1);
+        assert_eq!(inner.attachments[0].filename.as_deref(), Some("notes.txt"));
+        assert_eq!(inner.attachments[0].mime, "text/plain");
+        assert_eq!(inner.attachments[0].data, b"notes body");
+        assert!(outcome
+            .result
+            .warning
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not verified"));
+        assert!(transport.requests().is_empty());
+    }
+
+    #[test]
+    fn signed_mime_wrapped_opaque_p7s_uses_authoritative_inner() {
+        let opaque_content = b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>Wrapped</p>\r\n";
+        let der = opaque_signed_p7s(opaque_content);
+        let wrapped = {
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&der);
+            format!(
+                "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
+            )
+        };
+        let (db, store, folder_id) = setup("signed_wrapped_opaque");
+        let p7s_path = db.dir.join("smime.p7s");
+        fs::write(&p7s_path, wrapped.as_bytes()).unwrap();
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:signed-wrapped-opaque",
+            Some("stale external body"),
+            Some("signed"),
+            vec![attachment(
+                "smime.p7s",
+                "ref-p7s",
+                Some(wrapped.len() as u32),
+            )],
+        );
+        mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
+        let message = store.get_message(id).unwrap().unwrap();
+        let runner = MockRunner::new(|_program, args| {
+            if args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=CA\n".to_vec(),
+                ));
+            }
+            fs::write(arg_value(args, "-out").unwrap(), opaque_content).unwrap();
+            Ok(CommandOutput::success(Vec::new()))
+        });
+        let transport = MockTransport::new(vec![]);
+        let outcome = decrypt_message(
+            &store,
+            &identity_for_message(&store, id),
+            &transport,
+            &message,
+            &openssl_verify_config(),
+            &runner,
+        )
+        .expect("verify wrapped opaque");
+        assert_eq!(outcome.result.status, SmimeStatus::Verified);
+        assert!(outcome.result.body_authoritative);
+        assert!(outcome
+            .result
+            .body_text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Wrapped"));
+        let inner = outcome.result.inner_mime().expect("inner mime");
+        assert!(inner
+            .html
+            .as_deref()
+            .unwrap_or_default()
+            .contains("<p>Wrapped</p>"));
     }
 }

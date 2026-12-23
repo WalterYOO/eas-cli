@@ -32,7 +32,12 @@ pub const OPENSSL_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(not(windows))]
 pub const SECURITY_TIMEOUT: Duration = Duration::from_secs(90);
 
-const MAX_MIME_DEPTH: usize = 16;
+/// MIME 递归最大深度（P15a 起同时用于内层 MIME 收集）。
+pub const MAX_MIME_DEPTH: usize = 16;
+/// 内层 MIME 收集的最大 part 数（P15a）。
+pub const MAX_MIME_PARTS: usize = 1000;
+/// 内层 MIME 收集的内容总字节上限（P15a，64 MiB）。
+pub const MAX_MIME_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const DIAGNOSTIC_MAX_CHARS: usize = 400;
 
 /// 发信安全模式（`send --sign/--encrypt` 与 `[smime] default_mode`）。
@@ -131,6 +136,75 @@ pub struct SignerInfo {
     pub email: Option<String>,
 }
 
+/// 内层 MIME 的附件/内嵌资源（P15a）。`data` 仅在内存中持有，不落盘、不写库、不序列化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InnerPart {
+    /// 规范化后的 `Content-ID`（去掉尖括号与首尾空白）；缺失为 `None`。
+    pub content_id: Option<String>,
+    pub filename: Option<String>,
+    pub mime: String,
+    pub size: usize,
+    pub data: Vec<u8>,
+}
+
+/// 解密/验签后的内层 MIME（P15a，供 P15c–P15f 的读信模式使用）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InnerMime {
+    pub html: Option<String>,
+    pub text: Option<String>,
+    pub inline_parts: Vec<InnerPart>,
+    pub attachments: Vec<InnerPart>,
+    pub warnings: Vec<String>,
+}
+
+impl InnerMime {
+    /// 按 CID 查找内嵌资源：先去尖括号/首尾空白精确匹配，未命中再做一次 ASCII 大小写不敏感匹配。
+    /// 同时接受 `cid:` 前缀引用。
+    #[allow(dead_code)] // P15c–P15f 读信模式使用
+    pub fn find_inline_part_by_cid(&self, cid: &str) -> Option<&InnerPart> {
+        let trimmed = cid.trim();
+        let trimmed = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("cid:") {
+            &trimmed[4..]
+        } else {
+            trimmed
+        };
+        let wanted = normalize_content_id(trimmed)?;
+        if let Some(part) = self
+            .inline_parts
+            .iter()
+            .find(|part| part.content_id.as_deref() == Some(wanted.as_str()))
+        {
+            return Some(part);
+        }
+        self.inline_parts.iter().find(|part| {
+            part.content_id
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(&wanted))
+        })
+    }
+}
+
+/// 规范化 `Content-ID` / `cid:`：去掉首尾空白与包裹的尖括号；空值返回 `None`。
+pub fn normalize_content_id(value: &str) -> Option<String> {
+    let mut current = value.trim();
+    loop {
+        if let Some(rest) = current.strip_prefix('<') {
+            current = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = current.strip_suffix('>') {
+            current = rest.trim_end();
+            continue;
+        }
+        break;
+    }
+    if current.is_empty() {
+        None
+    } else {
+        Some(current.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SmimeResult {
     pub kind: SmimeKind,
@@ -151,6 +225,10 @@ pub struct SmimeResult {
     /// 正文/HTML（即使正文为空/仅附件；JSON 不输出该内部标记）。
     #[serde(skip)]
     pub body_authoritative: bool,
+    /// P15a 内层 MIME 结构；仅解密/验签（含顶层 opaque signedData）成功后填充，
+    /// 顶层 detached 签名为 `None`。不序列化进 `--json`。
+    #[serde(skip)]
+    pub inner: Option<InnerMime>,
 }
 
 impl SmimeResult {
@@ -164,7 +242,14 @@ impl SmimeResult {
             warning: None,
             error: Some(message.into()),
             body_authoritative: false,
+            inner: None,
         }
+    }
+
+    /// P15 读信模式使用的内层 MIME 访问器。
+    #[allow(dead_code)] // P15c–P15f 读信模式使用
+    pub fn inner_mime(&self) -> Option<&InnerMime> {
+        self.inner.as_ref()
     }
 }
 
@@ -234,6 +319,8 @@ pub struct InspectedPayload {
     /// 验签 warning 由 `verify.warning` 持有，不在此重复。
     pub warning: Option<String>,
     pub error: Option<String>,
+    /// P15a 内层 MIME 树（解密载荷或内层 signedData/`multipart/signed` 的权威内容）。
+    pub inner: Option<InnerMime>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1292,6 +1379,36 @@ pub(crate) fn opaque_signed_data_der(bytes: &[u8]) -> Option<Vec<u8>> {
     signed_data_has_embedded_content(&der).then_some(der)
 }
 
+/// 顶层 opaque signedData（结构内含 eContent）：支持裸 DER/base64 或
+/// `application/pkcs7-mime; smime-type=signed-data` 包封；不依赖附件文件名。
+pub(crate) fn top_level_opaque_signed_data_der(bytes: &[u8]) -> Option<Vec<u8>> {
+    if let Some(der) = opaque_signed_data_der(bytes) {
+        return Some(der);
+    }
+    if !looks_like_mime(bytes) {
+        return None;
+    }
+    let entity = parse_entity(bytes).ok()?;
+    let (mime, params) = entity_content_type(&entity);
+    if mime != "application/pkcs7-mime" && mime != "application/x-pkcs7-mime" {
+        return None;
+    }
+    let smime_type = param_value(&params, "smime-type")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !(smime_type.is_empty() || smime_type == "signed-data") {
+        return None;
+    }
+    let der = decode_cte(
+        &entity.body,
+        header_value(&entity.headers, "content-transfer-encoding"),
+    )
+    .ok()
+    .and_then(|raw| normalize_der_bytes(&raw).ok())?;
+    signed_data_has_embedded_content(&der).then_some(der)
+}
+
 fn normalize_der_bytes(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
     if bytes.is_empty() {
         return Err("signature data is empty".to_string());
@@ -2217,11 +2334,13 @@ fn extract_entity_text(
 }
 
 /// 解析 MIME 字节并选出正文（优先 text/plain，其次 text/html）。
+#[allow(dead_code)] // 旧兼容辅助函数（保留供测试/后续调用）
 pub fn parse_mime_body_text(bytes: &[u8]) -> std::result::Result<Option<String>, String> {
     let entity = parse_entity(bytes)?;
     extract_entity_text(&entity, 0)
 }
 
+#[allow(dead_code)] // 旧兼容辅助函数
 pub(crate) fn body_text_from_content(bytes: &[u8]) -> std::result::Result<Option<String>, String> {
     if bytes.is_empty() {
         return Ok(None);
@@ -2276,12 +2395,798 @@ fn body_candidates_for_multipart_signed(content: &[u8]) -> Vec<Vec<u8>> {
     candidates
 }
 
+// ---------------------------------------------------------------------------
+// P15a：内层 MIME 树收集
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct InnerMimeLimits {
+    max_depth: usize,
+    max_parts: usize,
+    max_total_bytes: usize,
+}
+
+impl Default for InnerMimeLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_MIME_DEPTH,
+            max_parts: MAX_MIME_PARTS,
+            max_total_bytes: MAX_MIME_TOTAL_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafMode {
+    Auto,
+    Inline,
+    Attachment,
+}
+
+fn push_inner_warning(inner: &mut InnerMime, message: impl Into<String>) {
+    let message = message.into();
+    if !inner.warnings.iter().any(|existing| existing == &message) {
+        inner.warnings.push(message);
+    }
+}
+
+fn append_inner_warnings(inner: &mut InnerMime, warnings: impl IntoIterator<Item = String>) {
+    for warning in warnings {
+        push_inner_warning(inner, warning);
+    }
+}
+
+fn merge_inner_body(out: &mut InnerMime, temp: &mut InnerMime) {
+    if out.html.is_none() {
+        if let Some(html) = temp.html.take() {
+            if !html.is_empty() {
+                out.html = Some(html);
+            }
+        }
+    }
+    if out.text.is_none() {
+        if let Some(text) = temp.text.take() {
+            if !text.is_empty() {
+                out.text = Some(text);
+            }
+        }
+    }
+}
+
+fn parts_are_duplicate(left: &InnerPart, right: &InnerPart) -> bool {
+    left.content_id == right.content_id
+        && left.size == right.size
+        && left.filename == right.filename
+}
+
+fn push_part_dedup(parts: &mut Vec<InnerPart>, part: InnerPart) {
+    if !parts
+        .iter()
+        .any(|existing| parts_are_duplicate(existing, &part))
+    {
+        parts.push(part);
+    }
+}
+
+fn merge_parts_dedup(dst: &mut Vec<InnerPart>, src: Vec<InnerPart>) {
+    for part in src {
+        push_part_dedup(dst, part);
+    }
+}
+
+fn entity_content_type(entity: &MimeEntity) -> (String, Vec<(String, String)>) {
+    let value = header_value(&entity.headers, "content-type").unwrap_or("text/plain");
+    parse_content_type(value)
+}
+
+fn entity_content_id(entity: &MimeEntity) -> Option<String> {
+    header_value(&entity.headers, "content-id").and_then(normalize_content_id)
+}
+
+fn entity_disposition(entity: &MimeEntity) -> String {
+    header_value(&entity.headers, "content-disposition")
+        .map(|value| parse_content_type(value).0)
+        .unwrap_or_default()
+}
+
+fn entity_filename(entity: &MimeEntity, params: &[(String, String)]) -> Option<String> {
+    if let Some(disposition) = header_value(&entity.headers, "content-disposition") {
+        let (_, disp_params) = parse_content_type(disposition);
+        if let Some(filename) =
+            param_value(&disp_params, "filename").or_else(|| param_value(&disp_params, "filename*"))
+        {
+            let filename = filename.trim();
+            if !filename.is_empty() {
+                return Some(filename.to_string());
+            }
+        }
+    }
+    param_value(params, "name")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn split_entity_parts(
+    entity: &MimeEntity,
+    params: &[(String, String)],
+    mime: &str,
+) -> std::result::Result<Vec<Vec<u8>>, String> {
+    let boundary = param_value(params, "boundary")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("multipart entity ({mime}) missing boundary parameter"))?;
+    split_multipart(&entity.body, boundary)
+}
+
+fn estimate_decoded_len(body: &[u8], encoding: Option<&str>) -> usize {
+    let encoding = encoding
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if encoding == "base64" {
+        let cleaned = body
+            .iter()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .count();
+        cleaned.saturating_mul(3).saturating_add(3) / 4
+    } else {
+        body.len()
+    }
+}
+
+struct InnerMimeParser<'a> {
+    config: &'a SmimeConfig,
+    runner: &'a dyn CommandRunner,
+    limits: InnerMimeLimits,
+    parts_seen: usize,
+    total_bytes: usize,
+    stopped: bool,
+    warned_parts: bool,
+    warned_bytes: bool,
+    warned_depth: bool,
+    verify: Option<VerifyOutcome>,
+}
+
+impl<'a> InnerMimeParser<'a> {
+    fn new(
+        config: &'a SmimeConfig,
+        runner: &'a dyn CommandRunner,
+        limits: InnerMimeLimits,
+    ) -> Self {
+        Self {
+            config,
+            runner,
+            limits,
+            parts_seen: 0,
+            total_bytes: 0,
+            stopped: false,
+            warned_parts: false,
+            warned_bytes: false,
+            warned_depth: false,
+            verify: None,
+        }
+    }
+
+    fn note_depth_limit(&mut self, out: &mut InnerMime) {
+        if !self.warned_depth {
+            self.warned_depth = true;
+            push_inner_warning(
+                out,
+                format!(
+                    "MIME nesting exceeds depth limit ({}); nested parts were skipped",
+                    self.limits.max_depth
+                ),
+            );
+        }
+    }
+
+    fn enter_part(&mut self, out: &mut InnerMime, depth: usize) -> bool {
+        if self.stopped {
+            return false;
+        }
+        if depth > self.limits.max_depth {
+            self.note_depth_limit(out);
+            return false;
+        }
+        if self.parts_seen >= self.limits.max_parts {
+            if !self.warned_parts {
+                self.warned_parts = true;
+                push_inner_warning(
+                    out,
+                    format!(
+                        "MIME part limit ({}) exceeded; remaining parts were skipped",
+                        self.limits.max_parts
+                    ),
+                );
+            }
+            self.stopped = true;
+            return false;
+        }
+        self.parts_seen += 1;
+        true
+    }
+
+    fn ensure_decoded_budget(&mut self, estimate: usize, out: &mut InnerMime) -> bool {
+        if self.stopped {
+            return false;
+        }
+        if self.total_bytes.saturating_add(estimate) > self.limits.max_total_bytes {
+            self.note_byte_limit(out);
+            return false;
+        }
+        true
+    }
+
+    fn charge_decoded(&mut self, actual: usize, out: &mut InnerMime) -> bool {
+        if self.total_bytes.saturating_add(actual) > self.limits.max_total_bytes {
+            self.note_byte_limit(out);
+            return false;
+        }
+        self.total_bytes += actual;
+        true
+    }
+
+    fn note_byte_limit(&mut self, out: &mut InnerMime) {
+        if !self.warned_bytes {
+            self.warned_bytes = true;
+            push_inner_warning(
+                out,
+                format!(
+                    "MIME content size limit ({} bytes) exceeded; remaining content was skipped",
+                    self.limits.max_total_bytes
+                ),
+            );
+        }
+        self.stopped = true;
+    }
+
+    fn decode_entity_budget(
+        &mut self,
+        entity: &MimeEntity,
+        out: &mut InnerMime,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        let encoding = header_value(&entity.headers, "content-transfer-encoding");
+        let estimate = estimate_decoded_len(&entity.body, encoding);
+        if !self.ensure_decoded_budget(estimate, out) {
+            return Ok(None);
+        }
+        let bytes = decode_cte(&entity.body, encoding)?;
+        if !self.charge_decoded(bytes.len(), out) {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
+    }
+
+    fn parse_entity_into(
+        &mut self,
+        entity: &MimeEntity,
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        if !self.enter_part(out, depth) {
+            return Ok(());
+        }
+        self.process_entered_entity(entity, depth, out)
+    }
+
+    fn process_entered_entity(
+        &mut self,
+        entity: &MimeEntity,
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        let (mime, params) = entity_content_type(entity);
+        if mime.starts_with("multipart/") {
+            return match mime.as_str() {
+                "multipart/alternative" => self.process_alternative(entity, &params, depth, out),
+                "multipart/related" => self.process_related(entity, &params, depth, out),
+                "multipart/mixed" => self.process_mixed(entity, &params, &mime, depth, out),
+                "multipart/signed" => self.process_signed_inner(entity, &params, depth, out),
+                _ => self.process_mixed(entity, &params, &mime, depth, out),
+            };
+        }
+        if mime == "application/pkcs7-mime" || mime == "application/x-pkcs7-mime" {
+            let smime_type = param_value(&params, "smime-type")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if smime_type.is_empty() || smime_type == "signed-data" {
+                let decoded = decode_cte(
+                    &entity.body,
+                    header_value(&entity.headers, "content-transfer-encoding"),
+                )
+                .and_then(|raw| normalize_der_bytes(&raw));
+                return match decoded {
+                    Ok(der) => {
+                        let opaque = verify_opaque_signed_data(&der, self.config, self.runner);
+                        if self.verify.is_none() {
+                            self.verify = Some(opaque.outcome);
+                        }
+                        if let Some(content) = &opaque.content {
+                            if let Err(message) = self.parse_bytes_as_mime(content, depth + 1, out)
+                            {
+                                push_inner_warning(
+                                    out,
+                                    format!("failed to parse signed MIME content: {message}"),
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(message) => {
+                        push_inner_warning(
+                            out,
+                            format!("invalid signed-data MIME content: {message}"),
+                        );
+                        self.process_leaf(entity, &mime, &params, out, LeafMode::Auto)
+                    }
+                };
+            }
+        }
+        self.process_leaf(entity, &mime, &params, out, LeafMode::Auto)
+    }
+
+    fn process_leaf(
+        &mut self,
+        entity: &MimeEntity,
+        mime: &str,
+        params: &[(String, String)],
+        out: &mut InnerMime,
+        mode: LeafMode,
+    ) -> std::result::Result<(), String> {
+        let content_id = entity_content_id(entity);
+        let filename = entity_filename(entity, params);
+        if mode == LeafMode::Auto {
+            if mime == "text/html" {
+                let bytes = match self.decode_entity_budget(entity, out)? {
+                    Some(bytes) => bytes,
+                    None => return Ok(()),
+                };
+                let text = decode_charset(&bytes, param_value(params, "charset"));
+                if !text.is_empty() && out.html.is_none() {
+                    out.html = Some(text);
+                }
+                return Ok(());
+            }
+            if mime == "text/plain" {
+                let bytes = match self.decode_entity_budget(entity, out)? {
+                    Some(bytes) => bytes,
+                    None => return Ok(()),
+                };
+                let text = decode_charset(&bytes, param_value(params, "charset"));
+                if !text.is_empty() && out.text.is_none() {
+                    out.text = Some(text);
+                }
+                return Ok(());
+            }
+        }
+        let inline = match mode {
+            LeafMode::Auto => {
+                mime.starts_with("image/")
+                    || content_id.is_some()
+                    || entity_disposition(entity) == "inline"
+            }
+            LeafMode::Inline => true,
+            LeafMode::Attachment => false,
+        };
+        let bytes = match self.decode_entity_budget(entity, out) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(()),
+            Err(message) => {
+                push_inner_warning(out, format!("failed to decode MIME part: {message}"));
+                return Ok(());
+            }
+        };
+        let part = InnerPart {
+            content_id,
+            filename,
+            mime: mime.to_string(),
+            size: bytes.len(),
+            data: bytes,
+        };
+        if inline {
+            out.inline_parts.push(part);
+        } else {
+            out.attachments.push(part);
+        }
+        Ok(())
+    }
+
+    fn process_alternative(
+        &mut self,
+        entity: &MimeEntity,
+        params: &[(String, String)],
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        let raw_parts = split_entity_parts(entity, params, "multipart/alternative")?;
+        for raw in raw_parts {
+            if self.stopped {
+                break;
+            }
+            let child = parse_entity(&raw)?;
+            let mut temp = InnerMime::default();
+            self.parse_entity_into(&child, depth + 1, &mut temp)?;
+            merge_inner_body(out, &mut temp);
+            merge_parts_dedup(&mut out.inline_parts, temp.inline_parts);
+            merge_parts_dedup(&mut out.attachments, temp.attachments);
+            append_inner_warnings(out, temp.warnings);
+        }
+        Ok(())
+    }
+
+    fn process_related(
+        &mut self,
+        entity: &MimeEntity,
+        params: &[(String, String)],
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        let raw_parts = split_entity_parts(entity, params, "multipart/related")?;
+        let mut entities = Vec::with_capacity(raw_parts.len());
+        for raw in raw_parts {
+            entities.push(parse_entity(&raw)?);
+        }
+        if entities.is_empty() {
+            return Ok(());
+        }
+        let start = param_value(params, "start").and_then(normalize_content_id);
+        let root_index = if let Some(start) = start.as_deref() {
+            if let Some(index) = entities.iter().position(|candidate| {
+                entity_content_id(candidate)
+                    .as_deref()
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(start))
+            }) {
+                index
+            } else {
+                push_inner_warning(
+                    out,
+                    format!(
+                        "multipart/related start Content-ID <{start}> not found; using first part"
+                    ),
+                );
+                0
+            }
+        } else {
+            0
+        };
+        let mut temp = InnerMime::default();
+        self.parse_entity_into(&entities[root_index], depth + 1, &mut temp)?;
+        merge_inner_body(out, &mut temp);
+        out.inline_parts.extend(temp.inline_parts);
+        out.attachments.extend(temp.attachments);
+        append_inner_warnings(out, temp.warnings);
+        for (index, child) in entities.iter().enumerate() {
+            if index == root_index || self.stopped {
+                continue;
+            }
+            let cid = entity_content_id(child);
+            let mode = if cid.is_some() {
+                LeafMode::Inline
+            } else {
+                LeafMode::Attachment
+            };
+            if !self.enter_part(out, depth + 1) {
+                break;
+            }
+            let (child_mime, child_params) = entity_content_type(child);
+            if child_mime.starts_with("multipart/") {
+                let mut resource = InnerMime::default();
+                self.process_entered_entity(child, depth + 1, &mut resource)?;
+                let as_inline = cid.is_some();
+                let filename = entity_filename(child, &child_params);
+                if let Some(html) = resource.html.take() {
+                    let data = html.into_bytes();
+                    let part = InnerPart {
+                        content_id: cid.clone(),
+                        filename: filename.clone(),
+                        mime: "text/html".to_string(),
+                        size: data.len(),
+                        data,
+                    };
+                    if as_inline {
+                        out.inline_parts.push(part);
+                    } else {
+                        out.attachments.push(part);
+                    }
+                }
+                if let Some(text) = resource.text.take() {
+                    let data = text.into_bytes();
+                    let part = InnerPart {
+                        content_id: cid.clone(),
+                        filename,
+                        mime: "text/plain".to_string(),
+                        size: data.len(),
+                        data,
+                    };
+                    if as_inline {
+                        out.inline_parts.push(part);
+                    } else {
+                        out.attachments.push(part);
+                    }
+                }
+                for part in resource.inline_parts {
+                    if as_inline {
+                        out.inline_parts.push(part);
+                    } else {
+                        out.attachments.push(part);
+                    }
+                }
+                for part in resource.attachments {
+                    if as_inline {
+                        out.inline_parts.push(part);
+                    } else {
+                        out.attachments.push(part);
+                    }
+                }
+                append_inner_warnings(out, resource.warnings);
+            } else {
+                self.process_leaf(child, &child_mime, &child_params, out, mode)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn process_mixed(
+        &mut self,
+        entity: &MimeEntity,
+        params: &[(String, String)],
+        mime: &str,
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        let raw_parts = split_entity_parts(entity, params, mime)?;
+        let mut body_found = out.html.is_some() || out.text.is_some();
+        for raw in raw_parts {
+            if self.stopped {
+                break;
+            }
+            let child = parse_entity(&raw)?;
+            let (child_mime, child_params) = entity_content_type(&child);
+            let is_text_leaf = child_mime == "text/html" || child_mime == "text/plain";
+            if is_text_leaf && !child_mime.starts_with("multipart/") {
+                if !self.enter_part(out, depth + 1) {
+                    break;
+                }
+                let bytes = match self.decode_entity_budget(&child, out)? {
+                    Some(bytes) => bytes,
+                    None => continue,
+                };
+                let text = decode_charset(&bytes, param_value(&child_params, "charset"));
+                if text.is_empty() {
+                    continue;
+                }
+                if !body_found {
+                    body_found = true;
+                    if child_mime == "text/html" {
+                        if out.html.is_none() {
+                            out.html = Some(text);
+                        }
+                    } else if out.text.is_none() {
+                        out.text = Some(text);
+                    }
+                } else {
+                    push_inner_warning(
+                        out,
+                        "multipart/mixed contains multiple body parts; extra body part was treated as an attachment",
+                    );
+                    let part = InnerPart {
+                        content_id: entity_content_id(&child),
+                        filename: entity_filename(&child, &child_params),
+                        mime: child_mime,
+                        size: bytes.len(),
+                        data: bytes,
+                    };
+                    out.attachments.push(part);
+                }
+                continue;
+            }
+            let mut temp = InnerMime::default();
+            self.parse_entity_into(&child, depth + 1, &mut temp)?;
+            let has_body = temp.html.is_some() || temp.text.is_some();
+            if has_body {
+                if !body_found {
+                    body_found = true;
+                    merge_inner_body(out, &mut temp);
+                    out.inline_parts.extend(temp.inline_parts);
+                    out.attachments.extend(temp.attachments);
+                } else {
+                    push_inner_warning(
+                        out,
+                        "multipart/mixed contains multiple body parts; extra body part was treated as an attachment",
+                    );
+                    if let Some(html) = temp.html.take() {
+                        let data = html.into_bytes();
+                        out.attachments.push(InnerPart {
+                            content_id: None,
+                            filename: None,
+                            mime: "text/html".to_string(),
+                            size: data.len(),
+                            data,
+                        });
+                    }
+                    if let Some(text) = temp.text.take() {
+                        let data = text.into_bytes();
+                        out.attachments.push(InnerPart {
+                            content_id: None,
+                            filename: None,
+                            mime: "text/plain".to_string(),
+                            size: data.len(),
+                            data,
+                        });
+                    }
+                    out.inline_parts.extend(temp.inline_parts);
+                    out.attachments.extend(temp.attachments);
+                }
+            } else {
+                out.inline_parts.extend(temp.inline_parts);
+                out.attachments.extend(temp.attachments);
+            }
+            append_inner_warnings(out, temp.warnings);
+        }
+        Ok(())
+    }
+
+    fn process_signed_inner(
+        &mut self,
+        entity: &MimeEntity,
+        params: &[(String, String)],
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        match parse_multipart_signed_parts(entity) {
+            Ok((content, sig_der)) => {
+                let candidates = body_candidates_for_multipart_signed(&content);
+                let outcome =
+                    verify_detached_p7s_candidates(&sig_der, &candidates, self.config, self.runner);
+                if self.verify.is_none() {
+                    self.verify = Some(outcome);
+                }
+                if let Err(message) = self.parse_bytes_as_mime(&content, depth + 1, out) {
+                    push_inner_warning(
+                        out,
+                        format!("failed to parse signed MIME content: {message}"),
+                    );
+                }
+                Ok(())
+            }
+            Err(message) => {
+                push_inner_warning(out, format!("invalid multipart/signed content: {message}"));
+                self.process_children_ignoring_signature(entity, params, depth, out)
+            }
+        }
+    }
+
+    fn process_children_ignoring_signature(
+        &mut self,
+        entity: &MimeEntity,
+        params: &[(String, String)],
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        let raw_parts = split_entity_parts(entity, params, "multipart/signed")?;
+        let mut temp = InnerMime::default();
+        for raw in raw_parts {
+            if self.stopped {
+                break;
+            }
+            let child = parse_entity(&raw)?;
+            let (mime, _) = entity_content_type(&child);
+            if matches!(
+                mime.as_str(),
+                "application/pkcs7-signature"
+                    | "application/x-pkcs7-signature"
+                    | "application/pkcs7-mime"
+                    | "application/x-pkcs7-mime"
+            ) {
+                continue;
+            }
+            self.parse_entity_into(&child, depth + 1, &mut temp)?;
+        }
+        merge_inner_body(out, &mut temp);
+        out.inline_parts.extend(temp.inline_parts);
+        out.attachments.extend(temp.attachments);
+        append_inner_warnings(out, temp.warnings);
+        Ok(())
+    }
+
+    fn parse_bytes_as_mime(
+        &mut self,
+        bytes: &[u8],
+        depth: usize,
+        out: &mut InnerMime,
+    ) -> std::result::Result<(), String> {
+        if bytes.is_empty() || self.stopped {
+            return Ok(());
+        }
+        if depth > self.limits.max_depth {
+            self.note_depth_limit(out);
+            return Ok(());
+        }
+        if is_der_signed_data(bytes) {
+            let opaque = verify_opaque_signed_data(bytes, self.config, self.runner);
+            if self.verify.is_none() {
+                self.verify = Some(opaque.outcome);
+            }
+            if let Some(content) = &opaque.content {
+                self.parse_bytes_as_mime(content, depth + 1, out)?;
+            }
+            return Ok(());
+        }
+        if !looks_like_mime(bytes) {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            if !text.is_empty()
+                && self.ensure_decoded_budget(text.len(), out)
+                && self.charge_decoded(text.len(), out)
+                && out.text.is_none()
+            {
+                out.text = Some(text);
+            }
+            return Ok(());
+        }
+        let entity = parse_entity(bytes)?;
+        self.parse_entity_into(&entity, depth, out)
+    }
+}
+
+fn finalize_inner(inner: &mut InnerMime) {
+    if inner.html.is_none() && inner.text.as_deref().is_some_and(|text| !text.is_empty()) {
+        push_inner_warning(
+            inner,
+            "S/MIME inner MIME contains only plain text; no HTML body is available",
+        );
+    }
+}
+
+/// 由内层 MIME 推导旧兼容 `body_text`：纯文本优先，否则 HTML 去标签转文本。
+pub(crate) fn inner_body_text(inner: &InnerMime) -> Option<String> {
+    if let Some(text) = &inner.text {
+        if !text.is_empty() {
+            return Some(text.clone());
+        }
+    }
+    if let Some(html) = &inner.html {
+        return Some(html_to_text(html));
+    }
+    None
+}
+
+/// 解析验签/解密后的 eContent 为内层 MIME 结构（供顶层 opaque signedData 使用）。
+pub(crate) fn parse_inner_mime_content(
+    content: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+) -> std::result::Result<InnerMime, String> {
+    parse_inner_mime_content_with_limits(content, config, runner, InnerMimeLimits::default())
+}
+
+fn parse_inner_mime_content_with_limits(
+    content: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+    limits: InnerMimeLimits,
+) -> std::result::Result<InnerMime, String> {
+    let mut parser = InnerMimeParser::new(config, runner, limits);
+    let mut inner = InnerMime::default();
+    parser.parse_bytes_as_mime(content, 0, &mut inner)?;
+    finalize_inner(&mut inner);
+    Ok(inner)
+}
+
 /// 检查解密后的字节：可能是内层 DER signedData、`multipart/signed` MIME、
 /// `application/pkcs7-mime; smime-type=signed-data`，或普通 MIME / 纯文本。
 pub fn inspect_decrypted_payload(
     decrypted: &[u8],
     config: &SmimeConfig,
     runner: &dyn CommandRunner,
+) -> InspectedPayload {
+    inspect_decrypted_payload_with_limits(decrypted, config, runner, InnerMimeLimits::default())
+}
+
+fn inspect_decrypted_payload_with_limits(
+    decrypted: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+    limits: InnerMimeLimits,
 ) -> InspectedPayload {
     if decrypted.is_empty() {
         return InspectedPayload {
@@ -2290,42 +3195,54 @@ pub fn inspect_decrypted_payload(
             verify: None,
             warning: None,
             error: Some("decrypted S/MIME payload is empty".to_string()),
+            inner: Some(InnerMime::default()),
         };
     }
 
     if is_der_signed_data(decrypted) {
         let opaque = verify_opaque_signed_data(decrypted, config, runner);
-        let mut warning: Option<String> = None;
-        let (body_text, error) = match &opaque.content {
-            Some(content) => match body_text_from_content(content) {
-                Ok(text) => (text, None),
-                Err(message) => {
-                    warning = Some(append_warning(
-                        warning,
-                        &format!("failed to parse signed MIME content: {message}"),
-                    ));
-                    (None, None)
-                }
-            },
-            None => (None, None),
+        let mut parser = InnerMimeParser::new(config, runner, limits);
+        let mut inner = InnerMime::default();
+        let parsed = match &opaque.content {
+            Some(content) => parser.parse_bytes_as_mime(content, 0, &mut inner),
+            None => Ok(()),
+        };
+        finalize_inner(&mut inner);
+        let (body_text, warning) = match parsed {
+            Ok(()) => (inner_body_text(&inner), None),
+            Err(message) => (
+                None,
+                Some(format!("failed to parse signed MIME content: {message}")),
+            ),
         };
         return InspectedPayload {
             body_text,
             body_authoritative: true,
             verify: Some(opaque.outcome),
             warning,
-            error,
+            error: None,
+            inner: Some(inner),
         };
     }
 
     if !looks_like_mime(decrypted) {
         let text = String::from_utf8_lossy(decrypted).into_owned();
+        let mut parser = InnerMimeParser::new(config, runner, limits);
+        let mut inner = InnerMime::default();
+        if !text.is_empty()
+            && parser.ensure_decoded_budget(text.len(), &mut inner)
+            && parser.charge_decoded(text.len(), &mut inner)
+        {
+            inner.text = Some(text.clone());
+        }
+        finalize_inner(&mut inner);
         return InspectedPayload {
             body_text: if text.is_empty() { None } else { Some(text) },
             body_authoritative: true,
             verify: None,
             warning: None,
             error: None,
+            inner: Some(inner),
         };
     }
 
@@ -2338,6 +3255,7 @@ pub fn inspect_decrypted_payload(
                 verify: None,
                 warning: None,
                 error: Some(format!("invalid decrypted MIME content: {message}")),
+                inner: Some(InnerMime::default()),
             }
         }
     };
@@ -2349,16 +3267,16 @@ pub fn inspect_decrypted_payload(
             Ok((content, sig_der)) => {
                 let candidates = body_candidates_for_multipart_signed(&content);
                 let verify = verify_detached_p7s_candidates(&sig_der, &candidates, config, runner);
-                let mut warning: Option<String> = None;
-                let body_text = match body_text_from_content(&content) {
-                    Ok(text) => text,
-                    Err(message) => {
-                        warning = Some(append_warning(
-                            warning,
-                            &format!("failed to parse signed MIME content: {message}"),
-                        ));
-                        None
-                    }
+                let mut parser = InnerMimeParser::new(config, runner, limits);
+                let mut inner = InnerMime::default();
+                let parsed = parser.parse_bytes_as_mime(&content, 0, &mut inner);
+                finalize_inner(&mut inner);
+                let (body_text, warning) = match parsed {
+                    Ok(()) => (inner_body_text(&inner), None),
+                    Err(message) => (
+                        None,
+                        Some(format!("failed to parse signed MIME content: {message}")),
+                    ),
                 };
                 InspectedPayload {
                     body_text,
@@ -2366,16 +3284,22 @@ pub fn inspect_decrypted_payload(
                     verify: Some(verify),
                     warning,
                     error: None,
+                    inner: Some(inner),
                 }
             }
             Err(message) => {
                 let body = extract_entity_text(&entity, 0).ok().flatten();
+                let mut parser = InnerMimeParser::new(config, runner, limits);
+                let mut inner = InnerMime::default();
+                let _ = parser.process_children_ignoring_signature(&entity, &params, 0, &mut inner);
+                finalize_inner(&mut inner);
                 InspectedPayload {
                     body_text: body,
                     body_authoritative: true,
                     verify: None,
                     warning: None,
                     error: Some(format!("invalid multipart/signed content: {message}")),
+                    inner: Some(inner),
                 }
             }
         };
@@ -2395,19 +3319,19 @@ pub fn inspect_decrypted_payload(
             return match decoded {
                 Ok(der) => {
                     let opaque = verify_opaque_signed_data(&der, config, runner);
-                    let mut warning: Option<String> = None;
-                    let body_text = match &opaque.content {
-                        Some(content) => match body_text_from_content(content) {
-                            Ok(text) => text,
-                            Err(message) => {
-                                warning = Some(append_warning(
-                                    warning,
-                                    &format!("failed to parse signed MIME content: {message}"),
-                                ));
-                                None
-                            }
-                        },
-                        None => None,
+                    let mut parser = InnerMimeParser::new(config, runner, limits);
+                    let mut inner = InnerMime::default();
+                    let parsed = match &opaque.content {
+                        Some(content) => parser.parse_bytes_as_mime(content, 0, &mut inner),
+                        None => Ok(()),
+                    };
+                    finalize_inner(&mut inner);
+                    let (body_text, warning) = match parsed {
+                        Ok(()) => (inner_body_text(&inner), None),
+                        Err(message) => (
+                            None,
+                            Some(format!("failed to parse signed MIME content: {message}")),
+                        ),
                     };
                     InspectedPayload {
                         body_text,
@@ -2415,6 +3339,7 @@ pub fn inspect_decrypted_payload(
                         verify: Some(opaque.outcome),
                         warning,
                         error: None,
+                        inner: Some(inner),
                     }
                 }
                 Err(message) => InspectedPayload {
@@ -2423,6 +3348,7 @@ pub fn inspect_decrypted_payload(
                     verify: None,
                     warning: None,
                     error: Some(format!("invalid signed-data MIME content: {message}")),
+                    inner: Some(InnerMime::default()),
                 },
             };
         }
@@ -2434,24 +3360,37 @@ pub fn inspect_decrypted_payload(
             error: Some(format!(
                 "unsupported nested S/MIME content type: smime-type={smime_type}"
             )),
+            inner: Some(InnerMime::default()),
         };
     }
 
-    match extract_entity_text(&entity, 0) {
-        Ok(body_text) => InspectedPayload {
-            body_text,
-            body_authoritative: true,
-            verify: None,
-            warning: None,
-            error: None,
-        },
-        Err(message) => InspectedPayload {
-            body_text: None,
-            body_authoritative: true,
-            verify: None,
-            warning: None,
-            error: Some(format!("failed to parse decrypted MIME content: {message}")),
-        },
+    let mut parser = InnerMimeParser::new(config, runner, limits);
+    let mut inner = InnerMime::default();
+    match parser.parse_entity_into(&entity, 0, &mut inner) {
+        Ok(()) => {
+            finalize_inner(&mut inner);
+            let body_text = inner_body_text(&inner);
+            let verify = parser.verify.take();
+            InspectedPayload {
+                body_text,
+                body_authoritative: true,
+                verify,
+                warning: None,
+                error: None,
+                inner: Some(inner),
+            }
+        }
+        Err(message) => {
+            finalize_inner(&mut inner);
+            InspectedPayload {
+                body_text: None,
+                body_authoritative: true,
+                verify: None,
+                warning: None,
+                error: Some(format!("failed to parse decrypted MIME content: {message}")),
+                inner: Some(inner),
+            }
+        }
     }
 }
 
@@ -2963,6 +3902,7 @@ mod tests {
             warning: Some("certificate chain was not verified".to_string()),
             error: None,
             body_authoritative: false,
+            inner: None,
         }
     }
 
@@ -4818,5 +5758,447 @@ subject=CN=Alice\nissuer=CN=Test CA\n"
         assert!(!err.to_string().contains(wrong), "err={err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // P15a：内层 MIME 收集
+    // ------------------------------------------------------------------
+
+    fn no_command_runner() -> MockRunner<'static> {
+        MockRunner::new(|_| {
+            Err(Error::Protocol(
+                "openssl must not run for unsigned inner MIME".to_string(),
+            ))
+        })
+    }
+
+    fn verify_ok_runner() -> MockRunner<'static> {
+        MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice, emailAddress=alice@example.com\nissuer=CN=Test CA\n"
+                        .to_vec(),
+                ));
+            }
+            Ok(CommandOutput::success(Vec::new()))
+        })
+    }
+
+    #[test]
+    fn inner_mime_limits_match_design_constants() {
+        assert_eq!(MAX_MIME_DEPTH, 16);
+        assert_eq!(MAX_MIME_PARTS, 1000);
+        assert_eq!(MAX_MIME_TOTAL_BYTES, 64 * 1024 * 1024);
+        let defaults = InnerMimeLimits::default();
+        assert_eq!(defaults.max_depth, 16);
+        assert_eq!(defaults.max_parts, 1000);
+        assert_eq!(defaults.max_total_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn inner_mime_encrypted_html_cid_image_and_regular_attachment() {
+        let raw = b"Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n\
+--mix\r\n\
+Content-Type: multipart/related; boundary=\"rel\"\r\n\r\n\
+--rel\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<html><body><p>Hi &amp; bye</p><img src=\"cid:img1@example.com\"></body></html>\r\n\
+--rel\r\n\
+Content-Type: image/png; name=\"pic.png\"\r\n\
+Content-ID: <img1@example.com>\r\n\
+Content-Disposition: inline; filename=\"pic.png\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+iVBORw0KGgo=\r\n\
+--rel--\r\n\
+--mix\r\n\
+Content-Type: application/pdf; name=\"doc.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"doc.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+JVBERi0=\r\n\
+--mix--\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert!(inspected.warning.is_none());
+        assert!(inspected.body_authoritative);
+        let inner = inspected.inner.expect("inner mime");
+        assert_eq!(
+            inner.html.as_deref(),
+            Some("<html><body><p>Hi &amp; bye</p><img src=\"cid:img1@example.com\"></body></html>")
+        );
+        assert_eq!(inner.text, None);
+        assert!(inner.warnings.is_empty(), "warnings={:?}", inner.warnings);
+        assert_eq!(inner.inline_parts.len(), 1);
+        let inline = &inner.inline_parts[0];
+        assert_eq!(inline.content_id.as_deref(), Some("img1@example.com"));
+        assert_eq!(inline.filename.as_deref(), Some("pic.png"));
+        assert_eq!(inline.mime, "image/png");
+        assert_eq!(
+            inline.data,
+            vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+        );
+        assert_eq!(inline.size, inline.data.len());
+        assert_eq!(inner.attachments.len(), 1);
+        let attachment = &inner.attachments[0];
+        assert_eq!(attachment.content_id, None);
+        assert_eq!(attachment.filename.as_deref(), Some("doc.pdf"));
+        assert_eq!(attachment.mime, "application/pdf");
+        assert_eq!(attachment.data, b"%PDF-");
+        assert_eq!(attachment.size, 5);
+        let body = inspected.body_text.expect("legacy body_text");
+        assert!(body.contains("Hi & bye"), "body={body}");
+        // CID 精确、大小写不敏感、未命中。
+        assert_eq!(
+            inner
+                .find_inline_part_by_cid(" <IMG1@EXAMPLE.COM> ")
+                .map(|part| part.filename.as_deref()),
+            Some(Some("pic.png"))
+        );
+        assert_eq!(
+            inner
+                .find_inline_part_by_cid("cid:IMG1@example.com")
+                .map(|part| part.filename.as_deref()),
+            Some(Some("pic.png"))
+        );
+        assert!(inner
+            .find_inline_part_by_cid("missing@example.com")
+            .is_none());
+        assert_eq!(
+            normalize_content_id("  <abc@example.com> "),
+            Some("abc@example.com".to_string())
+        );
+        assert_eq!(normalize_content_id("   "), None);
+    }
+
+    #[test]
+    fn inner_mime_plain_text_only_marks_no_html_and_warns() {
+        let mime = b"Content-Type: text/plain; charset=utf-8\r\n\r\nOnly plain text\r\n";
+        let inspected =
+            inspect_decrypted_payload(mime, &SmimeConfig::default(), &no_command_runner());
+        let inner = inspected.inner.expect("inner");
+        assert_eq!(inner.html, None);
+        assert_eq!(inner.text.as_deref(), Some("Only plain text\r\n"));
+        assert_eq!(inspected.body_text.as_deref(), Some("Only plain text\r\n"));
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("only plain text")));
+
+        let raw_text = b"literal plain payload\r\nsecond line";
+        let inspected =
+            inspect_decrypted_payload(raw_text, &SmimeConfig::default(), &no_command_runner());
+        let inner = inspected.inner.expect("inner raw text");
+        assert_eq!(inner.html, None);
+        assert_eq!(
+            inner.text.as_deref(),
+            Some("literal plain payload\r\nsecond line")
+        );
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("only plain text")));
+    }
+
+    #[test]
+    fn inner_mime_alternative_plain_and_related_html_with_cid() {
+        let raw = b"Content-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n\
+--alt\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Plain fallback\r\n\
+--alt\r\n\
+Content-Type: multipart/related; boundary=\"rel\"\r\n\r\n\
+--rel\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>HTML body <img src=\"cid:img@example.com\"></p>\r\n\
+--rel\r\n\
+Content-Type: image/png\r\n\
+Content-ID: <img@example.com>\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+AQID\r\n\
+--rel--\r\n\
+--alt--\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        let inner = inspected.inner.expect("inner");
+        assert_eq!(
+            inner.html.as_deref(),
+            Some("<p>HTML body <img src=\"cid:img@example.com\"></p>")
+        );
+        assert_eq!(inner.text.as_deref(), Some("Plain fallback"));
+        // 旧 body_text 保持 plain 优先。
+        assert_eq!(inspected.body_text.as_deref(), Some("Plain fallback"));
+        assert_eq!(inner.inline_parts.len(), 1);
+        assert_eq!(
+            inner.inline_parts[0].content_id.as_deref(),
+            Some("img@example.com")
+        );
+        assert_eq!(inner.inline_parts[0].mime, "image/png");
+        assert_eq!(inner.inline_parts[0].data, vec![1, 2, 3]);
+        assert!(inner.attachments.is_empty());
+        assert!(inner.warnings.is_empty(), "warnings={:?}", inner.warnings);
+    }
+
+    #[test]
+    fn inner_mime_related_start_parameter_and_no_cid_resources() {
+        let raw = b"Content-Type: multipart/related; boundary=\"rel\"; start=\"<ROOT@example.com>\"\r\n\r\n\
+--rel\r\n\
+Content-Type: image/jpeg\r\n\
+Content-ID: <extra@example.com>\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+AQID\r\n\
+--rel\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+Content-ID: <root@example.com>\r\n\r\n\
+<p>Root by start</p>\r\n\
+--rel\r\n\
+Content-Type: application/octet-stream\r\n\
+Content-Disposition: inline; filename=\"no-cid.bin\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+BAUG\r\n\
+--rel--\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        let inner = inspected.inner.expect("inner");
+        assert_eq!(inner.html.as_deref(), Some("<p>Root by start</p>"));
+        assert_eq!(inner.text, None);
+        assert_eq!(inner.inline_parts.len(), 1);
+        assert_eq!(
+            inner.inline_parts[0].content_id.as_deref(),
+            Some("extra@example.com")
+        );
+        assert_eq!(inner.inline_parts[0].data, vec![1, 2, 3]);
+        // 无 Content-ID 的 part（即使 disposition=inline）归 attachments。
+        assert_eq!(inner.attachments.len(), 1);
+        let attachment = &inner.attachments[0];
+        assert_eq!(attachment.content_id, None);
+        assert_eq!(attachment.filename.as_deref(), Some("no-cid.bin"));
+        assert_eq!(attachment.data, vec![4, 5, 6]);
+        assert!(inner.warnings.is_empty(), "warnings={:?}", inner.warnings);
+    }
+
+    #[test]
+    fn inner_mime_mixed_multiple_bodies_first_wins_second_becomes_attachment() {
+        let raw = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>First body</p>\r\n\
+--m\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Second body\r\n\
+--m\r\n\
+Content-Type: application/octet-stream; name=\"a.bin\"\r\n\
+Content-Disposition: attachment; filename=\"a.bin\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+AQID\r\n\
+--m--\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        let inner = inspected.inner.expect("inner");
+        assert_eq!(inner.html.as_deref(), Some("<p>First body</p>"));
+        assert_eq!(inner.text, None);
+        assert_eq!(inner.attachments.len(), 2);
+        assert_eq!(inner.attachments[0].mime, "text/plain");
+        assert_eq!(inner.attachments[0].data, b"Second body");
+        assert_eq!(inner.attachments[1].filename.as_deref(), Some("a.bin"));
+        assert_eq!(inner.attachments[1].data, vec![1, 2, 3]);
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("multiple body parts")));
+        let body = inspected.body_text.expect("body");
+        assert!(body.contains("First body"), "body={body}");
+        assert!(!body.contains("Second body"), "body={body}");
+    }
+
+    #[test]
+    fn inner_mime_part_and_byte_limits_stop_and_keep_collected_results() {
+        let raw = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Hi</p>\r\n\
+--m\r\n\
+Content-Type: application/octet-stream; name=\"a.bin\"\r\n\
+Content-Disposition: attachment; filename=\"a.bin\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+AQID\r\n\
+--m\r\n\
+Content-Type: application/octet-stream; name=\"b.bin\"\r\n\
+Content-Disposition: attachment; filename=\"b.bin\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+BAUG\r\n\
+--m--\r\n";
+
+        // part 上限：根 multipart 计 1，第一个子 part 计 2，之后停止。
+        let part_limited = parse_inner_mime_content_with_limits(
+            raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: 2,
+                max_total_bytes: MAX_MIME_TOTAL_BYTES,
+            },
+        )
+        .expect("part limited parse");
+        assert_eq!(part_limited.html.as_deref(), Some("<p>Hi</p>"));
+        assert!(part_limited.attachments.is_empty());
+        assert!(part_limited
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME part limit (2)")));
+
+        // 字节上限：保留已收集的 HTML，超限附件被跳过并记录 warning。
+        let byte_limited = parse_inner_mime_content_with_limits(
+            raw,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: MAX_MIME_DEPTH,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: 9,
+            },
+        )
+        .expect("byte limited parse");
+        assert_eq!(byte_limited.html.as_deref(), Some("<p>Hi</p>"));
+        assert!(byte_limited.attachments.is_empty());
+        assert!(byte_limited
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("MIME content size limit (9 bytes)")));
+
+        // 深度上限：保留已进入的正文层，更深的嵌套跳过并记录 warning。
+        let nested = b"Content-Type: multipart/mixed; boundary=\"o\"\r\n\r\n\
+--o\r\n\
+Content-Type: multipart/mixed; boundary=\"i\"\r\n\r\n\
+--i\r\n\
+Content-Type: text/html\r\n\r\n\
+<p>Deep</p>\r\n\
+--i--\r\n\
+--o--\r\n";
+        let depth_limited = parse_inner_mime_content_with_limits(
+            nested,
+            &SmimeConfig::default(),
+            &no_command_runner(),
+            InnerMimeLimits {
+                max_depth: 1,
+                max_parts: MAX_MIME_PARTS,
+                max_total_bytes: MAX_MIME_TOTAL_BYTES,
+            },
+        )
+        .expect("depth limited parse");
+        assert_eq!(depth_limited.html, None);
+        assert!(depth_limited
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("depth limit (1)")));
+    }
+
+    #[test]
+    fn inner_mime_signed_inner_verifies_and_keeps_body_on_failure() {
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode([0x30, 0x82, 0x03]);
+        let raw = format!(
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=s\r\n\r\n\
+--s\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Signed inner HTML</p>\r\n\
+--s\r\n\
+Content-Type: application/pkcs7-signature\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{sig_b64}\r\n\
+--s--\r\n"
+        );
+        let inspected = inspect_decrypted_payload(
+            raw.as_bytes(),
+            &openssl_verify_config(None),
+            &verify_ok_runner(),
+        );
+        let verify = inspected.verify.expect("verify");
+        assert_eq!(verify.status, SmimeVerifyStatus::Valid);
+        let inner = inspected.inner.expect("inner");
+        assert_eq!(inner.html.as_deref(), Some("<p>Signed inner HTML</p>"));
+        assert_eq!(inner.text, None);
+        assert_eq!(inspected.body_text.as_deref(), Some("Signed inner HTML\n"));
+
+        let failing_runner = MockRunner::new(|call| {
+            if call.args.first().map(String::as_str) == Some("pkcs7") {
+                return Ok(CommandOutput::success(
+                    b"subject=CN=Alice\nissuer=CN=Test CA\n".to_vec(),
+                ));
+            }
+            Ok(CommandOutput::failure(
+                1,
+                b"CMS routines:content verify error".to_vec(),
+            ))
+        });
+        let inspected = inspect_decrypted_payload(
+            raw.as_bytes(),
+            &openssl_verify_config(None),
+            &failing_runner,
+        );
+        let verify = inspected.verify.expect("verify failed outcome");
+        assert_eq!(verify.status, SmimeVerifyStatus::Invalid);
+        assert!(verify.error.is_some());
+        let inner = inspected.inner.expect("inner kept on verify failure");
+        assert_eq!(inner.html.as_deref(), Some("<p>Signed inner HTML</p>"));
+        assert_eq!(inspected.body_text.as_deref(), Some("Signed inner HTML\n"));
+    }
+
+    #[test]
+    fn inner_mime_nested_multipart_signed_inside_decrypted_tree() {
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode([0x30, 0x82, 0x03]);
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
+--outer\r\n\
+Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=\"sig\"\r\n\r\n\
+--sig\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Nested signed HTML</p>\r\n\
+--sig\r\n\
+Content-Type: application/pkcs7-signature\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{sig_b64}\r\n\
+--sig--\r\n\
+--outer--\r\n"
+        );
+        let inspected = inspect_decrypted_payload(
+            raw.as_bytes(),
+            &openssl_verify_config(None),
+            &verify_ok_runner(),
+        );
+        let verify = inspected.verify.expect("nested verify");
+        assert_eq!(verify.status, SmimeVerifyStatus::Valid);
+        let inner = inspected.inner.expect("inner");
+        assert_eq!(inner.html.as_deref(), Some("<p>Nested signed HTML</p>"));
+        assert_eq!(inspected.body_text.as_deref(), Some("Nested signed HTML\n"));
+    }
+
+    #[test]
+    fn smime_result_json_omits_inner_mime_and_part_data() {
+        let mut result = sample_result();
+        result.inner = Some(InnerMime {
+            html: Some("<p>inner</p>".to_string()),
+            text: Some("inner".to_string()),
+            inline_parts: vec![InnerPart {
+                content_id: Some("cid@example.com".to_string()),
+                filename: Some("pic.png".to_string()),
+                mime: "image/png".to_string(),
+                size: 4,
+                data: b"PNGD".to_vec(),
+            }],
+            attachments: Vec::new(),
+            warnings: vec!["inner warning".to_string()],
+        });
+        assert!(result.inner_mime().is_some());
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["kind"], "encrypted");
+        assert_eq!(json["status"], "decrypted_and_verified");
+        assert_eq!(json["body_text"], "decrypted body");
+        assert!(json.get("inner").is_none());
+        assert!(json.get("warnings").is_none());
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains("PNGD"));
+        assert!(!serialized.contains("inner warning"));
+        assert!(!serialized.contains("pic.png"));
     }
 }
