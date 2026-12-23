@@ -20,11 +20,11 @@
 | P7 | 增量同步完善 + 本地搜索 + 杂项 | ✅ 已完成 2026-12-22 | 二次 `sync` 只拉变化；`search` 有结果 |
 | P8 | S/MIME 解密/验签 | ✅ 8a/8b 完成 2026-12-22（钥匙串解密 + 真实公司 pfx 签名+加密实测通过） | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
-| P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
+| P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；<windows-test-host> 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 | P11 | 草稿功能（创建/编辑/发送/删除） | 🔄 P11a 已完成（2026-12-23）；P11b 待开始 | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
-| P12 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 📝 设计已写入并按首轮 Codex 审查修订（2026-12-23）；待开始 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
+| P12 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 📝 设计已写入并按前两轮 Codex 审查修订（2026-12-23）；待开始 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
 
-> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P12 依赖 P3/P4/P8（读信/附件/S/MIME 管线），与 P11 互不依赖，可并行开工。
+> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P12 依赖 P3/P4/P8（读信/附件/S/MIME 管线），与 P11 互不依赖，可并行设计/开发；P12 合并前需 rebase 到 P11b 集成后的 main，冲突文件（`cli.rs`/`main.rs`/`service/read.rs`）串行合入。
 
 ---
 
@@ -43,7 +43,7 @@
 - [x] 钥匙串有 2 个 S/MIME 身份（P8 已验证钥匙串解密）
 - [x] `ResolveRecipients` + `CertificateRetrieval` 可从 GAL 取收件人证书（3 位同事各 1 张、EXAMPLE-CA 签发、含 E-mail Protection + Key Encipherment；外部地址无 Response；必须每个收件人一个 `<To>` 元素）→ `spike6.py`
 
-产物：`~/scratch/2026-12-21-eas-spike/`（`spike.py`~`spike5.py`、`responses/`、`ref/pyactivesync`）
+产物：`<local-spike-dir>/`（`spike.py`~`spike5.py`、`responses/`、`ref/pyactivesync`）
 
 ---
 
@@ -57,7 +57,7 @@
 - [x] `wbxml/tokens.rs`：抄录 MS-ASWBXML 全量 token 表（至少 AirSync、Email、FolderHierarchy、AirSyncBase、ItemOperations、Provision、Move、Ping、Settings、ComposeMail；Search/GAL 可略）
 - [x] `wbxml/writer.rs`：`WbxmlNode` 树 → bytes（SWITCH_PAGE/STR_I/OPAQUE/END、mb_uint、0x40 内容位）
 - [x] `wbxml/reader.rs`：bytes → 通用 DOM（未知 token 不崩）
-- [x] 测试夹具：从 `~/scratch/2026-12-21-eas-spike/responses/` 拷贝**干净样本**（去掉真实邮件内容，或本地 dev-only fixture）到 `tests/fixtures/`
+- [x] 测试夹具：从 `<local-spike-dir>/responses/` 拷贝**干净样本**（去掉真实邮件内容，或本地 dev-only fixture）到 `tests/fixtures/`
 - [x] 单测：
   - [x] 解码 `foldersync_raw.wbxml` → 7 个文件夹、各字段正确
   - [x] 解码 `sync_items.wbxml` / `sync_page2.wbxml` → SyncKey、MoreAvailable、Add 数量、Subject/DateReceived/Body/Attachment 字段（`foldersync_raw` / `sync_bootstrap` 真实夹具；Sync / ItemOperations 暂用硬编码跨页合成样本，真实邮件夹具 P3 脱敏后接入）
@@ -321,7 +321,7 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 - Windows 支持原生证书库 S/MIME（不是只靠 pfx + openssl）。
 - Windows 配置路径双支持：`%APPDATA%\eas-cli\config.toml`（canonical）和 `%USERPROFILE%\.config\eas-cli\config.toml`；解析优先级 `--config` > 存在 APPDATA > 存在 `~/.config` > 默认 APPDATA；两者同时存在时用 APPDATA 并在 stderr 提示一次。
 - Windows 数据目录（DB/附件）用 `%LOCALAPPDATA%\eas-cli`（`dirs::data_local_dir()`）；macOS/Linux 路径不变。
-- 验证机：`4090-1win`（已从 4090-1 通过 `efibootmgr -n 0000` 重启切到 Windows 11 Pro，SSH 直连 `4090-1win` 可用；当前缺少 Rust/MSVC Build Tools，需要先准备环境）。
+- 验证机：`<windows-test-host>`（已从 <windows-test-host> 通过 `efibootmgr -n 0000` 重启切到 Windows 11 Pro，SSH 直连 `<windows-test-host>` 可用；当前缺少 Rust/MSVC Build Tools，需要先准备环境）。
 
 ### 10a 编译与基础跨平台（P0）
 
@@ -336,7 +336,7 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 
 **验收记录（2026-12-22）**：
 - macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 476 + CLI 11）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
-- 4090-1win：`cargo check --offline --locked` 通过；`cargo test --offline --locked --bin eas-cli` 475 单元测试全绿（CLI 集成测试因数据目录仍写死 macOS 路径，随 10b 修复）。Windows 测试需 `OPENSSL_CONF=NUL`（Strawberry OpenSSL 编译期配置路径无效）。
+- <windows-test-host>：`cargo check --offline --locked` 通过；`cargo test --offline --locked --bin eas-cli` 475 单元测试全绿（CLI 集成测试因数据目录仍写死 macOS 路径，随 10b 修复）。Windows 测试需 `OPENSSL_CONF=NUL`（Strawberry OpenSSL 编译期配置路径无效）。
 - 额外修复 Windows 上暴露的跨平台问题：openssl 读取 stdin DER 改传 PEM；`cms -verify` 加 `-binary` 避免 Windows 文本模式改写换行；附件目标已存在时 Windows 用 `MoveFileExW(REPLACE_EXISTING)`；目录检查拒绝所有 reparse point/junction。
 
 ### 10b Windows 日常可用
@@ -347,13 +347,13 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 - [x] 凭据 `keychain.rs`：新增 `WindowsCredential`（Credential Manager：`CredWriteW`/`CredReadW`，`CRED_TYPE_GENERIC`、`TargetName = eas-cli:<email>`、`CRED_PERSIST_LOCAL_MACHINE`、密码 UTF-16LE blob；`ERROR_NOT_FOUND=1168` 映射 NotFound）；`EAS_PASSWORD` 优先不变；错误文案平台化。
 - [x] Windows 终端/路径/文件名行为在真机验证；`fs::rename` 冲突重试（如有需要）。
 
-**验收**：4090-1win 上 `login`（交互隐藏密码与 `--password-stdin`）、`whoami`、`folders`、`sync`、`list`、`read`、`download`、`send` 可跑；`APPDATA` 与 `USERPROFILE\.config` 两种配置路径各跑一次，均存在时按 APPDATA 且提示；密码可在凭据管理器看到并被程序读回；macOS 既有行为不回归。
+**验收**：<windows-test-host> 上 `login`（交互隐藏密码与 `--password-stdin`）、`whoami`、`folders`、`sync`、`list`、`read`、`download`、`send` 可跑；`APPDATA` 与 `USERPROFILE\.config` 两种配置路径各跑一次，均存在时按 APPDATA 且提示；密码可在凭据管理器看到并被程序读回；macOS 既有行为不回归。
 
 **验收记录（2026-12-22）**：
 - macOS：`cargo fmt --check`、单元 478 + CLI 11、`cargo clippy --all-targets -- -D warnings` 全绿。
-- 4090-1win：`cargo test --offline --locked`（单元 478 + CLI 12，含 Windows 配置路径集成测试）与 `cargo clippy --all-targets -- -D warnings`、`cargo build` 全绿（测试需 `OPENSSL_CONF=NUL`）。
+- <windows-test-host>：`cargo test --offline --locked`（单元 478 + CLI 12，含 Windows 配置路径集成测试）与 `cargo clippy --all-targets -- -D warnings`、`cargo build` 全绿（测试需 `OPENSSL_CONF=NUL`）。
 - 真机离线验证：仅 `USERPROFILE\.config\eas-cli\config.toml` 时读取 legacy；两者并存时选 `%APPDATA%\eas-cli\config.toml` 且 stderr 提示一次、JSON stdout 干净；仅 canonical 时正常；默认 `%LOCALAPPDATA%\eas-cli\eas.db` 被创建；`login --password-stdin` 空输入给出配置错误且不联网。
-- 原始限制（4090-1win 仅 SSH 网络登录会话时 Windows 返回 1312 `ERROR_NO_SUCH_LOGON_SESSION`，无法写 Credential Manager）已在交互式桌面会话复验通过：`windows_credential_manager_roundtrip_when_enabled` 通过，真实联网 `whoami`/`folders`/`sync`/`list` 与 `login` 会话可用，详见 10d 验收记录。macOS 端到端回归照旧。
+- 原始限制（<windows-test-host> 仅 SSH 网络登录会话时 Windows 返回 1312 `ERROR_NO_SUCH_LOGON_SESSION`，无法写 Credential Manager）已在交互式桌面会话复验通过：`windows_credential_manager_roundtrip_when_enabled` 通过，真实联网 `whoami`/`folders`/`sync`/`list` 与 `login` 会话可用，详见 10d 验收记录。macOS 端到端回归照旧。
 
 ### 10c Windows 原生证书库 S/MIME
 
@@ -364,13 +364,13 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 - [x] 发信：`CryptSignMessage`（SHA-256、opaque attached）；`CryptEncryptMessage`（AES-128-CBC，收件人证书沿用 `cert_cache`/GAL）；私钥不导出、不落临时 pfx/key 文件。
 - [x] 错误/帮助/JSON `backend` 字段平台化（Windows 错误提示证书库而非钥匙串/keychain）；`SmimeResult` 新增可选 `backend`（`openssl_pfx`/`openssl`/`security_cms`/`windows_store`）。
 - [x] 离线单测（证书筛选/消歧/错误映射/优先级，trait mock）；Windows 运行时用临时合成证书验证原生加密/验签/链校验与证书库错误路径并清理（不提交任何证书/私钥）。
-- [x] Windows 交互式会话运行时生成临时测试证书并导入 `CurrentUser\My` 私钥，做 `sign`/`decrypt` 成功路径与真实邮件端到端验收（4090-1win 仅 SSH 网络登录会话时密钥容器创建被拒，见验收记录；已在交互式桌面会话完成并通过）。
+- [x] Windows 交互式会话运行时生成临时测试证书并导入 `CurrentUser\My` 私钥，做 `sign`/`decrypt` 成功路径与真实邮件端到端验收（<windows-test-host> 仅 SSH 网络登录会话时密钥容器创建被拒，见验收记录；已在交互式桌面会话完成并通过）。
 
-**验收**：4090-1win 上导入测试/真实 S/MIME 证书到 `CurrentUser\My` 后：真实加密邮件 `read --json` 解密并验签（`decrypted_and_verified`），`send --sign` / `--encrypt` / `--sign --encrypt` 发给本人后回取并验证；多证书用 `cert_thumbprint` 选中正确身份；无身份/证书过期/签名被篡改时报错与状态正确；macOS `security cms` 与 pfx 路径回归通过。
+**验收**：<windows-test-host> 上导入测试/真实 S/MIME 证书到 `CurrentUser\My` 后：真实加密邮件 `read --json` 解密并验签（`decrypted_and_verified`），`send --sign` / `--encrypt` / `--sign --encrypt` 发给本人后回取并验证；多证书用 `cert_thumbprint` 选中正确身份；无身份/证书过期/签名被篡改时报错与状态正确；macOS `security cms` 与 pfx 路径回归通过。
 
 **验收记录（2026-12-22）**：
 - macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 498 + CLI 11 = 509）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；macOS `security cms` 与 pfx 路径既有测试全部通过。
-- 4090-1win：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 511 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿。
+- <windows-test-host>：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（单元 511 + CLI 12）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked --release` 全绿。
 - Windows 真机运行时验证（`smime_windows::tests::windows_runtime_tests`，测试时由 openssl 生成合成证书/密钥并在临时目录清理）：原生 `CryptEncryptMessage`（AES-128-CBC）输出可被 openssl `cms -decrypt` 还原；`CryptVerifyMessageSignature` / `CryptVerifyDetachedMessageSignature` 验证 attached/detached 签名（Subject/Issuer/email 提取正确、篡改判 `invalid`、无 `ca_file` 标注未校验证书链）；`ca_file` 链校验通过、错误 CA 判 `invalid` 且保留正文与 warning；三级链测试验证仅凭 `ca_file` 根 + CMS 内嵌中间证书验签通过；错误 EKU（serverAuth）被拒、无 EKU 叶证书按 RFC 5280 通过；`ca_file` 仅含中间 CA、自签但非 CA、Subject=Issuer 但非自签（交叉签名）均报「需自签根 CA」；畸形 CMS 解码失败 fail-closed；`CurrentUser\My` 只读打开与无身份/无效指纹/不存在指纹错误映射；畸形 p7m 解密错误与无身份签名配置错误路径；Windows 受保护 DACL/目录 OI/CI 继承与子文件继承经 PowerShell `Get-Acl` 断言。
 - 交互式桌面会话（session 2，PowerShell 由桌面启动）：`windows_credential_manager_roundtrip_when_enabled` 通过；`interactive_store_identity_sign_decrypt_roundtrip_when_enabled` 通过（同邮箱两张合成证书，默认选 NotAfter 最新、`cert_thumbprint` 选另一张；原生签名可被 openssl 验签、openssl 加密可被原生解密、原生加密/解密往返、`ca_file` 链校验、`backend = windows_store`）；`interactive_sign_embeds_intermediate_certificate_when_enabled` 通过（三级链私钥导入后原生签名嵌入中间证书，openssl 仅用根 CA 验签通过）；`interactive_sign_fails_closed_when_intermediate_is_missing` 通过（只导入叶证书时签名报链不完整错误）。测试结束后清理守卫验证 My/CA/Root 中临时证书均不存在、无残留临时目录。
 - 真实联网端到端（同账号本人邮箱自发自收，临时合成证书导入 `CurrentUser\My`，临时 `ca_file` + `cert_thumbprint`，测试后永久删除测试信、恢复 `cert_cache`、删除合成证书并确认 `CERT_AFTER=0`）：`folders`（7 个文件夹）、`sync`、`list` 正常；明文带附件 `send` 回取后 subject/body、附件列表、下载内容一致；`send --sign` 回取 `status=verified`、`backend=windows_store`、签名者邮箱正确、正文/主题一致、无 warning；`send --encrypt` 回取 `status=decrypted`、`backend=windows_store`、正文/主题一致、无 warning；`send --sign --encrypt` 回取 `status=decrypted_and_verified`、`backend=windows_store`、签名者邮箱正确、正文/主题一致、无 warning。
@@ -379,20 +379,20 @@ eas-cli send --to test@example.com ... --encrypt   # 报错并列出缺证书地
 ### 10d Windows CI 与验收环境
 
 任务：
-- [x] 准备 4090-1win 开发环境（Rust MSVC 工具链 + VS Build Tools，git/Strawberry OpenSSL 已有；确认 `cargo build` 可编译 `rusqlite`/`ring`）。
+- [x] 准备 <windows-test-host> 开发环境（Rust MSVC 工具链 + VS Build Tools，git/Strawberry OpenSSL 已有；确认 `cargo build` 可编译 `rusqlite`/`ring`）。
   - 2026-12-22 已准备：VS 2022 Build Tools 已存在；Rust 1.98.1 `x86_64-pc-windows-msvc`（含 rustfmt/clippy）已安装，`rustc` hello world 经 MSVC 链接通过。Windows 主机直连 crates.io/static.rust-lang.org 受限，工具链由 Mac 经 rsproxy 中转；依赖通过本地离线 vendor 目录构建（见验收记录）。
 - [x] CI 增加 `windows-latest`（fmt/clippy/test/build），macOS 保持不变（如暂无 CI 则补最小 workflow）。
-- [x] 4090-1win 真机验收记录写入 PLAN/CHANGELOG；文档更新 README（平台说明、Windows 安装/证书导入/配置路径）、DESIGN、AGENTS 项目描述。
+- [x] <windows-test-host> 真机验收记录写入 PLAN/CHANGELOG；文档更新 README（平台说明、Windows 安装/证书导入/配置路径）、DESIGN、AGENTS 项目描述。
 
-**验收**：Windows CI workflow 已配置（远端待首次 push 后确认全绿）；4090-1win 上本地等价命令与完整验收结果已记录；macOS 既有测试全绿；无凭据/证书/私钥进入仓库。
+**验收**：Windows CI workflow 已配置（远端待首次 push 后确认全绿）；<windows-test-host> 上本地等价命令与完整验收结果已记录；macOS 既有测试全绿；无凭据/证书/私钥进入仓库。
 
 **验收记录（2026-12-22）**：
-- CI：新增 `.github/workflows/ci.yml`，矩阵 `macos-latest` + `windows-latest`，步骤为 `cargo fmt --all -- --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`、`cargo build --locked --release`；Windows 设置 `OPENSSL_CONF=NUL` 与 `EAS_TEST_WINDOWS_CERT_STORE=1`。交互式桌面测试（`EAS_TEST_WINDOWS_CREDENTIALS=1` / `EAS_TEST_WINDOWS_INTERACTIVE=1`）不在 CI 启用，按人工验收执行。仓库按约定不执行 `git push`，workflow 尚未在 GitHub 远端实际运行（远端 CI 结果待首次 push 后确认）；上述等价命令已在本机 macOS 与 4090-1win 本地全绿。
-- 4090-1win（Windows 11 Pro，SSH 直连）：Rust 1.98.1 `x86_64-pc-windows-msvc`（rustfmt/clippy 齐备）+ VS 2022 Build Tools + Strawberry OpenSSL 3.6.1；用户级 `.cargo/config.toml` 指向项目旁本地离线 vendor 目录（不入库）。
-- 4090-1win 命令与实际结果：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（交互式桌面会话以 `EAS_TEST_WINDOWS_INTERACTIVE=1 EAS_TEST_WINDOWS_CREDENTIALS=1 --test-threads=1` 运行）→ 单元 511 passed + CLI 集成 12 passed；`cargo clippy --offline --locked --all-targets -- -D warnings` → 0 警告；`cargo build --offline --locked --release` → 成功；`target\release\eas-cli.exe --version` → `eas-cli 0.1.1`，`version --json` 正常，`send --help` 输出 Windows 证书库与 `cert_thumbprint` 说明。
+- CI：新增 `.github/workflows/ci.yml`，矩阵 `macos-latest` + `windows-latest`，步骤为 `cargo fmt --all -- --check`、`cargo clippy --all-targets --locked -- -D warnings`、`cargo test --locked`、`cargo build --locked --release`；Windows 设置 `OPENSSL_CONF=NUL` 与 `EAS_TEST_WINDOWS_CERT_STORE=1`。交互式桌面测试（`EAS_TEST_WINDOWS_CREDENTIALS=1` / `EAS_TEST_WINDOWS_INTERACTIVE=1`）不在 CI 启用，按人工验收执行。仓库按约定不执行 `git push`，workflow 尚未在 GitHub 远端实际运行（远端 CI 结果待首次 push 后确认）；上述等价命令已在本机 macOS 与 <windows-test-host> 本地全绿。
+- <windows-test-host>（Windows 11 Pro，SSH 直连）：Rust 1.98.1 `x86_64-pc-windows-msvc`（rustfmt/clippy 齐备）+ VS 2022 Build Tools + Strawberry OpenSSL 3.6.1；用户级 `.cargo/config.toml` 指向项目旁本地离线 vendor 目录（不入库）。
+- <windows-test-host> 命令与实际结果：`OPENSSL_CONF=NUL EAS_TEST_WINDOWS_CERT_STORE=1 cargo test --offline --locked`（交互式桌面会话以 `EAS_TEST_WINDOWS_INTERACTIVE=1 EAS_TEST_WINDOWS_CREDENTIALS=1 --test-threads=1` 运行）→ 单元 511 passed + CLI 集成 12 passed；`cargo clippy --offline --locked --all-targets -- -D warnings` → 0 警告；`cargo build --offline --locked --release` → 成功；`target\release\eas-cli.exe --version` → `eas-cli 0.1.1`，`version --json` 正常，`send --help` 输出 Windows 证书库与 `cert_thumbprint` 说明。
 - macOS：`cargo fmt --all -- --check`、`cargo test --offline --locked`（单元 498 + CLI 11 = 509）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
 - 交互式桌面会话复验（2026-12-22）：Credential Manager 往返测试、原生证书库签名/解密运行时测试、签名嵌入中间证书测试、缺中间证书 fail-closed 测试、交互 `login`、真实联网 `folders`/`sync`/`list`/明文带附件 `send`→回取/下载/删除，以及 `sign`/`encrypt`/`signencrypt` 三种 S/MIME 自发自收全链路全部通过（明细见 10b/10c 验收记录）；临时合成证书/测试信已清理，清理守卫验证 My/CA/Root 无残留测试证书。
-- Codex 代码审查及整改（2026-12-22，三轮及复审补漏）：第一轮修复 opaque signedData 被外部 body 跳过、Windows 链校验缺 emailProtection/内嵌中间证书/AIA 联网、签名未嵌入中间证书、多签名者未拒绝、错误码混淆等问题；第二轮进一步修复创建时原子应用受保护 DACL 与目录继承、签名链失败/链状态检查 fail-closed、ca_file 自签根 CA 判定、无 EKU 边界与文档一致、CMS 解码失败 fail-closed、opaque 空/仅附件正文不回退缓存正文/HTML、BER 不定长 opaque 识别、错误码补充、测试 RAII 清理/清理校验、显式 `-o` 祖先 junction 检查、`--pfx-pass-stdin` 全模式校验与 Ctrl handler 顺序；第三轮继续修复加密邮件内层载荷权威正文传播（含内层 opaque signedData 空/仅附件不回退）、相对显式 `-o` 基于当前目录展开并检查当前目录及祖先、reparse point 拒绝收紧到既有文件 ACL 更新、BER 深度跨层累计与负向断言、私钥容器清理校验与 PowerShell 严格模式、ACL 测试 RAII、终端清理顺序与 EKU 文案。第四轮复审发现清理守卫首次成功时提前返回导致私钥容器校验未执行，已修复并复跑 SSH 交互测试与全量 Windows/非交互检查；第五轮复审结论为无 blocker/should-fix/nit。修复后 macOS（498+11）与 4090-1win 非交互/SSH（511+12）检查通过；两项需写 `CurrentUser\Root` 的交互桌面测试在 SSH 会话受环境限制（`certutil -addstore Root` 返回 `ERROR_NOT_SUPPORTED`），已改在交互式桌面会话（session 2）复验通过：全量 511+12 通过、`EXIT_CODE=0`，My/CA/Root 无残留测试证书、无残留临时目录。
+- Codex 代码审查及整改（2026-12-22，三轮及复审补漏）：第一轮修复 opaque signedData 被外部 body 跳过、Windows 链校验缺 emailProtection/内嵌中间证书/AIA 联网、签名未嵌入中间证书、多签名者未拒绝、错误码混淆等问题；第二轮进一步修复创建时原子应用受保护 DACL 与目录继承、签名链失败/链状态检查 fail-closed、ca_file 自签根 CA 判定、无 EKU 边界与文档一致、CMS 解码失败 fail-closed、opaque 空/仅附件正文不回退缓存正文/HTML、BER 不定长 opaque 识别、错误码补充、测试 RAII 清理/清理校验、显式 `-o` 祖先 junction 检查、`--pfx-pass-stdin` 全模式校验与 Ctrl handler 顺序；第三轮继续修复加密邮件内层载荷权威正文传播（含内层 opaque signedData 空/仅附件不回退）、相对显式 `-o` 基于当前目录展开并检查当前目录及祖先、reparse point 拒绝收紧到既有文件 ACL 更新、BER 深度跨层累计与负向断言、私钥容器清理校验与 PowerShell 严格模式、ACL 测试 RAII、终端清理顺序与 EKU 文案。第四轮复审发现清理守卫首次成功时提前返回导致私钥容器校验未执行，已修复并复跑 SSH 交互测试与全量 Windows/非交互检查；第五轮复审结论为无 blocker/should-fix/nit。修复后 macOS（498+11）与 <windows-test-host> 非交互/SSH（511+12）检查通过；两项需写 `CurrentUser\Root` 的交互桌面测试在 SSH 会话受环境限制（`certutil -addstore Root` 返回 `ERROR_NOT_SUPPORTED`），已改在交互式桌面会话（session 2）复验通过：全量 511+12 通过、`EXIT_CODE=0`，My/CA/Root 无残留测试证书、无残留临时目录。
 - 仓库卫生：无凭据、证书、私钥、真实邮件内容或本机个人路径入库；Windows 真机运行时测试的合成临时证书在测试中生成并清理（不提交）。
 - 未完成项：Windows CI 首次远端运行需在有远端权限时触发（本仓库按约定不执行 `git push`）。
 
@@ -457,7 +457,7 @@ eas-cli draft delete <TARGET>
 ## P12 · 读信展示双模式（human / `--agent`）+ `--open` 可视化预览
 
 设计依据：[DESIGN.md](DESIGN.md) §6.1（read 双模式与 `--open`）、§6.1.6（S/MIME 内层 MIME）、§8.1、§3.1/§3.2（模块与依赖）、§2（正文承载格式抽样）。
-状态：**设计已写入并按首轮 Codex 审查修订（2026-12-23）；待开始**。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
+状态：**设计已写入并按前两轮 Codex 审查修订（2026-12-23）；待开始**。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
 
 实现前置（协调者，联网）：
 - [ ] P12 基于 P11b 集成后的 main（或先冻结冲突文件后 rebase）；P12 不新增 SQLite schema（沿用 P11b 后的 schema v3），`cli.rs`/`main.rs`/`service/read.rs` 与 P11b 串行合并；12a 内层 MIME 接口先冻结。
@@ -467,17 +467,23 @@ eas-cli draft delete <TARGET>
 
 任务：
 - [ ] 解密（enveloped-data）与验签（signed-data / signed inner）成功后返回 `InnerMime { html, text, inline_parts, attachments, warnings }` 与 `InnerPart { content_id, filename, mime, size, data }`；part 字节仅在命令生命周期内持有（内存或 0700/0600 临时文件，Windows 受保护 DACL）并结束清理；不把解密明文写回 DB/日志。
-- [ ] MIME 树选择规则：`multipart/mixed` 取正文容器+收集附件；`multipart/related` root 为正文、其余带 Content-ID 为内嵌图；`multipart/alternative` 旧 `body_text` 保持纯文本优先，`InnerMime.html` 取 HTML、`text` 取纯文本；signed/opaque signedData 按权威内层；只有纯文本时 `html=None` 并标注；CID 去尖括号/空白后精确匹配，未命中做一次 ASCII 大小写不敏感匹配；不回退外层缓存正文/HTML。
-- [ ] 旧 `smime` JSON 与 `read --html` 加密行为保持兼容；内层附件在 `--agent` 以 `source:"smime_inner"`+`index` 暴露、在 `--open` 写入预览目录安全文件名并链接；`download` 不扩展内层附件寻址（文档说明通过预览目录获取）。
-- [ ] 离线测试：加密 HTML+CID 图片+普通附件、纯文本加密、signed inner、验签失败但正文可读、CID 大小写/未命中、旧 JSON/HTML 回归。
+- [ ] MIME 树递归算法（复用 `MAX_MIME_DEPTH=16`，新增 `MAX_MIME_PARTS=1000`、`MAX_MIME_TOTAL_BYTES=64 MiB`，超限停止收集保留已有结果并 warning）：
+  - 叶子：`text/html`→`html`（首个非空）、`text/plain`→`text`（首个非空）、`image/*` 或带 `Content-ID`/`Content-Disposition: inline`→`inline_parts`、其余→`attachments`；`filename` 可空。
+  - `multipart/alternative`：递归全部子 part，`html`/`text` 各取首个非空；`inline_parts`/`attachments` 合并并按 `(content_id,size,filename)` 去重；旧 `body_text` 仍 plain 优先。
+  - `multipart/related`：`start` 参数指定 Content-ID 优先（大小写不敏感、去尖括号）否则第一个子 part 为正文；其余带 Content-ID → `inline_parts`，无 Content-ID → `attachments`。
+  - `multipart/mixed`：首个能产生正文的子 part 为正文容器递归；其余按叶子归类；第二份 HTML/文本按附件并 warning。
+  - `multipart/signed`、opaque signedData（解出 eContent 后）、enveloped-data（解密后）递归视为权威内层；`alternative(plain, related(html, cid))` 嵌套树由上述规则覆盖。
+  - 只有纯文本时 `html=None` 并标注；只有 HTML 时 `text=None`；CID 去尖括号/空白后精确匹配，未命中做一次 ASCII 大小写不敏感匹配；不回退外层缓存正文/HTML。
+- [ ] 旧 `smime` JSON 与 `read --html` 加密行为保持兼容；内层附件在 `--agent` 以统一附件对象字段（`id:null`、`source:"smime_inner"`、`index` 0-based）暴露、在 `--open` 写入预览目录安全文件名（白名单扩展名否则 `.bin`，仅白名单类型头栏可点击）；`download` 不扩展内层附件寻址（文档说明通过预览目录获取）。
+- [ ] 离线测试：加密 HTML+CID 图片+普通附件、纯文本加密、signed inner、验签失败但正文可读、`alternative(plain, related(html, cid))` 嵌套、related 无 CID 附件、mixed 多正文、part/字节上限、CID 大小写/未命中、旧 JSON/HTML 回归。
 
 ### 12b HTML 文档 AST 与表格/文本规则（`html_doc.rs`，纯函数）
 
 任务：
 - [ ] 用 HTML5 DOM 解析器（非正则）实现内部 `DocAst`/`DocBlock`（不叫 `eas-doc-v1`，对外序列化仅在 `render/agent.rs` 为 `eas-blocks-v1`）：段落、列表、链接、强调/颜色摘要、内嵌图片（`cid:`/`content_id`/alt/文件名）、表格、`code`、引用标记 `quoted`；剥离 `<style>`/class/`<script>`/注释/隐藏 preheader；不解析外部/内嵌样式表。
-- [ ] 表格：`<tr>/<td>/<th>` 建网格；`rowspan`/`colspan` 展开重复填充并在 table block 附 `spans` 源单元格 `{row,col,rowspan,colspan}`；上限 `MAX_TABLE_ROWS=2000`/`MAX_TABLE_COLS=200`/`MAX_TABLE_CELLS=100_000`/`MAX_SPAN=200`，非法/0 span 按 1，超限整表降级顺序文本块+warning；嵌套表扁平化进外层单元格文本，过深/超限降级；表头判定优先级 `<thead>` → 首行全 `<th>` → 首行全部 `<b>/<strong>` 或行内 bold 或统一行内背景色；仅 class/`<style>` 表头样式不参与（预期 `headers=[]`，首行保留 `rows`）。
+- [ ] 表格：`<tr>/<td>/<th>` 建网格；`rowspan`/`colspan` 展开重复填充并在 table block 附 `spans` 源单元格 `{row,col,rowspan,colspan}`（`row`/`col` 0-based，相对剔除表头后的 `rows` 数据网格；仅数据行内 `rowspan>1||colspan>1` 源单元格；表头合并展开进 `headers` 不列 spans；越界截断、非法/0 按 1、>MAX_SPAN 截断并 warning）；上限 `MAX_TABLE_ROWS=2000`/`MAX_TABLE_COLS=200`/`MAX_TABLE_CELLS=100_000`（按展开后网格）/`MAX_SPAN=200`，超限整表降级顺序文本块+warning；嵌套表扁平化进外层单元格文本，`MAX_TABLE_NEST_DEPTH=3`，超深/嵌套表超限按纯文本摊平进父单元格+warning；表头判定优先级 `<thead>` → 首行全 `<th>` → 首行全部 `<b>/<strong>` 或行内 bold 或统一行内背景色，多行 `<thead>` 展开后按列去重非空文本以 `" / "` 连接为单行 `headers`；仅 class/`<style>` 表头样式不参与（预期 `headers=[]`，首行保留 `rows`）。
 - [ ] 引用历史识别（`-----原始邮件-----`、`blockquote`、常见客户端引用容器）+ `quoted: true`；解析失败/空 HTML 回退 `html_text::html_to_text`；纯文本生成段落/`code`；共享文本净化清理 C0/C1（保留 `\n`/`\t`）。
-- [ ] 单测：CJK、合并单元格、大跨度超限、空单元格、嵌套表、class 样式表头、实体/畸形 HTML、引用识别、控制字符。
+- [ ] 单测：CJK、合并单元格（含 spans 0-based 坐标）、大跨度超限、空单元格、嵌套表（含深度超限）、多行 `<thead>`、class 样式表头、实体/畸形 HTML、引用识别、控制字符。
 
 ### 12c 读信 Fetch 策略、CLI 模式与兼容矩阵（`service/read.rs`、`cli.rs`、`main.rs`）
 
@@ -499,21 +505,21 @@ eas-cli draft delete <TARGET>
 
 任务：
 - [ ] `read --agent` 输出 UTF-8 JSON（§6.1.4 schema v1：`schema_version/id/folder/server_id/subject/from/to/cc/date/body{format:"eas-blocks-v1",blocks}/links/attachments/inline_images/smime/warnings/truncated`）；确定排序、无 ANSI/原始 HTML/CSS；错误写 stderr、stdout 不输出半截 JSON。
-- [ ] 字段兜底：地址解析失败 `name=null,address=raw`、缺失 `from={"name":null,"address":null}`/数组空；`date` 由 `received_at` 规范化为 RFC3339 UTC 或 null；`smime` 独立投影 `{kind,status,backend,signer:{subject,issuer,email}|null,error,warning}`；附件 `source:"message"|"smime_inner"`、内层 `id:null,index`；blocks 含 `spans`、内嵌图不内联 base64、引用 `quoted`；截断/降级/缺 HTML/内嵌图失败/验签失败写 `warnings`。
+- [ ] 字段兜底：地址解析失败 `name=null,address=raw`、缺失 `from={"name":null,"address":null}`/数组空；`date` 由 `received_at` 规范化为 RFC3339 UTC 或 null；`smime` 独立投影 `{kind,status,backend,signer:{subject,issuer,email}|null,error,warning}`；附件与 `inline_images` 统一对象 `{id,name,size,inline,content_id,source,index}`（message: `id` 本地 id、`index:null`；smime_inner: `id:null`、`index` 0-based；`inline_images` 仅正文引用项按出现顺序去重）；`schema_version=1` 兼容规则（破坏性变更升版并升级 `body.format`，可选字段/新 block type 可 additive，消费者忽略未知字段/跳过未知 block type）；blocks 含 `spans`、内嵌图不内联 base64、引用 `quoted`；截断/降级/缺 HTML/内嵌图失败/验签失败写 `warnings`。
 - [ ] `--agent` 单独即 JSON；与 `--json`/`--html`/`--open` 互斥（退出 2）；保留 `--json`/`--html --json`/`--html` 旧行为不变。
-- [ ] 单测：schema 快照、地址/时间兜底、S/MIME 投影、表格、引用、截断/warnings、模式互斥、旧 JSON 回归。
+- [ ] 单测：schema 快照（含附件/内嵌图完整字段与未知字段/block 兼容）、地址/时间兜底、S/MIME 投影、表格、引用、截断/warnings、模式互斥、旧 JSON 回归。
 
 ### 12f `--open` 本地可视化预览（`render/preview.rs`）
 
 任务：
-- [ ] 生成完整本地 HTML 页面：头信息栏（主题/From/To/Cc/时间/S/MIME 状态/附件列表与大小/warnings，全部 HTML 转义）+ 正文区（**净化后的原 HTML DOM**，非 AST；纯文本严格转义 `<pre>`）；正文放 `<iframe sandbox>`（禁 `allow-scripts`/`allow-same-origin`）隔离。
-- [ ] DOM allowlist 净化：允许安全结构/排版/表格/链接/图片/style 标签；剥离 `script/iframe/frame/object/embed/form/base/meta/link/svg/math/template/noscript` 等；属性白名单，剥 `on*`/`srcdoc`/`srcset`/`formaction`/`ping`/`background` 及 `javascript:`/`vbscript:`/`data:text/html`；`a href` 仅 http/https/mailto + `rel`；`img src` 仅本地改写文件或光栅 `data:image/(png|jpeg|gif|webp)`，禁任意 `file:`；CSS 声明 allowlist 解析（安全属性；拒绝 `@import`/`url()`/`image-set()`/`expression()`/`behavior`，规范化转义/注释，无法解析丢弃）。
-- [ ] CSP：外壳与 iframe 均 `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src 'none'`；默认远程图片写 `data-eas-remote-src` 占位不加载并在头栏提示数量；`--allow-remote` 仅放行 HTTPS 远程图片（CSP `img-src data: https:`；仍禁脚本/外部 CSS/字体/file:）。
-- [ ] 内嵌图片：取正文引用 `cid:`（本地 `local_path` 优先，否则幂等 Fetch），改写为光栅 `data:image/(png|jpeg|gif|webp);base64,...` URI（不写 `file:` 路径；不改变 CSP `img-src data:`）；失败占位+warning；普通附件只列清单并提示 `eas-cli download --id <message_id> <attach-id>`（已有缓存给本地链接）；S/MIME 内层附件写入安全文件名 `attachment-<n>.<ext>` 并链接。
-- [ ] 预览文件：`<数据目录>/preview/<account_hash>/<message_id>-<server_id_hash>/`，含 `.eas-cli-preview.json` marker（version/account_hash/folder_id/message_id/server_id/created_at）；Unix 0700/0600、Windows `secure_fs` 受保护 DACL、拒绝 symlink/junction/reparse；同封先在同级临时目录构建后原子替换、并发用锁隔离；`PREVIEW_RETENTION_DAYS=7`，`--open` 启动仅清理带有效 marker 且超期的本工具目录；不写解密明文/预览内容入 SQLite。
+- [ ] 生成完整本地 HTML 页面：`index.html` 人工头信息栏（主题/From/To/Cc/时间/S/MIME 状态/附件列表与大小/warnings，全部 HTML 转义；受信任外壳，本地链接仅由 CLI 按 DB 消息/附件 id 解析）+ `body.html` 正文区（**净化后的原 HTML DOM**，非 AST；纯文本严格转义 `<pre>`）；外壳用 `<iframe id="mail-body" sandbox="" src="body.html">` 隔离（不启用任何 allow-*：无脚本/同源/弹窗/顶层导航）。
+- [ ] DOM allowlist 净化：允许安全结构/排版/表格/链接/图片/style 标签；剥离 `script/iframe/frame/object/embed/form/base/meta/link/svg/math/template/noscript` 等；属性白名单，剥 `on*`/`srcdoc`/`srcset`/`formaction`/`ping`/`background` 及 `javascript:`/`vbscript:`/`data:text/html`；`a href` 仅 http/https/mailto + `rel`；`img src` 仅光栅 `data:image/(png|jpeg|gif|webp)`，禁止任意 `file:`（正文不出现本地文件链接）；CSS 声明 allowlist 解析（安全属性；拒绝 `@import`/`url()`/`image-set()`/`expression()`/`behavior`，规范化转义/注释，无法解析丢弃）。
+- [ ] CSP（外壳与正文分离）：`index.html` 为 `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src file:`（仅允许加载同目录 `body.html`）；`body.html` 自带 CSP 为 `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src 'none'`（禁止嵌套 frame）；默认远程图片写 `data-eas-remote-src` 占位不加载并在头栏提示数量；`--allow-remote` 仅把 `body.html` 的 `img-src` 改为 `data: https:`（仍禁脚本/外部 CSS/字体/file:）。
+- [ ] 内嵌图片：取正文引用 `cid:`（本地 `local_path` 优先，否则幂等 Fetch），仅光栅类型（png/jpeg/gif/webp，校验魔数）改写为 `data:image/...;base64,...`（不写 `file:`，不改变 CSP `img-src data:`）；SVG/其它类型占位+warning；失败占位+warning。普通附件只列清单并提示 `eas-cli download --id <message_id> <attach-id>`，仅本地已缓存且扩展名在 `PREVIEW_OPENABLE_EXTS={pdf,txt,png,jpg,jpeg,gif,webp}` 时头栏给本地打开链接（路径由 DB 解析）；S/MIME 内层附件写入安全文件名 `attachment-<n>.<ext>`（白名单外 `.bin`），仅白名单类型头栏可点击，其余只显示文件名/大小/预览目录位置。
+- [ ] 预览文件与生命周期：根 `<数据目录>/preview/<account_hash>/`；最终 `<message_id>-<server_id_hash>/`；临时 `.tmp-<key>-<pid>-<nonce>/`；备份 `.old-<key>-<nonce>/`；锁 `.lock-<key>.json`（内容 `{version,tool:"eas-cli-preview",pid,created_at}`）；最终目录含 `.eas-cli-preview.json` marker（version/tool/account_hash/folder_id/message_id/server_id/server_id_hash/created_at）、`index.html`、`body.html`、内层附件安全文件（marker 最后写入并校验匹配目录名）。Unix 0700/0600、Windows `secure_fs` 受保护 DACL、拒绝 symlink/junction/reparse。替换协议：最终目录存在则先 rename 为 `.old-*` → rename 临时目录为最终 → 删 `.old-*`；第二步失败还原 `.old-*` 并删临时目录。锁 `create_new`；陈旧条件 `created_at > PREVIEW_LOCK_STALE_SECS=600` 或同机 PID 不存在，删除后重试一次；否则 100ms 轮询最多 `PREVIEW_LOCK_TIMEOUT_SECS=30` 后 exit 1；启动清理跳过活动锁 key，删陈旧锁及匹配 `.tmp-*`、无锁孤立 `.tmp-*`，恢复缺失最终目录的 `.old-*` 否则删除；`PREVIEW_RETENTION_DAYS=7` 仅清理 marker 校验通过且超期的最终目录；不写解密明文/预览内容入 SQLite。
 - [ ] 浏览器启动：macOS `open`；Windows `ShellExecuteW`（`Win32_UI_Shell`）；Linux 尝试 `xdg-open`（best-effort，不在 P12 验收范围）；失败输出 `preview: <绝对路径>` + warning exit 0，成功输出 `opened: <绝对路径>`；`--open --print-path` 不启动浏览器、stdout 仅输出一行绝对路径；launcher 可注入以便离线测试。
 - [ ] 退出码/降级：无 HTML 纯文本生成 `<pre>`；S/MIME 解密/验签失败沿用 read 行为（错误/warning，exit 0）；单图失败占位+warning 不阻断；正文 Fetch/认证/网络失败用既有非零码；`--open` 与 `--agent`/`--html`/`--json` 互斥，`--allow-remote`/`--print-path` 仅配 `--open`。
-- [ ] 测试：XSS/`<base>`/`<meta refresh>`/svg/math/CSS URL/file: 路径/远程拦截、`--allow-remote` HTTPS、头栏转义、marker/清理/临时目录原子替换/symlink-junction、纯文本、内层 HTML/CID/附件、模式互斥、launcher/print-path。
+- [ ] 测试：XSS/`<base>`/`<meta refresh>`/svg/math/CSS URL/file: 路径/远程拦截、`--allow-remote` HTTPS、头栏转义与附件链接白名单（含内层主动内容扩展名）、外壳/正文 CSP 静态断言（body 显示、嵌套 iframe/脚本被阻止）、marker/清理/孤立 `.tmp`/陈旧锁/`.old` 回滚/替换失败/symlink-junction、纯文本、内层 HTML/CID/附件、模式互斥、launcher/print-path。
 
 ### 12g 文档与验收
 
@@ -522,7 +528,7 @@ eas-cli draft delete <TARGET>
 - 真实环境验收（主控，联网，抽样）：普通 HTML 邮件（含表格/内嵌图）、纯 HTML-only、纯文本通知、S/MIME 加密（含 HTML/内嵌图/普通附件）与签名邮件各至少 1 封，核对：
   - 默认 `read` 终端富文本可读、CJK 表格对齐、内嵌图占位、S/MIME 状态/退出码正确；非空 `body_text` 但缺 HTML 的邮件能触发 Fetch；
   - `read --agent` JSON 可解析、表格 `headers/rows/spans` 与 Webmail 一致、无原始 HTML/CSS 噪声、字段兜底/`warnings`/`smime` 投影正确；
-  - `read --open` 浏览器页面显示头信息栏/附件/内嵌图片/正文排版，默认阻止远程资源并提示，`--allow-remote` 仅 HTTPS 图片生效，`--print-path` 输出稳定路径，预览目录清理/diff 无残留；
+  - `read --open` 在 macOS Safari/Chrome 与 Windows Edge 浏览器页面显示头信息栏/附件/内嵌图片/正文排版，正文 iframe 正常显示且嵌套 iframe/脚本被阻止；默认阻止远程资源并提示，`--allow-remote` 仅 HTTPS 图片生效，`--print-path` 输出稳定路径，预览目录清理/diff 无残留；
   - `read --html`、`read --json`、`read --html --json` 旧行为不回归；
   - 清理预览目录/临时附件，确认无真实邮件内容/凭据入库；
   - Windows 真机（交互式桌面会话）核验 `--open` `ShellExecuteW` 启动、预览目录 ACL/marker 清理、`--open --print-path`；Linux 仅 best-effort 不作验收门槛。
