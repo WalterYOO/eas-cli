@@ -13,13 +13,17 @@ path = "src/main.rs"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+cssparser = "0.38.0"
 dirs = "5"
 mail-builder = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
+scraper = "0.29.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+terminal_size = "0.4.4"
 thiserror = "2"
 toml = "0.8"
+unicode-width = "0.2.3"
 ureq = "2"
 # 凭据存取：macOS 调用 `security` CLI，Windows 调用 Credential Manager / CryptoAPI（见 src/keychain.rs、src/smime_windows.rs）。
 
@@ -37,6 +41,7 @@ windows-sys = { version = "0.52", features = [
     "Win32_Security_Cryptography",
     "Win32_Security_Cryptography_Certificates",
     "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
 ] }
 
 [profile.release]
