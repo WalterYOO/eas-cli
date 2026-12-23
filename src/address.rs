@@ -31,7 +31,7 @@ pub fn parse_address_list(input: &str) -> ParsedAddressList {
 }
 
 /// 把一行输入按顶层逗号拆成多个地址项（引号内与尖括号内的逗号不拆）。
-fn split_address_items(input: &str) -> Vec<String> {
+pub(crate) fn split_address_items(input: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;

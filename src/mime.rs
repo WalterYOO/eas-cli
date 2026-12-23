@@ -732,10 +732,21 @@ pub fn parse_threading_headers(raw: &str) -> Result<ThreadingHeaders> {
         None
     } else {
         let joined = from_values.join(", ");
-        crate::address::parse_address_list(&joined)
-            .addresses
+        let first = crate::address::split_address_items(&joined)
             .into_iter()
             .next()
+            .unwrap_or_default();
+        let first = first.trim();
+        if first.is_empty() {
+            None
+        } else {
+            let parsed = crate::address::parse_address_list(first);
+            if parsed.invalid.is_empty() && parsed.addresses.len() == 1 {
+                parsed.addresses.into_iter().next()
+            } else {
+                None
+            }
+        }
     };
 
     Ok(ThreadingHeaders {
@@ -1875,12 +1886,28 @@ mod tests {
             let parsed = parse_threading_headers(&raw).expect("parse reply-to");
             assert_eq!(parsed.reply_to_addr, None, "value={value}");
         }
-        // From 取第一个合法地址（后续非法项忽略）。
+        // From 取第一个顶层 mailbox（首项合法、后续非法仍取首项）。
         let parsed = parse_threading_headers(
             "Message-ID: <m@example.com>\r\nFrom: Bob <bob@example.com>, bad@\r\n\r\nbody",
         )
         .unwrap();
         assert_eq!(parsed.from_addr.as_deref(), Some("bob@example.com"));
+        // 引号内逗号不拆项。
+        let parsed = parse_threading_headers(
+            "Message-ID: <m@example.com>\r\nFrom: \"Doe, John\" <john@example.com>, bob@example.com\r\n\r\nbody",
+        )
+        .unwrap();
+        assert_eq!(parsed.from_addr.as_deref(), Some("john@example.com"));
+        // 首项非法或缺失 → None，即使后续项合法。
+        for value in [
+            "bad@, bob@example.com",
+            ", bob@example.com",
+            " , bob@example.com",
+        ] {
+            let raw = format!("Message-ID: <m@example.com>\r\nFrom: {value}\r\n\r\nbody");
+            let parsed = parse_threading_headers(&raw).expect("parse from");
+            assert_eq!(parsed.from_addr, None, "value={value}");
+        }
     }
 
     #[test]

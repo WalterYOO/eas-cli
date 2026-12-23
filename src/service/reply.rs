@@ -259,10 +259,9 @@ pub fn derive_recipients(
 ) -> Result<ReplyRecipients> {
     let self_lower = normalize_self_address(self_email);
     let mut warnings = Vec::new();
-    let primary = ctx
-        .reply_to_addr
-        .as_deref()
-        .or(ctx.resolved_from.as_deref());
+    let reply_to = extract_single_address(ctx.reply_to_addr.as_deref());
+    let from = extract_single_address(ctx.resolved_from.as_deref());
+    let primary = reply_to.as_deref().or(from.as_deref());
 
     let (auto_to, auto_cc) = if all {
         let mut to: Vec<String> = Vec::new();
@@ -676,7 +675,7 @@ fn fetch_body_type(
             )))
         }
     };
-    let response = transport.post("ItemOperations", &request, true)?;
+    let response = transport.post_without_response_snippet("ItemOperations", &request, true)?;
     parse_strict_body_response(&response, body_type)
 }
 
@@ -1627,6 +1626,51 @@ mod tests {
     }
 
     #[test]
+    fn recipient_derivation_revalidates_reply_to_and_from() {
+        // 非法/多地址 Reply-To 回退到合法 From（单回复与 Reply-All 均如此）。
+        for reply_to in [
+            "bad@",
+            "a@example.com, b@example.com",
+            "bad@, a@example.com",
+        ] {
+            let ctx = recipients_context(
+                Some(reply_to),
+                Some("From <From@Example.com>"),
+                &["orig@example.com"],
+                &[],
+            );
+            let out =
+                derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+            assert_eq!(out.to, vec!["From@Example.com".to_string()], "{reply_to}");
+            let out =
+                derive_recipients(&ctx, "alice@example.com", true, None, None, false).unwrap();
+            assert_eq!(
+                out.to,
+                vec![
+                    "From@Example.com".to_string(),
+                    "orig@example.com".to_string()
+                ],
+                "{reply_to}"
+            );
+        }
+
+        // 合法但带显示名的 Reply-To 归一为裸地址并优先于 From。
+        let ctx = recipients_context(
+            Some(" Reply <Reply@Example.com> "),
+            Some("From@Example.com"),
+            &["orig@example.com"],
+            &[],
+        );
+        let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+        assert_eq!(out.to, vec!["Reply@Example.com".to_string()]);
+
+        // Reply-To 与 From 均无效时回退原 To。
+        let ctx = recipients_context(Some("bad@"), Some("also bad@"), &["orig@example.com"], &[]);
+        let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+        assert_eq!(out.to, vec!["orig@example.com".to_string()]);
+    }
+
+    #[test]
     fn single_reply_cc_exception_and_invalid_auto_items_warn() {
         // 进入 To 回退分支且回退后 To 仍空 → Cc 用原 Cc（排除自身、去重）。
         let ctx = recipients_context(
@@ -1870,6 +1914,50 @@ mod tests {
         assert!(ctx.warnings.is_empty());
         assert_eq!(ctx.resolved_from.as_deref(), Some("alice@example.com"));
         assert_eq!(ctx.reply_to_addr.as_deref(), Some("Reply@Example.com"));
+    }
+
+    #[test]
+    fn recipient_derivation_falls_back_to_from_for_corrupt_cached_reply_to() {
+        let (_db, store, account_id, folder) = setup("derive_bad_reply_to");
+        let id = insert_message(
+            &store,
+            folder.id,
+            "1:orig",
+            Some("Hello"),
+            Some("Sender <Sender@Example.com>"),
+            &["alice@example.com"],
+            &[],
+            Some("body"),
+            BODY_STATE_FULL,
+            Some("2026-12-20T10:00:00Z"),
+            None,
+        );
+        cache_threading(
+            &store,
+            account_id,
+            id,
+            "<orig@example.com>",
+            None,
+            None,
+            Some("bad@, Reply@Example.com"),
+        );
+        let message = store.get_message(id).unwrap().unwrap();
+        let transport = MockTransport::new();
+        for dry_run in [true, false] {
+            let ctx = build_context(&store, &transport, account_id, &message, dry_run).unwrap();
+            assert_eq!(
+                ctx.reply_to_addr.as_deref(),
+                Some("bad@, Reply@Example.com"),
+                "dry_run={dry_run}"
+            );
+            assert_eq!(ctx.resolved_from.as_deref(), Some("Sender@Example.com"));
+            let out =
+                derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+            assert_eq!(out.to, vec!["Sender@Example.com".to_string()]);
+            assert!(out.cc.is_empty(), "dry_run={dry_run}");
+        }
+        assert!(transport.post_calls().is_empty());
+        assert!(transport.limited_calls().is_empty());
     }
 
     #[test]
@@ -2714,6 +2802,83 @@ mod tests {
         assert_eq!(out.warnings.len(), 1);
         assert!(out.warnings[0].contains("unavailable"), "{out:?}");
         assert_eq!(transport.post_calls().len(), 2);
+    }
+
+    #[test]
+    fn quote_body_strict_fetch_over_http_never_leaks_body_or_redirect_location() {
+        use crate::eas::transport::test_support::{MockResponse, MockServer};
+        use crate::eas::transport::{Scheme, Transport, TransportConfig};
+        use std::time::Duration;
+
+        let (_db, store, account_id, folder) = setup("quote_http_leak");
+        let id = insert_message(
+            &store,
+            folder.id,
+            "1:orig",
+            Some("S"),
+            Some("alice@example.com"),
+            &["bob@example.com"],
+            &[],
+            None,
+            BODY_STATE_MISSING,
+            None,
+            None,
+        );
+        let ctx = context_for(&store, account_id, id);
+        let sentinel = "HTTP_BODY_LOCATION_SENTINEL";
+
+        let cases: Vec<(MockResponse, i32, usize)> = vec![
+            (
+                MockResponse::status(302, format!("redirect body {sentinel}"))
+                    .header("Location", &format!("https://evil.example/{sentinel}")),
+                5,
+                1,
+            ),
+            (
+                MockResponse::status(401, format!("auth body {sentinel}")),
+                3,
+                1,
+            ),
+            (
+                MockResponse::status(404, format!("not found body {sentinel}")),
+                5,
+                1,
+            ),
+            (
+                MockResponse::status(500, format!("server error body {sentinel}")),
+                5,
+                4,
+            ),
+        ];
+        for (index, (response, expected_code, expected_requests)) in cases.into_iter().enumerate() {
+            let server = MockServer::start(vec![response]);
+            let transport = Transport::new(
+                TransportConfig::new(
+                    server.host(),
+                    "alice@example.com",
+                    "fake-pass-123",
+                    "eascli-test",
+                    "eascli",
+                )
+                .with_scheme(Scheme::Http)
+                .with_timeout(Duration::from_secs(2))
+                .with_retry(3, Duration::ZERO),
+            );
+            let err = fetch_quote_body(&store, &transport, &ctx, false).expect_err("must fail");
+            assert_eq!(err.exit_code(), expected_code, "case {index}: {err:?}");
+            let message = err.to_string();
+            assert!(
+                !message.contains(sentinel),
+                "case {index}: error leaked response body or Location: {message}"
+            );
+            assert_eq!(server.request_count(), expected_requests, "case {index}");
+            let requests = server.requests();
+            assert!(
+                requests[0].target.contains("Cmd=ItemOperations"),
+                "case {index}: {}",
+                requests[0].target
+            );
+        }
     }
 
     #[test]
