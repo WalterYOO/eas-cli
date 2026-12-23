@@ -2146,4 +2146,68 @@ mod tests {
             "a".repeat(MAX_OUTBOUND_MESSAGE_ID_TOKEN_CHARS - "@example.com".len())
         )
     }
+
+    #[test]
+    fn outbound_references_long_token_starting_at_column_76_folds_within_998() {
+        // 4 个 15 字符短 token 加 3 个分隔空格共 63 字符，再加 "References: "(12)
+        // 与一个空格，长 token 前已有 76 字节，920 字符长 token 从第 77 列（76 列附近）
+        // 开始；mail-builder Raw 只在 ≥76 列的空白处折行，而长 token 内部没有空白，
+        // 因此整行长度正好达到 998 上限且在 token 之后折行。
+        let leading = vec![
+            "<a@example.com>".to_string(),
+            "<b@example.com>".to_string(),
+            "<c@example.com>".to_string(),
+            "<d@example.com>".to_string(),
+        ];
+        let long = max_token_920();
+        let trailing = "<z@example.com>".to_string();
+        let mut tokens = leading;
+        tokens.push(long.clone());
+        tokens.push(trailing.clone());
+
+        let mut mail = base_mail();
+        mail.references = tokens.clone();
+        let raw = try_build_fixed(&mail).expect("long References token near column 76");
+        assert_physical_lines_within_limit(&raw);
+
+        let references = get_header(&raw, "References").expect("References header");
+        let unfolded: Vec<&str> = references.split_whitespace().collect();
+        assert_eq!(
+            unfolded,
+            tokens.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        let text = std::str::from_utf8(&raw).unwrap();
+        let references_start = text.find("References:").expect("References position");
+        let references_end = text[references_start..]
+            .find("\r\n\r\n")
+            .map(|offset| references_start + offset)
+            .unwrap_or(text.len());
+        let block = &text[references_start..references_end];
+        assert!(block.contains("\r\n\t"), "expected folding: {block:?}");
+
+        let mut lines: Vec<&str> = Vec::new();
+        for line in block.split("\r\n") {
+            if lines.is_empty() || line.starts_with('\t') || line.starts_with(' ') {
+                lines.push(line);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected one fold after long token: {block:?}"
+        );
+        let long_start = lines[0]
+            .find(&long)
+            .expect("long token on first physical line");
+        assert_eq!(long_start, 76, "76 bytes precede the long token");
+        assert_eq!(lines[0].len(), 998, "physical line reaches 998 boundary");
+        assert!(
+            lines[0].ends_with(&long),
+            "long token not split across lines"
+        );
+        assert_eq!(lines[1].trim_start(), trailing.as_str());
+    }
 }
