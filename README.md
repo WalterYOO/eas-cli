@@ -11,8 +11,9 @@
 - 账号与凭据：`login` 验证凭据（FolderSync）并把密码存入系统凭据库（macOS Keychain / Windows Credential Manager）；`whoami` 查看当前配置；`version` / `--version` 查看版本号（`version --json` 输出 `{"name","version"}`）。
 - 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`watch`（Ping 长轮询，有变化时自动对变化文件夹增量同步；`--heartbeat`、`--all`、`-f`、`--once`、`--json` NDJSON）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch；纯文本缺失/为空时自动 Fetch HTML 并转成可读文本；`--html` 查看原始 HTML）、`show`（按序号查看 id/server_id 等元信息，不输出正文、不联网）。`list`/`read` 及邮件命令默认按文件夹内由新到旧的动态**顺序序号**定位（1 = 最新）；`--id` 仍可按本地 message id / ServerId 前缀定位。
 - 附件：`attachments`、`download`（安全文件名、重名去重、原子写入）。
-- 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`）。
-- 草稿：`draft new/edit/send/delete`（草稿箱创建、替换式编辑、发送、永久删除；固定操作草稿箱 Type=3，详见下方示例）。
+- 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`；`--reply-to <LOCAL_ID>` 按原邮件自动推导回复字段并写线程头）。
+- 回复：`reply <TARGET>` 直接回复并发送；`send --reply-to` / `draft new --reply-to` 按本地邮件 id 自动推导 `Re:` 主题、收件人、引用正文与 `In-Reply-To`/`References`。
+- 草稿：`draft new/edit/send/delete`（草稿箱创建、替换式编辑、发送、永久删除；固定操作草稿箱 Type=3，详见下方示例；回复草稿的线程头在 `draft edit`/`draft send` 中保留）。
 - 状态变更：`mark`（已读/未读）、`move`、`delete`（默认移入已删除，`--permanent` 永久删除）。
 - S/MIME 收信：自动检测 `smime.p7m`（加密）/ `smime.p7s`（签名），`read` / `smime show` 解密/验签后展示正文与签名者摘要（macOS 登录钥匙串 / Windows `CurrentUser\My` 原生证书库，或 pfx + openssl）；不把解密明文写回数据库。
 - S/MIME 发信：`certs` 查询/缓存收件人证书（GAL ResolveRecipients），`send --sign` / `--encrypt` / `--sign --encrypt` 生成 CMS 签名/加密邮件；Windows 未配置 pfx 时签名/加密走原生 CryptoAPI；缺任一收件人有效证书时报错不发送。
@@ -128,6 +129,14 @@ eas-cli send --to bob@example.com --bcc secret@example.com --subject "hi" --body
 # 注意：EAS raw SendMail 没有独立信封参数，Bcc 地址会写入提交给服务器的 raw MIME 头以完成路由；
 # CLI 输出（human/JSON/dry-run）只显示 Bcc 数量，不展示地址。
 
+# 回复（--reply-to 接受本地 message.id：正整数、当前账号、非草稿；不是 seq/ServerId）
+eas-cli send --reply-to 62 --to bob@example.com --body "收到"   # 自动 Re: 主题、引用正文、线程头
+eas-cli send --reply-to 62 --all --no-quote --body "收到"        # 回复全部并不引用原文
+eas-cli reply 1 --body "收到"                                    # 直接回复并发送；TARGET 规则同 read/mark
+eas-cli reply 1 --all --html --body "<p>收到</p>" --bcc secret@example.com
+eas-cli draft new --reply-to 62 --to bob@example.com --body "回复草稿"
+# 回复草稿的线程头在 edit/send 中保留；原邮件线程头按需 MIME Fetch 并缓存到 schema v4（list/search/show 不输出）。
+
 # 草稿（固定操作草稿箱 Type=3，不使用 -f；TARGET 默认草稿箱顺序序号 1=最新，--id 按本地 id/ServerId 前缀）
 eas-cli draft new --to bob@example.com --subject "草稿主题" --body "draft body"
 eas-cli draft new --to bob@example.com --subject "HTML 草稿" --body "<b>hi</b>" --html --attach a.pdf
@@ -241,8 +250,9 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - `watch` 在 Ping 遇到 HTTP 5xx 时按非幂等请求失败退出（不会无限重试）；网络错误会指数退避重试（`--once` 不重试）。
 - `watch` 对每个变化的文件夹分别调用一次增量 `sync`（每个文件夹会先做一次 `FolderSync` 刷新文件夹表）。
 - HTML 正文默认按简化 HTML→文本转换展示（去 script/style、实体解码、块级换行、表格分隔等）；纯图片/仅 `<img>` 且无文字的 HTML 转换结果可能为空，可用 `read --html` 查看原始 HTML。
+- 回复线程头：普通 Sync 字段不含 `Message-ID`/`In-Reply-To`/`References`/`Reply-To`；`reply` / `send --reply-to` / `draft new --reply-to` 需要时按需 MIME Fetch 单封原邮件并缓存 4 个线程头列（`TruncationSize` 对 MIME Fetch 不生效，响应包含完整 MIME）。`--dry-run` 不 Fetch、不取凭据、不写缓存，`threading_unavailable`/`warnings` 提示计划可能不完整。`--reply-to` 只接受本地 `message.id`（非 seq/ServerId），不继承原邮件附件；`reply` 不接受 `--to/--cc/--subject`，需覆写时用 `send --reply-to`；自动推导遇非法地址跳过并 warning，显式地址非法退出 1。`Reply-To` 需恰好一个合法地址，否则回退 `From`。外部客户端创建的草稿与本地无缓存的原邮件无法恢复原邮件 id/线程头；`draft edit`/`draft send` 对 reply-origin 草稿保留线程头并在输出中增加固定 7 个回复字段，普通草稿输出不变。
 - 草稿：`draft edit` 是替换式编辑（`Sync Change` 对草稿内容不生效），成功后 ServerId 改变，旧草稿被永久删除；多客户端并发编辑同一草稿为 last-write-wins。`draft new/edit` 不支持 `--bcc`（服务器 Sync 不回传 Bcc）；`--bcc` 仅 `draft send` 本次发送生效。外部 S/MIME 草稿不支持 `draft edit`/`draft send`（`draft delete` 可删）。服务器不回传草稿原生正文类型，HTML/纯文本由本地 `body_is_html` 记录或按 ItemOperations Fetch Type 1/2 内容差异判断；草稿正文被 Sync 截断时，`draft send/edit` 会按需 Fetch 全文；草稿附件始终按当前 `FileReference` Fetch（不信任本地缓存），取不到则拒绝操作。远端已成功但本地清理失败时按 warning 用 `draft delete <server_id> --id --local` 清理本地陈旧行（不联网）。
-- 数据库 schema v1→v2 自动迁移（新增 `body_html` / `html_state` 列，旧数据保留）；v2→v3 自动迁移（新增 `body_is_html` 列，旧数据保留）。
+- 数据库 schema v1→v2 自动迁移（新增 `body_html` / `html_state` 列，旧数据保留）；v2→v3 自动迁移（新增 `body_is_html` 列，旧数据保留）。回复功能 v3→v4 自动迁移（新增 `internet_message_id`/`in_reply_to`/`references_header`/`reply_to_addr` 四个可空列，旧数据保留）。
 - `export` 导出服务器存储的原始 MIME（加密信保持原始信封、不解密；签名信不重新验签），不缓存原始 MIME；默认路径不覆盖已有文件，`-o` 才原子替换。`export` 需要联网，离线不可用。
 
 ## 开发与测试

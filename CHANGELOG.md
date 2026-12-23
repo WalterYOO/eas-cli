@@ -9,6 +9,12 @@
 
 ### 新增
 
+- 回复功能（P14b）：
+  - 新增 `eas-cli reply <TARGET>`（直接回复并发送）与 `send --reply-to <LOCAL_ID>` / `draft new --reply-to <LOCAL_ID>`（按本地 `message.id` 自动推导 `Re:` 主题、Reply-To/From 收件人、引用正文与 `In-Reply-To`/`References`）；`--all`、`--no-quote`、S/MIME、附件与显式覆盖（含显式空串）支持；`reply` 不接受 `--to/--cc/--subject`（需覆写用 `send --reply-to`）。
+  - 原邮件线程头不在 Sync 字段中：需要时按需 ItemOperations MIME Fetch 单封原邮件（`AirSync:MIMESupport=2` + `BodyPreference Type=4`，`TruncationSize=500_000`；响应严格 Status/Type/UTF-8/头体分隔校验，64 MiB 限长读取且不回显响应内容），缓存到 schema v4 的 `internet_message_id`/`in_reply_to`/`references_header`/`reply_to_addr` 四列（v3→v4 自动幂等迁移；sync upsert 保留；`list/search/show` 不输出）。`--dry-run` 零网络/零凭据/零缓存写入，并输出 `threading_unavailable`/warnings。
+  - 共享地址解析器（引号逗号、转义引号、显示名逗号、大小写保持；group/注释非法）；自动推导跳过非法项并 warning，显式地址非法退出 1；`send`/`draft new` 的 `--to/--cc/--bcc` 与 `reply --bcc` 取消逗号 delimiter。Reply-To 需唯一合法，否则回退 From；引用正文纯文本/HTML 精确格式，尾部空白行清理。
+  - `draft new --reply-to` 写入并保留 reply-origin 草稿线程头（`draft edit` 继承、`draft send` 重建 MIME 保留）；`reply`/`send --reply-to`/`draft new --reply-to`/reply-origin 草稿输出固定 7 个回复 JSON 字段；普通草稿与无 `--reply-to` 输出保持旧格式。S/MIME 外层与内层都保留线程头。
+  - 文档同步：README、`skills/eas-cli/SKILL.md`、`references/commands.md` 补充回复用法、限制与字段说明。
 - EML 导出（P12b）：`eas-cli export <TARGET> [-f FOLDER] [--id] [-o PATH] [--json]` 通过
   `ItemOperations Fetch`（`BodyPreference Type=4` + `AirSync:MIMESupport=2`）取回完整原始
   RFC822 MIME 并写出 `.eml`；默认路径 `<数据目录>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`
@@ -27,6 +33,7 @@
 
 ### 验证
 
+- 2026-12-24 离线（P14b，合并 main 后）：Codex 六轮只读审查通过；`cargo fmt --all -- --check`、`cargo test --offline --locked`（851 passed）、`cargo clippy --offline --locked --all-targets -- -D warnings`（既有 unused dependency 提示）通过；分支阶段 `cargo build --offline --locked`、`cargo build --release --offline --locked` 通过。P14c 真实环境自发自收验收待执行。
 - 2026-12-23 真实环境验收（P11c，自发自收）：`draft new` 纯文本/HTML、替换式 `draft edit`、`draft send`（收件箱收到、草稿删除、永久清理测试信）、`draft delete`（含短正文 `"x"` 与 HTML 草稿）全链通过；草稿箱基线 7 封且 server_id 集合不变，Drafts/Inbox/Sent/Trash 无 `P11c` 测试残留；`draft` 子命令帮助与 `skills/eas-cli/SKILL.md`、`skills/eas-cli/references/commands.md` 一致。可选 `--sign/--encrypt` 未实测（未配置 S/MIME 身份），详见 `docs/eas-notes.md`。
 - 2026-12-23 离线（P11b，五轮审查整改后；合并 main 的 P12b 后复跑）：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（P11b 分支单元 625 + CLI 12；合并后单元 667 + CLI 19 通过）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
 

@@ -4,8 +4,8 @@ description: >-
   Operate eas-cli, the cross-platform (macOS/Windows) command-line email client for a company EAS 12.0
   mailbox: check account, list folders, sync mail into local SQLite, list,
   search, read (including HTML and S/MIME decrypt/verify), inspect metadata,
-  list/download attachments, export raw .eml (original MIME), send mail (plain/HTML/attachments, S/MIME
-  sign/encrypt), mark read/unread, move, delete, watch for new mail via
+  list/download attachments, export raw .eml (original MIME), send/reply mail (plain/HTML/attachments, S/MIME
+  sign/encrypt, reply threading headers), mark read/unread, move, delete, watch for new mail via
   long-polling, and query/cache recipient S/MIME certificates. Use when the
   user mentions eas-cli, EAS 邮箱, 公司邮箱, 工作邮箱, 同步邮箱/同步公司邮箱, 收件箱,
   读邮件, 发邮件, 搜索邮件, 查看文件夹, 附件/下载附件, 标记已读/未读, 移动邮件,
@@ -62,6 +62,7 @@ description: >-
   `垃圾邮件`）、实际 server_id（以 `folders`/本地库为准）或类型名（`inbox`/`收件箱` 无同名
   文件夹时映射到 type=2）。`sync` 每次先 FolderSync 刷新本地表；`watch` 校验监听目标只用已有
   本地表，检测到变化进入同步时才刷新；`folders` 只查询服务器，不写本地表。
+- **回复**：`reply <TARGET>` 直接回复并发送；`send --reply-to <LOCAL_ID>` / `draft new --reply-to <LOCAL_ID>` 用本地 `message.id`（正整数、当前账号、非草稿，不是 seq/ServerId）自动推导 `Re:` 主题、Reply-To/From 收件人、引用正文与 `In-Reply-To`/`References`；线程头按需 MIME Fetch 单封原邮件并缓存（schema v4，`list/search/show` 不输出）。`draft edit`/`draft send` 保留 reply-origin 草稿线程头；`reply` 不接受 `--to/--cc/--subject`，需覆写用 `send --reply-to`；`--all`/`--no-quote` 需配 `--reply-to`，`--no-quote` 必须有显式正文；`draft new --reply-to` 本身算提供一个字段且允许空正文。
 - **草稿**：`draft new/edit/send/delete` 固定操作**草稿箱（Folder Type=3）**，不使用 `-f`；草稿的
   `TARGET` 默认草稿箱内顺序序号（1 = 最新），`--id` 规则同上。`draft edit` 是替换式编辑
   （`Sync Add` 新 MIME 草稿 + `Sync Delete` 旧草稿），成功后 ServerId 会变化；详情见下方配方与
@@ -87,7 +88,7 @@ description: >-
 | 类型 | 命令 | 说明 |
 | --- | --- | --- |
 | 仅本地（不发网络请求） | `whoami` `version` `list` `search` `show` `attachments` | `whoami`/`version` 不打开 DB；后四者需已 `sync`，打开/创建/迁移本地 DB |
-| 联网 | `login` `folders` `sync` `download` `export` `send`（非 dry-run）`draft new/edit/send/delete`（`draft send --dry-run` 除外）`mark` `move` `delete` | 需配置账号 + 凭据（macOS Keychain / Windows Credential Manager 或 `EAS_PASSWORD`；Linux 无可用系统凭据库，需 `EAS_PASSWORD`） |
+| 联网 | `login` `folders` `sync` `download` `export` `send`（非 dry-run；`--reply-to` 时需 Fetch）`reply`（`--dry-run` 除外）`draft new`（`--reply-to` 时需 Fetch）`draft edit/send/delete`（`draft send --dry-run` 除外）`mark` `move` `delete` | 需配置账号 + 凭据（macOS Keychain / Windows Credential Manager 或 `EAS_PASSWORD`；Linux 无可用系统凭据库，需 `EAS_PASSWORD`） |
 | 混合 | `read` `smime show` `watch` `certs` | 见下 |
 
 - `read` 有两条**独立**的联网/凭据路径，且**正文阶段先执行**：
@@ -125,6 +126,7 @@ description: >-
   `--refresh` 会查 GAL。
 - `send --dry-run`：不联网、不取密码、不读 pfx/证书，但仍需已配置账号（读取 config 与正文/附件
   文件并构造 MIME）。
+- `reply --dry-run` / `send --reply-to ... --dry-run`：不联网、不取密码、不 Fetch 原邮件 MIME/正文、不写缓存；无缓存线程头时输出 `threading_unavailable=true` 与 warning，仍可基于本地数据构造计划（可能不完整）。`draft new --reply-to` 无 dry-run，会按需 Fetch 线程头/正文后 Sync Add。
 - `draft send --dry-run`：不联网、不取密码、不读 pfx/证书、不 Fetch 服务器正文/附件；仍需已配置
   账号和本地草稿行（输出基于本地缓存字段）。`draft new/edit/delete` 与控制面一样需先有草稿箱本地
   SyncKey（缺失时先做 Sync bootstrap（`SyncKey=0`）取新 key；失败不改本地）。
@@ -221,6 +223,18 @@ printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-fil
 - S/MIME：`--sign`、`--encrypt` 或两者同用（sign-then-encrypt）；`[smime] default_mode` 仅在未给
   这两个 flag 时生效。Windows 未配置 pfx 时可使用原生证书库身份/原生 CryptoAPI。详见
   `references/smime.md`。
+
+### 回复（`reply` / `send --reply-to` / `draft new --reply-to`）
+
+```bash
+eas-cli send --reply-to 62 --to bob@example.com --body "收到"   # 自动 Re: 主题/引用/线程头
+eas-cli send --reply-to 62 --all --no-quote --body "收到"
+eas-cli reply 1 --body "收到"                                    # 直接发送，TARGET 规则同 read/mark
+eas-cli reply 1 --all --html --body "<p>收到</p>" --bcc secret@example.com
+eas-cli draft new --reply-to 62 --to bob@example.com --body "回复草稿"
+```
+
+- `--reply-to` 是本地 `message.id`（非 seq/ServerId）；原邮件线程头按需 MIME Fetch 并缓存，`--dry-run` 不 Fetch。`draft new --reply-to` 的回复草稿在 `draft edit`/`draft send` 后保留线程头；不继承原邮件附件。`reply`/`send --reply-to` 自动推导收件人为空且未提供 `--bcc` 时退出 1；`draft new --reply-to` 允许空收件人/空正文。
 
 ### 草稿（`draft new/edit/send/delete`；固定草稿箱 Type=3，不用 `-f`）
 
@@ -416,6 +430,7 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
 - **`--id` 与共享 DB**：同一数据目录所有账号共享 DB，`--config` 不隔离；`--id` 在当前账号范围解析
   （忽略 `-f`，其他账号视为未找到）；先用当前账号 `list`/`search`/`show` 确认归属，不要拿来源
   不明的缓存 id 直接变更/下载。
+- **回复线程头**：`Message-ID`/`In-Reply-To`/`References`/`Reply-To` 不在普通 Sync 字段中；需要时按需 MIME Fetch 单封原邮件（响应可能数百 KB，`TruncationSize` 不生效），缓存 4 列。失败时 Fetch/校验错误先于 SendMail/Sync Add，不产生发送/草稿副作用。外部客户端草稿无法恢复原邮件 id/线程头；`draft edit/send` 对 reply-origin 草稿输出固定 7 个回复字段，普通草稿不变。
 - **Bcc 错误脱敏**：`send` 的证书查找/校验相关错误会隐藏 Bcc（`[redacted]`），但可见收件人地址/
   原因仍可能显示；向用户汇报时按需最小化地址。
 - **`read` 的离线条件**：正文/HTML 阶段先执行且可能与 S/MIME 附件 Fetch 独立；正文为空但 HTML

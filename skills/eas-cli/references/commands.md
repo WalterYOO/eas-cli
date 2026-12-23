@@ -295,15 +295,22 @@
 
 ## send
 
-`eas-cli send --subject <TEXT> (--body <TEXT> | --body-file <PATH>) [--to ADDR]... [--cc ADDR]...
-[--bcc ADDR]... [--html] [--attach PATH]... [--dry-run] [--no-save-sent]
-[--sign] [--encrypt] [--pfx PATH] [--pfx-password-stdin]`
+`eas-cli send [--subject <TEXT>] [--body <TEXT> | --body-file <PATH>] [--to ADDR]... [--cc ADDR]...
+[--bcc ADDR]... [--reply-to <LOCAL_ID>] [--all] [--no-quote] [--html] [--attach PATH]...
+[--dry-run] [--no-save-sent] [--sign] [--encrypt] [--pfx PATH] [--pfx-password-stdin]`
 
-- 参数规则：`--subject` 必填；`--body` 与 `--body-file` 二选一且必填（clap 组，缺失/同给退出 2）；
+- 参数规则：无 `--reply-to` 时 `--subject` 与 `--body`/`--body-file` 必填，缺正文/主题退出 2；
+  有 `--reply-to` 时均可省略并自动推导（`--no-quote` 无正文退出 1）。`--body` 与 `--body-file` 二选一；
   `--body-file -` 读 stdin，且不能与 `--pfx-password-stdin` 同用（`invalid input`，
-  退出 1，不是 clap 退出 2）。收件人
-  `--to`/`--cc`/`--bcc` 可重复、可用逗号分隔；三者合计至少一个（MIME 校验，退出 1）。地址不得含
-  空白/控制字符/`<>,`，须形如 `local@domain`。主题/附件名不能含 CR/LF/NUL 等控制字符。
+  退出 1，不是 clap 退出 2）。收件人 `--to`/`--cc`/`--bcc` 可重复、可用逗号分隔；To/Cc/`--bcc`
+  合计至少一个（退出 1；仅 `--bcc` 也允许）。地址不得含空白/控制字符/`<>,`，须形如 `local@domain`；
+  自动推导跳过非法项并 warning，显式地址非法退出 1。主题/附件名不能含 CR/LF/NUL 等控制字符。
+- `--reply-to <LOCAL_ID>`：原邮件本地 `message.id`（正整数、当前账号、非草稿），不是 seq/ServerId。
+  自动推导 `Re:` 主题、Reply-To/From 收件人、引用正文与 `In-Reply-To`/`References`；显式
+  `--to/--cc/--subject/--body/--body-file` 覆盖自动值（含显式空串清空）；`--all`/`--no-quote`
+  仅配 `--reply-to` 可用；原邮件线程头按需 MIME Fetch 并缓存 schema v4（`--dry-run` 不 Fetch）。
+  输出在原有 JSON 上固定增加 7 个回复字段：`reply_to_id`、`original_server_id`、
+  `original_message_id`、`in_reply_to`、`references`、`threading_unavailable`、`warnings`。
 - 正文：默认 `text/plain; charset=utf-8`；`--html` 为 `text/html; charset=utf-8`。有 `--attach`
   时为 `multipart/mixed`，附件 base64、`Content-Disposition: attachment`，Content-Type 按扩展名推断
   （未知 `application/octet-stream`，如 `pdf`/`png`/`docx` 等）。中文主题与文件名做 RFC 2047 编码。
@@ -329,11 +336,34 @@
   （`[{name, value}]`，`Bcc` 值为 `(N recipients)`）与 `mime_bytes`（数值）。真实发送不含
   `headers`/`mime_bytes`。
 
+## reply
+
+```text
+eas-cli reply <TARGET> [--id] [-f/--folder NAME] [--body TEXT | --body-file PATH]
+  [--html] [--attach PATH]... [--bcc ADDR]... [--all] [--no-quote]
+  [--sign] [--encrypt] [--pfx PATH] [--pfx-pass-stdin]
+  [--dry-run] [--no-save-sent] [--json]
+```
+
+- `TARGET` 规则同 `read`/`mark`（默认收件箱 seq；`--id` 本地 id/ServerId 前缀；`-f` 文件夹）；
+  `reply` 不接受 `--reply-to`，也不接受 `--to/--cc/--subject`（需要覆写用
+  `send --reply-to <LOCAL_ID>`）。
+- 直接回复并发送，不创建草稿；`--body`/`--body-file` 可省略（引用原文），`--body-file -` 读 stdin
+  且与 `--pfx-pass-stdin` 互斥；`--no-quote` 时必须显式提供正文（退出 1）。
+- 收件人/主题/引用/线程头推导与 `send --reply-to` 相同；`--bcc` 可重复、不加逗号 delimiter；
+  自动推导 To/Cc 为空且无 `--bcc` 时 `invalid input` 退出 1。`--all` 回复全部；`--dry-run`
+  不联网、不取密码、不 Fetch 原邮件 MIME/正文、不写缓存，输出可能的 `threading_unavailable` 与
+  `warnings`。
+- JSON：在 send 输出字段上固定增加 7 个回复字段：`reply_to_id`、`original_server_id`、
+  `original_message_id`、`in_reply_to`、`references`、`threading_unavailable`、`warnings`。
+  human 显著打印 `threading_unavailable`/warnings；不展示 Bcc 地址/原邮件正文/凭据。
+
 ## draft（new / edit / send / delete）
 
 ```text
 eas-cli draft new [--to ADDR]... [--cc ADDR]... [--subject TEXT]
-  [--body TEXT | --body-file PATH] [--html] [--attach PATH]... [--json]
+  [--body TEXT | --body-file PATH] [--html] [--attach PATH]...
+  [--reply-to <LOCAL_ID>] [--all] [--no-quote] [--json]
 eas-cli draft edit <TARGET> [--to ADDR]... [--cc ADDR]... [--subject TEXT]
   [--body TEXT | --body-file PATH] [--html | --text]
   [--attach PATH]... [--no-attach] [--id] [--json]
@@ -369,9 +399,14 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
 
 ### `draft new [...]`
 
-- 字段至少提供一个：`--to`/`--cc`/`--subject`/`--body`/`--body-file`/`--attach`，否则
+- 字段至少提供一个：`--to`/`--cc`/`--subject`/`--body`/`--body-file`/`--attach`/`--reply-to`，否则
   `invalid input` 退出 1（不是 clap 错误）。`--to`/`--cc` 可重复、可用逗号分隔；地址格式与
   `send` 相同；允许无收件人、空主题、空正文、无 From（CLI 始终写 From=账号邮箱）。
+- `--reply-to <LOCAL_ID>` 自动推导主题/收件人/引用/线程头（规则同 `send --reply-to`），`--reply-to`
+  本身满足至少一字段；`--all`/`--no-quote` 仅配 `--reply-to` 可用，`--no-quote` 允许空正文；
+  显式 `--to ""`/`--cc ""` 可清空自动结果并允许空收件人草稿。线程头写入本地草稿行与 MIME，`draft edit`
+  继承、`draft send` 重建 MIME 时保留；reply-origin 草稿输出固定增加 7 个回复字段（`reply_to_id`/
+  `original_server_id`/`original_message_id` 为 null），普通草稿 JSON/human 保持旧格式。
 - `--body` 与 `--body-file` 互斥（clap，退出 2）；`--body-file -` 读 stdin；`--html` 正文按
   `text/html` 存储，默认 `text/plain`；`--attach` 可重复，附件以 `multipart/mixed` 写入 MIME。
 - 本地先校验字段/附件并构造 MIME（取密码前）；随后 `Sync Add`，要求整体 Status=1、逐项
