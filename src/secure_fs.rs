@@ -161,6 +161,72 @@ pub fn tighten_dir_permissions(path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    //! macOS 扩展 ACL（NFSv4 风格，`chmod +a` 添加）不受 `fchmod` 影响，必须通过 ACL API 清除。
+
+    use std::ffi::c_void;
+    use std::os::fd::RawFd;
+
+    type AclT = *mut c_void;
+
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+
+    extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
+        fn acl_set_fd_np(fd: libc::c_int, acl: AclT, acl_type: libc::c_int) -> libc::c_int;
+        fn acl_init(count: libc::c_int) -> AclT;
+        fn acl_free(obj: *mut c_void) -> libc::c_int;
+    }
+
+    /// 检测 fd 上是否存在 macOS 扩展 ACL（任意 ACE）；`acl_get_fd_np` 以 `NULL`/`ENOENT` 表示无 ACL。
+    pub(super) fn extended_acl_present(fd: RawFd) -> std::io::Result<bool> {
+        // SAFETY: fd 由调用方持有且有效；返回的 acl_t 由 acl_free 释放。
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        // SAFETY: acl 非空，来自 acl_get_fd_np，只释放一次。
+        unsafe {
+            acl_free(acl);
+        }
+        Ok(true)
+    }
+
+    /// 清除 fd 上的全部扩展 ACL 并复核：失败或仍有 ACE 时返回错误，由调用方拒绝使用目录。
+    pub(super) fn clear_extended_acl(fd: RawFd) -> std::io::Result<()> {
+        if !extended_acl_present(fd)? {
+            return Ok(());
+        }
+        // SAFETY: acl_init(0) 返回新分配的空 ACL，随后释放。
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fd 有效，empty 是有效空 ACL；macOS 以设置空 ACL 删除扩展 ACL 条目。
+        let rc = unsafe { acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED) };
+        let set_err = std::io::Error::last_os_error();
+        // SAFETY: empty 来自 acl_init，只释放一次。
+        unsafe {
+            acl_free(empty);
+        }
+        if rc != 0 {
+            return Err(set_err);
+        }
+        if extended_acl_present(fd)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "extended ACL entries remain after clearing",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 fn tighten_dir_permissions_unix(path: &Path) -> Result<()> {
     use std::ffi::CString;
@@ -237,11 +303,36 @@ fn tighten_dir_permissions_unix(path: &Path) -> Result<()> {
             ),
         )));
     }
+    // macOS：fchmod 只改 POSIX mode，不清除扩展 ACL；显式清除并复核，失败则拒绝使用该目录。
+    #[cfg(target_os = "macos")]
+    {
+        macos_acl::clear_extended_acl(raw).map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to clear extended ACL on directory {}: {err}",
+                    path.display()
+                ),
+            ))
+        })?;
+    }
     Ok(())
 }
 
 #[cfg(windows)]
+type ApplyAclFn = fn(
+    windows_sys::Win32::Foundation::HANDLE,
+    *const windows_sys::Win32::Security::ACL,
+) -> std::io::Result<()>;
+
+#[cfg(windows)]
 fn tighten_dir_permissions_windows(path: &Path) -> std::io::Result<()> {
+    tighten_dir_permissions_windows_with(path, apply_private_acl_handle)
+}
+
+/// 与 `tighten_dir_permissions_windows` 相同，但允许注入 DACL 应用实现以便测试失败拒绝路径。
+#[cfg(windows)]
+fn tighten_dir_permissions_windows_with(path: &Path, apply_acl: ApplyAclFn) -> std::io::Result<()> {
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -284,7 +375,7 @@ fn tighten_dir_permissions_windows(path: &Path) -> std::io::Result<()> {
         }
         let descriptor = private_security_descriptor(true)?;
         let dacl = descriptor_dacl(&descriptor)?;
-        apply_private_acl_handle(handle, dacl)
+        apply_acl(handle, dacl)
     })();
     unsafe {
         let _ = CloseHandle(handle);
@@ -983,6 +1074,69 @@ Show-Acl 'private' {private}
             );
         }
     }
+
+    #[test]
+    fn tighten_dir_permissions_rejects_when_dacl_apply_fails() {
+        let dir = TempDirGuard(create_private_temp_dir("acl-apply-fail").expect("create temp dir"));
+        let err = tighten_dir_permissions_windows_with(&dir, |_handle, _dacl| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated SetSecurityInfo failure",
+            ))
+        })
+        .expect_err("DACL apply failure must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string()
+                .contains("simulated SetSecurityInfo failure"),
+            "err={err}"
+        );
+
+        // 公开入口在目录不存在时同样返回错误（拒绝使用）。
+        let missing = dir.join("missing-dir");
+        let err = tighten_dir_permissions(&missing).expect_err("missing dir must fail");
+        assert!(matches!(err, Error::Io(_)), "err={err}");
+    }
+
+    #[test]
+    fn apply_private_acl_handle_fails_without_write_dac_access() {
+        use std::ptr;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+        };
+
+        let dir =
+            TempDirGuard(create_private_temp_dir("acl-no-write-dac").expect("create temp dir"));
+        let wide = wide_null(&dir);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        assert!(handle != INVALID_HANDLE_VALUE, "open dir handle failed");
+        let descriptor = private_security_descriptor(true).expect("private descriptor");
+        let dacl = descriptor_dacl(&descriptor).expect("descriptor dacl");
+        let result = apply_private_acl_handle(handle, dacl);
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        let err = result.expect_err("handle without WRITE_DAC must fail");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32),
+            "err={err}"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1084,5 +1238,43 @@ mod unix_tests {
             "failed publish leaves source for caller cleanup"
         );
         assert_eq!(fs::read(&second_source).unwrap(), b"other");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tighten_dir_permissions_clears_macos_extended_acl() {
+        use std::os::fd::AsRawFd;
+
+        let dir = TempDir::new("macos-ext-acl");
+        let target = dir.0.join("with-acl");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list,search,readattr"])
+            .arg(&target)
+            .status()
+            .expect("run /bin/chmod +a");
+        assert!(status.success(), "/bin/chmod +a failed");
+
+        let has_extended_acl = |path: &Path| -> bool {
+            let file = fs::File::open(path).unwrap();
+            macos_acl::extended_acl_present(file.as_raw_fd()).unwrap()
+        };
+        assert!(
+            has_extended_acl(&target),
+            "precondition: chmod +a must add an extended ACL"
+        );
+
+        tighten_dir_permissions(&target).expect("tighten directory with extended ACL");
+
+        let mode = fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(
+            !has_extended_acl(&target),
+            "extended ACL must be cleared by tighten_dir_permissions"
+        );
+
+        // 已无扩展 ACL 时重复收紧仍应成功。
+        tighten_dir_permissions(&target).expect("tighten directory without extended ACL");
     }
 }

@@ -548,6 +548,13 @@ fn ensure_parent_directory(parent: &Path) -> Result<()> {
 /// （0700 / Windows 私密 DACL）；无论新建或复用，都要求是真实目录（非 symlink/junction/
 /// reparse point），并通过不跟随链接的目录句柄校验、收紧为私有权限；无法收紧则拒绝使用。
 fn ensure_secure_dir(path: &Path) -> Result<()> {
+    ensure_secure_dir_with(path, secure_fs::tighten_dir_permissions)
+}
+
+fn ensure_secure_dir_with<F>(path: &Path, tighten: F) -> Result<()>
+where
+    F: Fn(&Path) -> Result<()>,
+{
     validate_existing_ancestors(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => check_real_directory_metadata(path, &meta)?,
@@ -577,7 +584,7 @@ fn ensure_secure_dir(path: &Path) -> Result<()> {
             ))
         }
     }
-    secure_fs::tighten_dir_permissions(path)
+    tighten(path)
 }
 
 /// 若路径已存在，要求它是真实目录（不跟随 symlink）；不存在则允许。
@@ -2056,13 +2063,22 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        fs::create_dir_all(&account_dir).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            fs::create_dir_all(&account_dir).unwrap();
             for dir in [&fixture.data_dir, &eml_dir, &account_dir] {
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
             }
+        }
+        // Windows：先给 data_dir 设置带 Everyone 且启用继承的宽松 DACL，
+        // 再创建子目录让 eml/account 目录继承该宽松 ACE，随后导出应把三者都收紧。
+        #[cfg(windows)]
+        {
+            set_loose_dacl(&fixture.data_dir);
+            fs::create_dir_all(&account_dir).unwrap();
+            assert_loose_dacl_with_everyone(&eml_dir);
+            assert_loose_dacl_with_everyone(&account_dir);
         }
         let mime = b"Subject: loose\r\n\r\nbody";
         let transport = MockTransport::ok(raw_mime_response(mime));
@@ -2078,26 +2094,17 @@ mod tests {
         .unwrap();
         let outcome = export_eml(&transport, &fixture.store, prepared).unwrap();
         assert_eq!(fs::read(&outcome.path).unwrap(), mime);
-        let mode = |path: &Path| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = path;
-                0o700
-            }
-        };
-        assert_eq!(mode(&fixture.data_dir), 0o700);
-        assert_eq!(mode(&eml_dir), 0o700);
-        assert_eq!(mode(&account_dir), 0o700);
-        assert_eq!(mode(&outcome.path), 0o600);
-        // 目录句柄不跟随链接：symlink 不得被当作目录收紧，其指向的真实目录权限保持不变。
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let mode =
+                |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&fixture.data_dir), 0o700);
+            assert_eq!(mode(&eml_dir), 0o700);
+            assert_eq!(mode(&account_dir), 0o700);
+            assert_eq!(mode(&outcome.path), 0o600);
+
+            // 目录句柄不跟随链接：symlink 不得被当作目录收紧，其指向的真实目录权限保持不变。
             let real_dir = fixture.root.path().join("real-loose");
             fs::create_dir_all(&real_dir).unwrap();
             fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -2112,6 +2119,190 @@ mod tests {
                 & 0o777;
             assert_eq!(real_mode, 0o755);
         }
+        #[cfg(windows)]
+        {
+            for dir in [&fixture.data_dir, &eml_dir, &account_dir] {
+                assert_private_windows_dacl(dir);
+            }
+            assert_private_windows_dacl(&outcome.path);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_secure_dir_rejects_directory_when_dacl_tightening_fails() {
+        let fixture = setup_fixture("tighten-fail");
+        let eml_dir = fixture.data_dir.join(EXPORT_DIR_NAME);
+        let err = ensure_secure_dir_with(&eml_dir, |path| {
+            Err(Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("simulated DACL apply failure for {}", path.display()),
+            )))
+        })
+        .expect_err("DACL tightening failure must reject directory");
+        assert!(
+            err.to_string().contains("simulated DACL apply failure"),
+            "err={err}"
+        );
+        assert!(eml_dir.exists());
+        assert!(
+            fs::read_dir(&eml_dir).unwrap().next().is_none(),
+            "no export files may be written when tightening fails"
+        );
+    }
+
+    #[cfg(windows)]
+    fn ps_quote(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "''"))
+    }
+
+    #[cfg(windows)]
+    fn run_powershell(script: &str) -> String {
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .output()
+            .expect("run powershell");
+        assert!(
+            output.status.success(),
+            "powershell failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[cfg(windows)]
+    struct WindowsAclSnapshot {
+        current_user: String,
+        protected: bool,
+        entries: Vec<(String, String)>,
+    }
+
+    #[cfg(windows)]
+    fn inspect_windows_acl(path: &Path) -> WindowsAclSnapshot {
+        let script = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+Write-Output ("current=" + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+$acl = Get-Acl -LiteralPath {path}
+Write-Output ("protected=" + $acl.AreAccessRulesProtected)
+foreach ($rule in $acl.Access) {{
+  $sid = try {{ $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }} catch {{ $rule.IdentityReference.Value }}
+  Write-Output ("ace=" + $sid + "|" + $rule.AccessControlType)
+}}
+"#,
+            path = ps_quote(path),
+        );
+        let text = run_powershell(&script);
+        let current_user = text
+            .lines()
+            .find_map(|line| line.strip_prefix("current="))
+            .unwrap_or_else(|| panic!("missing current user SID in ACL report: {text}"))
+            .to_string();
+        let protected = text
+            .lines()
+            .find_map(|line| line.strip_prefix("protected="))
+            .map(|value| value == "True")
+            .unwrap_or_else(|| panic!("missing protected flag in ACL report: {text}"));
+        let entries = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("ace="))
+            .map(|rest| match rest.split_once('|') {
+                Some((sid, kind)) => (sid.to_string(), kind.to_string()),
+                None => (rest.to_string(), String::new()),
+            })
+            .collect();
+        WindowsAclSnapshot {
+            current_user,
+            protected,
+            entries,
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_loose_dacl(path: &Path) {
+        let script = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+$sid = New-Object System.Security.Principal.SecurityIdentifier -ArgumentList 'S-1-1-0'
+$rights = [System.Security.AccessControl.FileSystemRights]::FullControl
+$inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+$prop = [System.Security.AccessControl.PropagationFlags]::None
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule -ArgumentList @($sid, $rights, $inherit, $prop, [System.Security.AccessControl.AccessControlType]::Allow)
+$acl = Get-Acl -LiteralPath {path}
+$acl.SetAccessRuleProtection($false, $true)
+$acl.AddAccessRule($rule)
+Set-Acl -LiteralPath {path} -AclObject $acl
+"#,
+            path = ps_quote(path),
+        );
+        run_powershell(&script);
+    }
+
+    #[cfg(windows)]
+    fn assert_loose_dacl_with_everyone(path: &Path) {
+        let snapshot = inspect_windows_acl(path);
+        assert!(
+            !snapshot.protected,
+            "precondition: DACL should be inherited/unprotected for {}: {:?}",
+            path.display(),
+            snapshot.entries
+        );
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|(sid, kind)| sid == "S-1-1-0" && kind == "Allow"),
+            "precondition: Everyone ACE should be present for {}: {:?}",
+            path.display(),
+            snapshot.entries
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_private_windows_dacl(path: &Path) {
+        let snapshot = inspect_windows_acl(path);
+        assert!(
+            snapshot.protected,
+            "DACL must be protected for {}: {:?}",
+            path.display(),
+            snapshot.entries
+        );
+        for (sid, kind) in &snapshot.entries {
+            assert_eq!(
+                kind,
+                "Allow",
+                "unexpected ACE type on {}: sid={sid}",
+                path.display()
+            );
+        }
+        let mut sids: Vec<String> = snapshot
+            .entries
+            .iter()
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        sids.sort();
+        sids.dedup();
+        let mut expected = vec![
+            snapshot.current_user,
+            "S-1-5-18".to_string(),
+            "S-1-5-32-544".to_string(),
+        ];
+        expected.sort();
+        expected.dedup();
+        assert_eq!(sids, expected, "path={}", path.display());
+        assert!(
+            !sids.iter().any(|sid| sid == "S-1-1-0"),
+            "Everyone must not remain on {}",
+            path.display()
+        );
     }
 
     #[test]
