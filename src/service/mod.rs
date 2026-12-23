@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod certs;
+pub mod draft;
 pub mod mutate;
 pub mod read;
 pub mod send;

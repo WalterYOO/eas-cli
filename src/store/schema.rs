@@ -12,8 +12,9 @@ use crate::error::{Error, Result};
 /// 当前 schema 版本（写入 `PRAGMA user_version`）。
 ///
 /// - v1：初始 schema；
-/// - v2：`message` 增加 `body_html` / `html_state`（HTML 读信缓存）。
-pub const SCHEMA_VERSION: i64 = 2;
+/// - v2：`message` 增加 `body_html` / `html_state`（HTML 读信缓存）；
+/// - v3：`message` 增加 `body_is_html`（草稿原生正文类型标记）。
+pub const SCHEMA_VERSION: i64 = 3;
 /// 数据目录名：macOS 为 `~/Library/Application Support/eas-cli`，
 /// Windows 为 `%LOCALAPPDATA%\eas-cli`。
 pub const DATA_DIR_NAME: &str = "eas-cli";
@@ -53,6 +54,14 @@ fn migrate(conn: &Connection, from_version: i64) -> Result<()> {
         if !message_has_column(conn, "html_state")? {
             conn.execute_batch(
                 "ALTER TABLE message ADD COLUMN html_state TEXT NOT NULL DEFAULT 'missing';",
+            )?;
+        }
+    }
+    if from_version < 3 {
+        // v2 -> v3：message 增加草稿原生正文类型列（旧行默认 0=纯文本）。
+        if !message_has_column(conn, "body_is_html")? {
+            conn.execute_batch(
+                "ALTER TABLE message ADD COLUMN body_is_html INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
     }
@@ -140,6 +149,7 @@ CREATE TABLE IF NOT EXISTS message (
     body_state      TEXT NOT NULL DEFAULT 'missing',
     body_html       TEXT,
     html_state      TEXT NOT NULL DEFAULT 'missing',
+    body_is_html    INTEGER NOT NULL DEFAULT 0,
     has_attachments INTEGER NOT NULL DEFAULT 0,
     smime           TEXT,
     UNIQUE(folder_id, server_id)

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use serde::Serialize;
 
-use crate::cli::{Cli, Command, SmimeAction};
+use crate::cli::{Cli, Command, DraftAction, SmimeAction};
 use crate::config::AccountConfig;
 use crate::eas::folder_sync;
 use crate::eas::models::Folder;
@@ -32,6 +32,7 @@ use crate::eas::transport::{CommandTransport, Transport, TransportConfig};
 use crate::error::{Error, Result};
 use crate::service::attachments as attachments_service;
 use crate::service::certs as certs_service;
+use crate::service::draft as draft_service;
 use crate::service::mutate as mutate_service;
 use crate::service::read as read_service;
 use crate::service::send as send_service;
@@ -187,7 +188,7 @@ fn run(cli: Cli) -> Result<()> {
             sign,
             encrypt,
             pfx,
-            pfx_password_stdin,
+            pfx_pass_stdin,
         } => run_send(
             &config_path,
             SendInput {
@@ -204,7 +205,7 @@ fn run(cli: Cli) -> Result<()> {
                 sign,
                 encrypt,
                 pfx,
-                pfx_password_stdin,
+                pfx_pass_stdin,
             },
             cli.json,
         ),
@@ -249,6 +250,7 @@ fn run(cli: Cli) -> Result<()> {
             permanent,
             cli.json,
         ),
+        Command::Draft { action } => run_draft_action(&config_path, action, cli.json),
         Command::Smime { action } => match action {
             SmimeAction::Show {
                 target,
@@ -1510,7 +1512,7 @@ struct SendInput {
     sign: bool,
     encrypt: bool,
     pfx: Option<PathBuf>,
-    pfx_password_stdin: bool,
+    pfx_pass_stdin: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1543,7 +1545,7 @@ fn run_send(config_path: &Path, input: SendInput, json: bool) -> Result<()> {
 }
 
 /// 解析 stdin 上的 PKCS#12 密码（一行）；空行或 EOF 报错且不打印密码。
-fn read_pfx_password_stdin() -> Result<String> {
+fn read_pfx_pass_stdin() -> Result<String> {
     let value = read_password_stdin()?;
     if value.is_empty() {
         return Err(Error::Config(
@@ -1561,10 +1563,9 @@ fn read_pfx_password_stdin() -> Result<String> {
 fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<String> {
     let config = config::load(config_path)?;
     let account = config.require_account()?;
-    if input.pfx_password_stdin && input.body_file.as_deref() == Some(Path::new("-")) {
+    if input.pfx_pass_stdin && input.body_file.as_deref() == Some(Path::new("-")) {
         return Err(Error::InvalidInput(
-            "--pfx-password-stdin cannot be combined with --body-file - (both read stdin)"
-                .to_string(),
+            "--pfx-pass-stdin cannot be combined with --body-file - (both read stdin)".to_string(),
         ));
     }
     let body_text = resolve_body_text(input.body.as_deref(), input.body_file.as_deref())?;
@@ -1585,7 +1586,7 @@ fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<Str
     }
     let uses_pfx_identity =
         (mode.needs_sign() || mode.needs_encrypt()) && smime_config.pfx_path.is_some();
-    if input.pfx_password_stdin {
+    if input.pfx_pass_stdin {
         if input.dry_run {
             return Err(Error::Config(
                 "--pfx-pass-stdin cannot be used with --dry-run (dry-run does not read PKCS#12 passwords)".to_string(),
@@ -1611,8 +1612,8 @@ fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<Str
         let prepared = send_service::send_message(&transport, &params, !input.no_save_sent)?;
         send_output_from_prepared(&prepared, true, false, mode)
     } else {
-        let pfx_password = if input.pfx_password_stdin {
-            Some(read_pfx_password_stdin()?)
+        let pfx_password = if input.pfx_pass_stdin {
+            Some(read_pfx_pass_stdin()?)
         } else {
             None
         };
@@ -2826,6 +2827,739 @@ fn read_password_interactive() -> Result<String> {
     )
 }
 
+// ---------------------------------------------------------------------------
+// 草稿命令（P11b）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct DraftNewInput {
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc: Vec<String>,
+    subject: Option<String>,
+    body: Option<String>,
+    body_file: Option<PathBuf>,
+    html: bool,
+    attach: Vec<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+struct DraftEditInput {
+    target: String,
+    to: Option<Vec<String>>,
+    cc: Option<Vec<String>>,
+    bcc: Vec<String>,
+    subject: Option<String>,
+    body: Option<String>,
+    body_file: Option<PathBuf>,
+    html: bool,
+    text: bool,
+    attach: Vec<PathBuf>,
+    no_attach: bool,
+    by_id: bool,
+}
+
+#[derive(Debug, Default)]
+struct DraftSendInput {
+    target: String,
+    bcc: Vec<String>,
+    sign: bool,
+    encrypt: bool,
+    pfx: Option<PathBuf>,
+    pfx_pass_stdin: bool,
+    dry_run: bool,
+    by_id: bool,
+}
+
+#[derive(Debug, Default)]
+struct DraftDeleteInput {
+    target: String,
+    by_id: bool,
+    local: bool,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct DraftAttachmentOutput {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u32>,
+}
+
+impl DraftAttachmentOutput {
+    fn from_info(info: &draft_service::DraftAttachmentInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            size: info.size,
+        }
+    }
+
+    fn from_infos(infos: &[draft_service::DraftAttachmentInfo]) -> Vec<Self> {
+        infos.iter().map(Self::from_info).collect()
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DraftNewOutput {
+    operation: &'static str,
+    id: Option<i64>,
+    server_id: String,
+    folder: String,
+    folder_server_id: String,
+    subject: String,
+    body_is_html: bool,
+    attachments: Vec<DraftAttachmentOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+impl DraftNewOutput {
+    fn from_outcome(outcome: &draft_service::DraftNewOutcome) -> Self {
+        Self {
+            operation: "draft_new",
+            id: outcome.message_id,
+            server_id: outcome.server_id.clone(),
+            folder: outcome.folder.clone(),
+            folder_server_id: outcome.folder_server_id.clone(),
+            subject: outcome.subject.clone(),
+            body_is_html: outcome.body_is_html,
+            attachments: DraftAttachmentOutput::from_infos(&outcome.attachments),
+            sync_key: outcome.sync_key.clone(),
+            warning: outcome.warning.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DraftEditOutput {
+    operation: &'static str,
+    id: Option<i64>,
+    server_id: String,
+    old_server_id: String,
+    old_draft_deleted: bool,
+    folder: String,
+    folder_server_id: String,
+    subject: String,
+    body_is_html: bool,
+    attachments: Vec<DraftAttachmentOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+impl DraftEditOutput {
+    fn from_outcome(outcome: &draft_service::DraftEditOutcome) -> Self {
+        Self {
+            operation: "draft_edit",
+            id: outcome.message_id,
+            server_id: outcome.server_id.clone(),
+            old_server_id: outcome.old_server_id.clone(),
+            old_draft_deleted: outcome.old_draft_deleted,
+            folder: outcome.folder.clone(),
+            folder_server_id: outcome.folder_server_id.clone(),
+            subject: outcome.subject.clone(),
+            body_is_html: outcome.body_is_html,
+            attachments: DraftAttachmentOutput::from_infos(&outcome.attachments),
+            sync_key: outcome.sync_key.clone(),
+            warning: outcome.warning.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DraftDeleteOutput {
+    operation: &'static str,
+    id: i64,
+    server_id: String,
+    folder: String,
+    folder_server_id: String,
+    permanent: bool,
+    deleted: bool,
+    local_removed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+impl DraftDeleteOutput {
+    fn from_outcome(outcome: &draft_service::DraftDeleteOutcome) -> Self {
+        Self {
+            operation: "draft_delete",
+            id: outcome.message_id,
+            server_id: outcome.server_id.clone(),
+            folder: outcome.folder.clone(),
+            folder_server_id: outcome.folder_server_id.clone(),
+            permanent: outcome.deleted,
+            deleted: outcome.deleted,
+            local_removed: outcome.local_removed,
+            sync_key: outcome.sync_key.clone(),
+            warning: outcome.warning.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DraftSendOutput {
+    operation: &'static str,
+    sent: bool,
+    dry_run: bool,
+    draft_deleted: bool,
+    local_removed: bool,
+    id: i64,
+    server_id: String,
+    folder: String,
+    folder_server_id: String,
+    to: Vec<String>,
+    cc: Vec<String>,
+    bcc_count: usize,
+    subject: String,
+    body_is_html: bool,
+    attachments: Vec<DraftAttachmentOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+fn draft_mode_label(mode: SignMode) -> Option<String> {
+    if mode == SignMode::Plain {
+        None
+    } else {
+        Some(mode.as_str().to_string())
+    }
+}
+
+impl DraftSendOutput {
+    fn from_plan(plan: &draft_service::DraftSendPlan, mode: SignMode) -> Self {
+        Self {
+            operation: "draft_send",
+            sent: false,
+            dry_run: true,
+            draft_deleted: false,
+            local_removed: false,
+            id: plan.identity.message_id,
+            server_id: plan.identity.server_id.clone(),
+            folder: plan.folder.name.clone(),
+            folder_server_id: plan.folder.server_id.clone(),
+            to: plan.message.to_addrs.clone(),
+            cc: plan.message.cc_addrs.clone(),
+            bcc_count: plan.bcc.len(),
+            subject: plan.message.subject.clone().unwrap_or_default(),
+            body_is_html: plan.message.body_is_html,
+            attachments: DraftAttachmentOutput::from_infos(&plan.attachment_infos()),
+            mode: draft_mode_label(mode),
+            sync_key: None,
+            warning: None,
+        }
+    }
+
+    fn from_outcome(outcome: &draft_service::DraftSendOutcome) -> Self {
+        Self {
+            operation: "draft_send",
+            sent: outcome.sent,
+            dry_run: false,
+            draft_deleted: outcome.draft_deleted,
+            local_removed: outcome.local_removed,
+            id: outcome.message_id,
+            server_id: outcome.server_id.clone(),
+            folder: outcome.folder.clone(),
+            folder_server_id: outcome.folder_server_id.clone(),
+            to: outcome.to.clone(),
+            cc: outcome.cc.clone(),
+            bcc_count: outcome.bcc_count,
+            subject: outcome.subject.clone(),
+            body_is_html: outcome.body_is_html,
+            attachments: DraftAttachmentOutput::from_infos(&outcome.attachments),
+            mode: outcome.mode.clone(),
+            sync_key: outcome.sync_key.clone(),
+            warning: outcome.warning.clone(),
+        }
+    }
+}
+
+fn format_attachments_line(attachments: &[DraftAttachmentOutput]) -> String {
+    if attachments.is_empty() {
+        return "Attachments: 0\n".to_string();
+    }
+    let items: Vec<String> = attachments
+        .iter()
+        .map(|attachment| match attachment.size {
+            Some(size) => format!("{} ({} bytes)", sanitize_cell(&attachment.name), size),
+            None => sanitize_cell(&attachment.name),
+        })
+        .collect();
+    format!(
+        "Attachments: {} ({})\n",
+        attachments.len(),
+        items.join(", ")
+    )
+}
+
+fn format_draft_new_output(output: &DraftNewOutput) -> String {
+    let mut out = String::new();
+    let id = output
+        .id
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "(not saved locally)".to_string());
+    out.push_str(&format!(
+        "draft created: id {}, server_id {}\n",
+        id,
+        sanitize_cell(&output.server_id)
+    ));
+    out.push_str(&format!(
+        "Folder: {} ({})\n",
+        sanitize_cell(&output.folder),
+        sanitize_cell(&output.folder_server_id)
+    ));
+    out.push_str(&format!("Subject: {}\n", sanitize_cell(&output.subject)));
+    out.push_str(&format!("body_is_html={}\n", output.body_is_html));
+    out.push_str(&format_attachments_line(&output.attachments));
+    if let Some(warning) = &output.warning {
+        out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
+    }
+    out
+}
+
+fn format_draft_edit_output(output: &DraftEditOutput) -> String {
+    let mut out = String::new();
+    let id = output
+        .id
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "(not saved locally)".to_string());
+    out.push_str(&format!(
+        "draft edited: id {}, new server_id {}, old server_id {}\n",
+        id,
+        sanitize_cell(&output.server_id),
+        sanitize_cell(&output.old_server_id)
+    ));
+    out.push_str(&format!("old_draft_deleted={}\n", output.old_draft_deleted));
+    out.push_str(&format!(
+        "Folder: {} ({})\n",
+        sanitize_cell(&output.folder),
+        sanitize_cell(&output.folder_server_id)
+    ));
+    out.push_str(&format!("Subject: {}\n", sanitize_cell(&output.subject)));
+    out.push_str(&format!("body_is_html={}\n", output.body_is_html));
+    out.push_str(&format_attachments_line(&output.attachments));
+    if let Some(warning) = &output.warning {
+        out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
+    }
+    out
+}
+
+fn format_draft_delete_output(output: &DraftDeleteOutput) -> String {
+    let mut out = String::new();
+    if output.deleted {
+        out.push_str(&format!(
+            "draft deleted: id {}, server_id {}\n",
+            output.id,
+            sanitize_cell(&output.server_id)
+        ));
+    } else {
+        out.push_str(&format!(
+            "draft local row removed: id {}, server_id {}\n",
+            output.id,
+            sanitize_cell(&output.server_id)
+        ));
+    }
+    out.push_str(&format!(
+        "Folder: {} ({})\n",
+        sanitize_cell(&output.folder),
+        sanitize_cell(&output.folder_server_id)
+    ));
+    out.push_str(&format!("deleted={}\n", output.deleted));
+    out.push_str(&format!("local_removed={}\n", output.local_removed));
+    if let Some(warning) = &output.warning {
+        out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
+    }
+    out
+}
+
+fn format_draft_send_output(output: &DraftSendOutput) -> String {
+    let mut out = String::new();
+    if output.dry_run {
+        out.push_str("dry run: draft send plan, not sent\n");
+    } else {
+        out.push_str(&format!("sent={}\n", output.sent));
+        out.push_str(&format!("draft_deleted={}\n", output.draft_deleted));
+        out.push_str(&format!("local_removed={}\n", output.local_removed));
+    }
+    out.push_str(&format!(
+        "Draft: id {}, server_id {}\n",
+        output.id,
+        sanitize_cell(&output.server_id)
+    ));
+    out.push_str(&format!(
+        "Folder: {} ({})\n",
+        sanitize_cell(&output.folder),
+        sanitize_cell(&output.folder_server_id)
+    ));
+    if output.to.is_empty() {
+        out.push_str("To: (none)\n");
+    } else {
+        let to: Vec<String> = output.to.iter().map(|addr| sanitize_cell(addr)).collect();
+        out.push_str(&format!("To: {}\n", to.join(", ")));
+    }
+    if output.cc.is_empty() {
+        out.push_str("Cc: (none)\n");
+    } else {
+        let cc: Vec<String> = output.cc.iter().map(|addr| sanitize_cell(addr)).collect();
+        out.push_str(&format!("Cc: {}\n", cc.join(", ")));
+    }
+    // Bcc 永远只显示数量，不展示地址。
+    out.push_str(&format!("Bcc: {} recipient(s)\n", output.bcc_count));
+    out.push_str(&format!("Subject: {}\n", sanitize_cell(&output.subject)));
+    out.push_str(&format!("body_is_html={}\n", output.body_is_html));
+    out.push_str(&format_attachments_line(&output.attachments));
+    if let Some(mode) = &output.mode {
+        out.push_str(&format!("Mode: {}\n", sanitize_cell(mode)));
+    }
+    if let Some(warning) = &output.warning {
+        out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
+    }
+    out
+}
+
+fn resolve_optional_body_text(
+    body: Option<&str>,
+    body_file: Option<&Path>,
+) -> Result<Option<String>> {
+    match (body, body_file) {
+        (Some(text), None) => Ok(Some(text.to_string())),
+        (None, Some(path)) if path == Path::new("-") => {
+            let mut text = String::new();
+            std::io::stdin().lock().read_to_string(&mut text)?;
+            Ok(Some(text))
+        }
+        (None, Some(path)) => std::fs::read_to_string(path).map(Some).map_err(|err| {
+            Error::InvalidInput(format!(
+                "failed to read body file {}: {err}",
+                path.display()
+            ))
+        }),
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(Error::InvalidInput(
+            "--body and --body-file cannot be used together".to_string(),
+        )),
+    }
+}
+
+fn reject_draft_bcc(command: &str, bcc: &[String]) -> Result<()> {
+    if bcc.is_empty() {
+        return Ok(());
+    }
+    Err(Error::InvalidInput(format!(
+        "draft {command} does not support --bcc (EAS Sync does not return Bcc); \
+         use `eas-cli draft send <TARGET> --bcc <ADDR>` when sending the draft"
+    )))
+}
+
+fn run_draft_action(config_path: &Path, action: DraftAction, json: bool) -> Result<()> {
+    let text = match action {
+        DraftAction::New {
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+            body_file,
+            html,
+            attach,
+        } => execute_draft_new(
+            config_path,
+            &DraftNewInput {
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+                body_file,
+                html,
+                attach,
+            },
+            json,
+        )?,
+        DraftAction::Edit {
+            target,
+            to,
+            cc,
+            bcc,
+            subject,
+            body,
+            body_file,
+            html,
+            text,
+            attach,
+            no_attach,
+            by_id,
+        } => execute_draft_edit(
+            config_path,
+            &DraftEditInput {
+                target,
+                to,
+                cc,
+                bcc,
+                subject,
+                body,
+                body_file,
+                html,
+                text,
+                attach,
+                no_attach,
+                by_id,
+            },
+            json,
+        )?,
+        DraftAction::Send {
+            target,
+            bcc,
+            sign,
+            encrypt,
+            pfx,
+            pfx_pass_stdin,
+            dry_run,
+            by_id,
+        } => execute_draft_send(
+            config_path,
+            &DraftSendInput {
+                target,
+                bcc,
+                sign,
+                encrypt,
+                pfx,
+                pfx_pass_stdin,
+                dry_run,
+                by_id,
+            },
+            json,
+        )?,
+        DraftAction::Delete {
+            target,
+            by_id,
+            local,
+        } => execute_draft_delete(
+            config_path,
+            &DraftDeleteInput {
+                target,
+                by_id,
+                local,
+            },
+            json,
+        )?,
+    };
+    print!("{text}");
+    Ok(())
+}
+
+fn execute_draft_new(config_path: &Path, input: &DraftNewInput, json: bool) -> Result<String> {
+    reject_draft_bcc("new", &input.bcc)?;
+    if input.to.is_empty()
+        && input.cc.is_empty()
+        && input.subject.is_none()
+        && input.body.is_none()
+        && input.body_file.is_none()
+        && input.attach.is_empty()
+    {
+        return Err(Error::InvalidInput(
+            "draft new requires at least one field (--to/--cc/--subject/--body/--body-file/--attach)"
+                .to_string(),
+        ));
+    }
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let body = resolve_optional_body_text(input.body.as_deref(), input.body_file.as_deref())?
+        .unwrap_or_default();
+    let params = draft_service::DraftNewParams {
+        to: split_addresses(&input.to),
+        cc: split_addresses(&input.cc),
+        subject: input.subject.clone().unwrap_or_default(),
+        body,
+        html: input.html,
+        attachments: input.attach.clone(),
+    };
+    let store = open_store()?;
+    let local = local_account(&store, account)?;
+    // 本地校验/附件读取/MIME 构造在取密码前完成。
+    let prepared = draft_service::prepare_new(&store, local.id, &account.email, &params)?;
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+    let sync_options = sync_service::SyncOptions::from_sync_config(&config.sync);
+    let outcome = draft_service::execute_new(&store, &transport, &prepared, &sync_options)?;
+    let output = DraftNewOutput::from_outcome(&outcome);
+    if json {
+        Ok(format!("{}\n", to_json(&output)?))
+    } else {
+        Ok(format_draft_new_output(&output))
+    }
+}
+
+fn execute_draft_edit(config_path: &Path, input: &DraftEditInput, json: bool) -> Result<String> {
+    reject_draft_bcc("edit", &input.bcc)?;
+    if input.html && input.text {
+        return Err(Error::InvalidInput(
+            "--html and --text cannot be used together".to_string(),
+        ));
+    }
+    if input.no_attach && !input.attach.is_empty() {
+        return Err(Error::InvalidInput(
+            "--attach and --no-attach cannot be used together".to_string(),
+        ));
+    }
+    validate_target_input(&input.target, input.by_id)?;
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let body = resolve_optional_body_text(input.body.as_deref(), input.body_file.as_deref())?;
+    let attachments = if input.no_attach {
+        draft_service::DraftAttachmentEdit::Clear
+    } else if !input.attach.is_empty() {
+        draft_service::DraftAttachmentEdit::Replace(input.attach.clone())
+    } else {
+        draft_service::DraftAttachmentEdit::Keep
+    };
+    let html = if input.html {
+        Some(true)
+    } else if input.text {
+        Some(false)
+    } else {
+        None
+    };
+    let params = draft_service::DraftEditParams {
+        to: input.to.as_ref().map(|values| split_addresses(values)),
+        cc: input.cc.as_ref().map(|values| split_addresses(values)),
+        subject: input.subject.clone(),
+        body,
+        html,
+        attachments,
+    };
+    let store = open_store()?;
+    let local = local_account(&store, account)?;
+    // 本地校验/替换附件读取/字段与附件名校验在取密码前完成。
+    let prepared = draft_service::prepare_edit(
+        &store,
+        local.id,
+        &account.email,
+        &input.target,
+        input.by_id,
+        &params,
+    )?;
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+    let sync_options = sync_service::SyncOptions::from_sync_config(&config.sync);
+    let outcome = draft_service::execute_edit(&store, &transport, &prepared, &sync_options)?;
+    let output = DraftEditOutput::from_outcome(&outcome);
+    if json {
+        Ok(format!("{}\n", to_json(&output)?))
+    } else {
+        Ok(format_draft_edit_output(&output))
+    }
+}
+
+fn execute_draft_send(config_path: &Path, input: &DraftSendInput, json: bool) -> Result<String> {
+    validate_target_input(&input.target, input.by_id)?;
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let mode = send_service::resolve_send_mode(input.sign, input.encrypt, &config.smime);
+    let mut smime_config = config.smime.clone();
+    if let Some(pfx) = &input.pfx {
+        smime_config.pfx_path = Some(pfx.clone());
+    }
+    let uses_pfx_identity =
+        (mode.needs_sign() || mode.needs_encrypt()) && smime_config.pfx_path.is_some();
+    if input.pfx_pass_stdin {
+        if input.dry_run {
+            return Err(Error::Config(
+                "--pfx-pass-stdin cannot be used with --dry-run (dry-run does not read PKCS#12 passwords)"
+                    .to_string(),
+            ));
+        }
+        if !uses_pfx_identity {
+            return Err(Error::Config(
+                "--pfx-pass-stdin requires S/MIME signing or encryption with a PKCS#12 identity (--pfx or [smime] pfx_path)"
+                    .to_string(),
+            ));
+        }
+    }
+    let store = open_store()?;
+    let local = local_account(&store, account)?;
+    let plan = draft_service::prepare_send(
+        &store,
+        local.id,
+        &account.email,
+        &input.target,
+        input.by_id,
+        split_addresses(&input.bcc),
+    )?;
+    if input.dry_run {
+        let output = DraftSendOutput::from_plan(&plan, mode);
+        return if json {
+            Ok(format!("{}\n", to_json(&output)?))
+        } else {
+            Ok(format_draft_send_output(&output))
+        };
+    }
+    let sync_options = sync_service::SyncOptions::from_sync_config(&config.sync);
+    let pfx_password = if input.pfx_pass_stdin {
+        Some(read_pfx_pass_stdin()?)
+    } else {
+        None
+    };
+    let (_source, password) = keychain::resolve_password(&account.email)?;
+    let transport = Transport::new(TransportConfig::from_account(account, &password));
+    let runner = SystemRunner;
+    let now = chrono::Utc::now();
+    let outcome = draft_service::execute_send(
+        &store,
+        &transport,
+        &transport,
+        &runner,
+        &plan,
+        mode,
+        &smime_config,
+        pfx_password.as_deref(),
+        now,
+        true,
+        &sync_options,
+    )?;
+    let output = DraftSendOutput::from_outcome(&outcome);
+    if json {
+        Ok(format!("{}\n", to_json(&output)?))
+    } else {
+        Ok(format_draft_send_output(&output))
+    }
+}
+
+fn execute_draft_delete(
+    config_path: &Path,
+    input: &DraftDeleteInput,
+    json: bool,
+) -> Result<String> {
+    validate_target_input(&input.target, input.by_id)?;
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let store = open_store()?;
+    let local = local_account(&store, account)?;
+    let prepared = draft_service::prepare_delete(&store, local.id, &input.target, input.by_id)?;
+    let outcome = if input.local {
+        draft_service::execute_delete_local_only(&store, &prepared)?
+    } else {
+        let (_source, password) = keychain::resolve_password(&account.email)?;
+        let transport = Transport::new(TransportConfig::from_account(account, &password));
+        let sync_options = sync_service::SyncOptions::from_sync_config(&config.sync);
+        draft_service::execute_delete(&store, &transport, &prepared, &sync_options)?
+    };
+    let output = DraftDeleteOutput::from_outcome(&outcome);
+    if json {
+        Ok(format!("{}\n", to_json(&output)?))
+    } else {
+        Ok(format_draft_delete_output(&output))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3528,6 +4262,7 @@ mod tests {
             body_state: "full".to_string(),
             body_html: None,
             html_state: "missing".to_string(),
+            body_is_html: false,
             has_attachments: false,
             smime: None,
             attachments: vec![],
@@ -5242,7 +5977,7 @@ mod tests {
             sign: input.sign,
             encrypt: input.encrypt,
             pfx: input.pfx.clone(),
-            pfx_password_stdin: input.pfx_password_stdin,
+            pfx_pass_stdin: input.pfx_pass_stdin,
         }
     }
 
@@ -5256,13 +5991,13 @@ mod tests {
             body_file: Some(PathBuf::from("-")),
             dry_run: true,
             sign: true,
-            pfx_password_stdin: true,
+            pfx_pass_stdin: true,
             ..SendInput::default()
         };
         let err = execute_send(&path, &input, false).expect_err("stdin conflict");
         assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
         let message = err.to_string();
-        assert!(message.contains("--pfx-password-stdin"), "{message}");
+        assert!(message.contains("--pfx-pass-stdin"), "{message}");
         assert!(message.contains("--body-file -"), "{message}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5278,7 +6013,7 @@ mod tests {
                 body: Some("hello".to_string()),
                 dry_run,
                 sign,
-                pfx_password_stdin: true,
+                pfx_pass_stdin: true,
                 ..SendInput::default()
             };
             let err = execute_send(&path, &input, false).expect_err("unused pfx stdin");
@@ -5854,5 +6589,593 @@ mod tests {
         assert!(calls.borrow().is_empty());
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+    #[test]
+    fn cli_parses_draft_subcommands_and_option_rules() {
+        let cli = Cli::try_parse_from([
+            "eas-cli",
+            "draft",
+            "new",
+            "--to",
+            "a@example.com,b@example.com",
+            "--to",
+            "c@example.com",
+            "--cc",
+            "d@example.com",
+            "--subject",
+            "s",
+            "--body",
+            "hi",
+            "--html",
+            "--attach",
+            "/tmp/a.txt",
+        ])
+        .expect("parse draft new");
+        match cli.command {
+            Command::Draft {
+                action:
+                    DraftAction::New {
+                        to,
+                        cc,
+                        bcc,
+                        subject,
+                        body,
+                        body_file,
+                        html,
+                        attach,
+                    },
+            } => {
+                assert_eq!(to, vec!["a@example.com", "b@example.com", "c@example.com"]);
+                assert_eq!(cc, vec!["d@example.com"]);
+                assert!(bcc.is_empty());
+                assert_eq!(subject.as_deref(), Some("s"));
+                assert_eq!(body.as_deref(), Some("hi"));
+                assert!(body_file.is_none());
+                assert!(html);
+                assert_eq!(attach, vec![PathBuf::from("/tmp/a.txt")]);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "eas-cli",
+            "draft",
+            "edit",
+            "2",
+            "--to",
+            "",
+            "--subject",
+            "",
+            "--html",
+            "--attach",
+            "x",
+            "--attach",
+            "y",
+            "--id",
+        ])
+        .expect("parse draft edit");
+        match cli.command {
+            Command::Draft {
+                action:
+                    DraftAction::Edit {
+                        target,
+                        to,
+                        cc,
+                        bcc,
+                        subject,
+                        body,
+                        body_file,
+                        html,
+                        text,
+                        attach,
+                        no_attach,
+                        by_id,
+                    },
+            } => {
+                assert_eq!(target, "2");
+                let to = to.expect("to present");
+                assert!(split_addresses(&to).is_empty(), "empty --to clears: {to:?}");
+                assert!(cc.is_none());
+                assert!(bcc.is_empty());
+                assert_eq!(subject.as_deref(), Some(""));
+                assert!(body.is_none());
+                assert!(body_file.is_none());
+                assert!(html);
+                assert!(!text);
+                assert_eq!(attach, vec![PathBuf::from("x"), PathBuf::from("y")]);
+                assert!(!no_attach);
+                assert!(by_id);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "eas-cli",
+            "draft",
+            "send",
+            "3",
+            "--bcc",
+            "secret1@example.com,secret2@example.com",
+            "--sign",
+            "--encrypt",
+            "--pfx",
+            "/tmp/id.pfx",
+            "--pfx-pass-stdin",
+            "--dry-run",
+            "--id",
+        ])
+        .expect("parse draft send");
+        match cli.command {
+            Command::Draft {
+                action:
+                    DraftAction::Send {
+                        target,
+                        bcc,
+                        sign,
+                        encrypt,
+                        pfx,
+                        pfx_pass_stdin,
+                        dry_run,
+                        by_id,
+                    },
+            } => {
+                assert_eq!(target, "3");
+                assert_eq!(bcc, vec!["secret1@example.com", "secret2@example.com"]);
+                assert!(sign);
+                assert!(encrypt);
+                assert_eq!(pfx, Some(PathBuf::from("/tmp/id.pfx")));
+                assert!(pfx_pass_stdin);
+                assert!(dry_run);
+                assert!(by_id);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["eas-cli", "draft", "delete", "4", "--id"])
+            .expect("parse draft delete");
+        match cli.command {
+            Command::Draft {
+                action: DraftAction::Delete { target, by_id, .. },
+            } => {
+                assert_eq!(target, "4");
+                assert!(by_id);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["eas-cli", "draft", "new", "--body", "a"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "eas-cli",
+            "draft",
+            "new",
+            "--body",
+            "a",
+            "--body-file",
+            "b"
+        ])
+        .is_err());
+        assert!(
+            Cli::try_parse_from(["eas-cli", "draft", "edit", "1", "--html", "--text"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "eas-cli",
+            "draft",
+            "edit",
+            "1",
+            "--attach",
+            "a",
+            "--no-attach"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "eas-cli",
+            "draft",
+            "edit",
+            "1",
+            "--body",
+            "a",
+            "--body-file",
+            "b"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn draft_new_edit_reject_bcc_and_new_requires_a_field_before_network_or_config() {
+        let missing = Path::new("/nonexistent/eas-cli-draft-test.toml");
+        let err = execute_draft_new(missing, &DraftNewInput::default(), false)
+            .expect_err("draft new with no fields");
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        assert!(err.to_string().contains("at least one field"));
+
+        let secret = "secret-bcc@example.com";
+        let err = execute_draft_new(
+            missing,
+            &DraftNewInput {
+                to: vec!["to@example.com".to_string()],
+                bcc: vec![secret.to_string()],
+                ..Default::default()
+            },
+            false,
+        )
+        .expect_err("draft new rejects bcc");
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        let text = err.to_string();
+        assert!(text.contains("draft send <TARGET> --bcc"), "{text}");
+        assert!(!text.contains(secret), "must not echo bcc address: {text}");
+
+        let err = execute_draft_edit(
+            missing,
+            &DraftEditInput {
+                target: "1".to_string(),
+                bcc: vec![secret.to_string()],
+                ..Default::default()
+            },
+            false,
+        )
+        .expect_err("draft edit rejects bcc");
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        let text = err.to_string();
+        assert!(text.contains("draft send <TARGET> --bcc"), "{text}");
+        assert!(!text.contains(secret), "must not echo bcc address: {text}");
+
+        // 非法 target 在加载配置之前就报错。
+        let err = execute_draft_edit(
+            missing,
+            &DraftEditInput {
+                target: "not-a-sequence".to_string(),
+                subject: Some("x".to_string()),
+                ..Default::default()
+            },
+            false,
+        )
+        .expect_err("invalid target");
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn draft_new_edit_delete_outputs_include_json_fields_and_human_status() {
+        let new_outcome = draft_service::DraftNewOutcome {
+            message_id: Some(11),
+            server_id: "2:add-1".to_string(),
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            subject: "Hello".to_string(),
+            body_is_html: true,
+            attachments: vec![draft_service::DraftAttachmentInfo {
+                name: "note.txt".to_string(),
+                size: Some(5),
+            }],
+            sync_key: Some("sk-new".to_string()),
+            warning: None,
+        };
+        let output = DraftNewOutput::from_outcome(&new_outcome);
+        let json = to_json(&output).expect("new json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse new json");
+        assert_eq!(value["operation"], "draft_new");
+        assert_eq!(value["id"], 11);
+        assert_eq!(value["server_id"], "2:add-1");
+        assert_eq!(value["folder"], "草稿箱");
+        assert_eq!(value["folder_server_id"], "2");
+        assert_eq!(value["subject"], "Hello");
+        assert_eq!(value["body_is_html"], true);
+        assert_eq!(value["attachments"][0]["name"], "note.txt");
+        assert_eq!(value["attachments"][0]["size"], 5);
+        assert_eq!(value["sync_key"], "sk-new");
+        assert!(value.get("warning").is_none());
+        let human = format_draft_new_output(&output);
+        assert!(human.contains("draft created: id 11, server_id 2:add-1"));
+        assert!(human.contains("Folder: 草稿箱 (2)"));
+        assert!(human.contains("Subject: Hello"));
+        assert!(human.contains("body_is_html=true"));
+        assert!(human.contains("Attachments: 1 (note.txt (5 bytes))"));
+
+        let edit_outcome = draft_service::DraftEditOutcome {
+            message_id: Some(12),
+            server_id: "2:add-2".to_string(),
+            old_server_id: "2:add-1".to_string(),
+            old_draft_deleted: false,
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            subject: "Hello 2".to_string(),
+            body_is_html: false,
+            attachments: vec![],
+            sync_key: Some("sk-edit".to_string()),
+            warning: Some(
+                "new draft saved but deleting old draft failed; old draft remains".to_string(),
+            ),
+        };
+        let output = DraftEditOutput::from_outcome(&edit_outcome);
+        let json = to_json(&output).expect("edit json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse edit json");
+        assert_eq!(value["operation"], "draft_edit");
+        assert_eq!(value["id"], 12);
+        assert_eq!(value["server_id"], "2:add-2");
+        assert_eq!(value["old_server_id"], "2:add-1");
+        assert_eq!(value["old_draft_deleted"], false);
+        assert_eq!(value["folder"], "草稿箱");
+        assert_eq!(value["folder_server_id"], "2");
+        assert_eq!(value["subject"], "Hello 2");
+        assert_eq!(value["body_is_html"], false);
+        assert_eq!(value["sync_key"], "sk-edit");
+        assert_eq!(
+            value["warning"],
+            "new draft saved but deleting old draft failed; old draft remains"
+        );
+        let human = format_draft_edit_output(&output);
+        assert!(human.contains("draft edited: id 12, new server_id 2:add-2, old server_id 2:add-1"));
+        assert!(human.contains("old_draft_deleted=false"));
+        assert!(human.contains("body_is_html=false"));
+        assert!(human.contains("Attachments: 0"));
+        assert!(human.contains("warning: new draft saved"));
+
+        let delete_outcome = draft_service::DraftDeleteOutcome {
+            message_id: 12,
+            server_id: "2:add-2".to_string(),
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            sync_key: Some("sk-delete".to_string()),
+            deleted: true,
+            local_removed: true,
+            warning: None,
+        };
+        let output = DraftDeleteOutput::from_outcome(&delete_outcome);
+        let json = to_json(&output).expect("delete json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse delete json");
+        assert_eq!(value["operation"], "draft_delete");
+        assert_eq!(value["id"], 12);
+        assert_eq!(value["server_id"], "2:add-2");
+        assert_eq!(value["folder"], "草稿箱");
+        assert_eq!(value["folder_server_id"], "2");
+        assert_eq!(value["permanent"], true);
+        assert_eq!(value["sync_key"], "sk-delete");
+        let human = format_draft_delete_output(&output);
+        assert!(human.contains("draft deleted: id 12, server_id 2:add-2"));
+        assert!(human.contains("Folder: 草稿箱 (2)"));
+    }
+
+    #[test]
+    fn draft_send_dry_run_and_partial_failure_outputs_never_leak_bcc_addresses() {
+        let folder = crate::store::StoredFolder {
+            id: 1,
+            account_id: 1,
+            server_id: "2".to_string(),
+            parent_id: "0".to_string(),
+            name: "草稿箱".to_string(),
+            folder_type: 3,
+            last_sync: None,
+        };
+        let mut message = sample_stored_message(21);
+        message.to_addrs = vec!["to@example.com".to_string()];
+        message.cc_addrs = vec!["cc@example.com".to_string()];
+        message.subject = Some("Quarterly".to_string());
+        let identity = crate::store::MessageIdentity::new(1, &message);
+        let plan = draft_service::DraftSendPlan {
+            account_id: 1,
+            folder,
+            identity,
+            message,
+            from: "me@example.com".to_string(),
+            bcc: vec![
+                "secret-bcc-1@example.com".to_string(),
+                "secret-bcc-2@example.com".to_string(),
+            ],
+        };
+        let output = DraftSendOutput::from_plan(&plan, SignMode::Plain);
+        let json = to_json(&output).expect("send plan json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse send plan json");
+        assert_eq!(value["operation"], "draft_send");
+        assert_eq!(value["sent"], false);
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["draft_deleted"], false);
+        assert_eq!(value["local_removed"], false);
+        assert_eq!(value["id"], 21);
+        assert_eq!(value["server_id"], "1:msg21");
+        assert_eq!(value["folder"], "草稿箱");
+        assert_eq!(value["folder_server_id"], "2");
+        assert_eq!(value["to"][0], "to@example.com");
+        assert_eq!(value["cc"][0], "cc@example.com");
+        assert_eq!(value["bcc_count"], 2);
+        assert_eq!(value["subject"], "Quarterly");
+        assert_eq!(value["body_is_html"], false);
+        assert!(value.get("mode").is_none());
+        assert!(value.get("warning").is_none());
+        assert!(!json.contains("secret-bcc"), "json leaked bcc: {json}");
+        let human = format_draft_send_output(&output);
+        assert!(human.contains("dry run: draft send plan, not sent"));
+        assert!(human.contains("Bcc: 2 recipient(s)"));
+        assert!(human.contains("To: to@example.com"));
+        assert!(human.contains("Cc: cc@example.com"));
+        assert!(!human.contains("secret-bcc"), "human leaked bcc: {human}");
+
+        // 带 S/MIME mode 的 dry-run 输出 mode 字段。
+        let signed = DraftSendOutput::from_plan(&plan, SignMode::SignEncrypt);
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&signed).expect("signed json")).expect("parse");
+        assert_eq!(value["mode"], "sign_encrypt");
+
+        let warning = "message sent but deleting draft failed; do not re-run draft send; \
+                       delete manually with `eas-cli draft delete 21 --id`";
+        let outcome = draft_service::DraftSendOutcome {
+            message_id: 21,
+            server_id: "1:msg21".to_string(),
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            to: vec!["to@example.com".to_string()],
+            cc: vec!["cc@example.com".to_string()],
+            bcc_count: 2,
+            subject: "Quarterly".to_string(),
+            body_is_html: true,
+            attachments: vec![draft_service::DraftAttachmentInfo {
+                name: "report.pdf".to_string(),
+                size: Some(42),
+            }],
+            mode: Some("sign".to_string()),
+            sent: true,
+            draft_deleted: false,
+            local_removed: false,
+            sync_key: Some("sk-send".to_string()),
+            warning: Some(warning.to_string()),
+        };
+        let output = DraftSendOutput::from_outcome(&outcome);
+        let json = to_json(&output).expect("send outcome json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse outcome json");
+        assert_eq!(value["operation"], "draft_send");
+        assert_eq!(value["sent"], true);
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["draft_deleted"], false);
+        assert_eq!(value["local_removed"], false);
+        assert_eq!(value["id"], 21);
+        assert_eq!(value["server_id"], "1:msg21");
+        assert_eq!(value["folder"], "草稿箱");
+        assert_eq!(value["folder_server_id"], "2");
+        assert_eq!(value["to"][0], "to@example.com");
+        assert_eq!(value["cc"][0], "cc@example.com");
+        assert_eq!(value["bcc_count"], 2);
+        assert_eq!(value["subject"], "Quarterly");
+        assert_eq!(value["body_is_html"], true);
+        assert_eq!(value["attachments"][0]["name"], "report.pdf");
+        assert_eq!(value["attachments"][0]["size"], 42);
+        assert_eq!(value["mode"], "sign");
+        assert_eq!(value["sync_key"], "sk-send");
+        assert_eq!(value["warning"], warning);
+        assert!(!json.contains("secret-bcc"));
+        let human = format_draft_send_output(&output);
+        assert!(human.contains("sent=true"));
+        assert!(human.contains("draft_deleted=false"));
+        assert!(human.contains("local_removed=false"));
+        assert!(human.contains("Bcc: 2 recipient(s)"));
+        assert!(human.contains("Mode: sign"));
+        assert!(human.contains("warning: message sent but deleting draft failed"));
+        assert!(!human.contains("secret-bcc"));
+    }
+
+    #[test]
+    fn draft_send_output_reports_local_removed_true_and_false_with_recovery_warning() {
+        let mut outcome = draft_service::DraftSendOutcome {
+            message_id: 31,
+            server_id: "2:msg31".to_string(),
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            to: vec!["to@example.com".to_string()],
+            cc: Vec::new(),
+            bcc_count: 0,
+            subject: "Local cleanup".to_string(),
+            body_is_html: false,
+            attachments: Vec::new(),
+            mode: None,
+            sent: true,
+            draft_deleted: true,
+            local_removed: false,
+            sync_key: Some("sk-31".to_string()),
+            warning: Some(
+                "message was sent and the draft was deleted on server, but removing the local draft row failed; \
+                 do not re-run `draft send`. Run `eas-cli draft delete 2:msg31 --id --local` to purge the stale local row."
+                    .to_string(),
+            ),
+        };
+        let output = DraftSendOutput::from_outcome(&outcome);
+        let json = to_json(&output).expect("local cleanup json");
+        let value: serde_json::Value =
+            serde_json::from_str(&json).expect("parse local cleanup json");
+        assert_eq!(value["sent"], true);
+        assert_eq!(value["draft_deleted"], true);
+        assert_eq!(value["local_removed"], false);
+        assert!(value["warning"]
+            .as_str()
+            .unwrap()
+            .contains("draft delete 2:msg31 --id --local"));
+        let human = format_draft_send_output(&output);
+        assert!(human.contains("sent=true\n"), "{human}");
+        assert!(human.contains("draft_deleted=true\n"), "{human}");
+        assert!(human.contains("local_removed=false\n"), "{human}");
+        assert!(
+            human.contains("warning: message was sent and the draft was deleted on server"),
+            "{human}"
+        );
+        assert!(
+            human.contains("eas-cli draft delete 2:msg31 --id --local"),
+            "{human}"
+        );
+
+        // 正常发送并清理本地行：local_removed=true 且无 warning。
+        outcome.local_removed = true;
+        outcome.warning = None;
+        let output = DraftSendOutput::from_outcome(&outcome);
+        let json = to_json(&output).expect("normal json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse normal json");
+        assert_eq!(value["draft_deleted"], true);
+        assert_eq!(value["local_removed"], true);
+        assert!(value.get("warning").is_none(), "{value}");
+        let human = format_draft_send_output(&output);
+        assert!(human.contains("local_removed=true\n"), "{human}");
+        assert!(!human.contains("warning:"), "{human}");
+    }
+    #[test]
+    fn draft_partial_and_local_recovery_outputs_are_nullable_and_explicit() {
+        let new_outcome = draft_service::DraftNewOutcome {
+            message_id: None,
+            server_id: "2:add-9".to_string(),
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            subject: "Partial".to_string(),
+            body_is_html: false,
+            attachments: Vec::new(),
+            sync_key: Some("sk-new".to_string()),
+            warning: Some("draft 2:add-9 was created on server; Do not retry".to_string()),
+        };
+        let output = DraftNewOutput::from_outcome(&new_outcome);
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&output).expect("new json")).expect("parse new json");
+        assert!(value["id"].is_null());
+        assert_eq!(value["server_id"], "2:add-9");
+        let human = format_draft_new_output(&output);
+        assert!(human.contains("(not saved locally)"), "{human}");
+        assert!(human.contains("warning: "), "{human}");
+
+        let edit_outcome = draft_service::DraftEditOutcome {
+            message_id: None,
+            server_id: "2:add-10".to_string(),
+            old_server_id: "2:old".to_string(),
+            old_draft_deleted: false,
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            subject: "Partial edit".to_string(),
+            body_is_html: false,
+            attachments: Vec::new(),
+            sync_key: Some("sk-edit".to_string()),
+            warning: Some("new draft created locally failed; Do not retry".to_string()),
+        };
+        let output = DraftEditOutput::from_outcome(&edit_outcome);
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&output).expect("edit json")).expect("parse edit json");
+        assert!(value["id"].is_null());
+        assert_eq!(value["old_draft_deleted"], false);
+        let human = format_draft_edit_output(&output);
+        assert!(human.contains("old_draft_deleted=false"), "{human}");
+        assert!(human.contains("(not saved locally)"), "{human}");
+
+        let delete_outcome = draft_service::DraftDeleteOutcome {
+            message_id: 44,
+            server_id: "2:old".to_string(),
+            folder: "草稿箱".to_string(),
+            folder_server_id: "2".to_string(),
+            sync_key: None,
+            deleted: false,
+            local_removed: true,
+            warning: Some("removed local draft row without contacting server".to_string()),
+        };
+        let output = DraftDeleteOutput::from_outcome(&delete_outcome);
+        let value: serde_json::Value =
+            serde_json::from_str(&to_json(&output).expect("delete json"))
+                .expect("parse delete json");
+        assert_eq!(value["permanent"], false);
+        assert_eq!(value["deleted"], false);
+        assert_eq!(value["local_removed"], true);
+        let human = format_draft_delete_output(&output);
+        assert!(human.contains("draft local row removed"), "{human}");
+        assert!(human.contains("deleted=false"), "{human}");
+        assert!(human.contains("local_removed=true"), "{human}");
+        assert!(human.contains("warning: "), "{human}");
     }
 }

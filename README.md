@@ -1,6 +1,6 @@
 # eas-cli
 
-用 Rust 写的 macOS / Windows 命令行邮件客户端，通过 **EAS 12.0**（Exchange ActiveSync）访问邮箱：同步、长轮询监听、本地查看/搜索、附件下载、发信、已读/移动/删除、S/MIME 收信解密/验签与发信签名/加密。
+用 Rust 写的 macOS / Windows 命令行邮件客户端，通过 **EAS 12.0**（Exchange ActiveSync）访问邮箱：同步、长轮询监听、本地查看/搜索、附件下载、发信、草稿、已读/移动/删除、S/MIME 收信解密/验签与发信签名/加密。
 
 - 设计文档：[DESIGN.md](DESIGN.md)
 - 开发计划与验收记录：[PLAN.md](PLAN.md)
@@ -12,6 +12,7 @@
 - 同步与查看：`folders`、`sync`（增量、`--all`、进度与耗时、`--quiet`）、`watch`（Ping 长轮询，有变化时自动对变化文件夹增量同步；`--heartbeat`、`--all`、`-f`、`--once`、`--json` NDJSON）、`list`、`search`、`read`（正文不全时自动 ItemOperations Fetch；纯文本缺失/为空时自动 Fetch HTML 并转成可读文本；`--html` 查看原始 HTML）、`show`（按序号查看 id/server_id 等元信息，不输出正文、不联网）。`list`/`read` 及邮件命令默认按文件夹内由新到旧的动态**顺序序号**定位（1 = 最新）；`--id` 仍可按本地 message id / ServerId 前缀定位。
 - 附件：`attachments`、`download`（安全文件名、重名去重、原子写入）。
 - 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`）。
+- 草稿：`draft new/edit/send/delete`（草稿箱创建、替换式编辑、发送、永久删除；固定操作草稿箱 Type=3，详见下方示例）。
 - 状态变更：`mark`（已读/未读）、`move`、`delete`（默认移入已删除，`--permanent` 永久删除）。
 - S/MIME 收信：自动检测 `smime.p7m`（加密）/ `smime.p7s`（签名），`read` / `smime show` 解密/验签后展示正文与签名者摘要（macOS 登录钥匙串 / Windows `CurrentUser\My` 原生证书库，或 pfx + openssl）；不把解密明文写回数据库。
 - S/MIME 发信：`certs` 查询/缓存收件人证书（GAL ResolveRecipients），`send --sign` / `--encrypt` / `--sign --encrypt` 生成 CMS 签名/加密邮件；Windows 未配置 pfx 时签名/加密走原生 CryptoAPI；缺任一收件人有效证书时报错不发送。
@@ -123,6 +124,18 @@ eas-cli send --to bob@example.com --bcc secret@example.com --subject "hi" --body
 # 注意：EAS raw SendMail 没有独立信封参数，Bcc 地址会写入提交给服务器的 raw MIME 头以完成路由；
 # CLI 输出（human/JSON/dry-run）只显示 Bcc 数量，不展示地址。
 
+# 草稿（固定操作草稿箱 Type=3，不使用 -f；TARGET 默认草稿箱顺序序号 1=最新，--id 按本地 id/ServerId 前缀）
+eas-cli draft new --to bob@example.com --subject "草稿主题" --body "draft body"
+eas-cli draft new --to bob@example.com --subject "HTML 草稿" --body "<b>hi</b>" --html --attach a.pdf
+eas-cli draft edit 1 --subject "改后主题" --body "edited body"
+eas-cli draft edit 1 --cc "" --text --no-attach   # 空字符串清空字段；切换纯文本；清空附件
+eas-cli draft send 1 --dry-run                     # 只输出发送计划，不联网、不取密码
+eas-cli draft send 1 --bcc secret@example.com      # 复用 SendMail/S/MIME 管线；成功后永久删除草稿
+eas-cli draft delete 1                             # 永久删除草稿（DeletesAsMoves=0，不进已删除；注意 seq 漂移，脚本用 --id）
+# 注意：EAS Sync Change 对草稿内容不生效，draft edit 采用“Add 新 MIME 草稿 + Delete 旧草稿”，成功后
+# ServerId 会变化；Add 成功但删旧草稿失败时退出码仍为 0（old_draft_deleted=false + warning），不要重试 Add。
+# draft new/edit 不支持 --bcc（服务器不回传 Bcc）；--bcc 仅 draft send 本次发送生效且输出只显示数量。
+
 # 状态变更（成功后才更新本地库；失败不改本地状态）
 eas-cli mark 1 --read
 eas-cli mark 1 --unread
@@ -214,7 +227,8 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - `watch` 在 Ping 遇到 HTTP 5xx 时按非幂等请求失败退出（不会无限重试）；网络错误会指数退避重试（`--once` 不重试）。
 - `watch` 对每个变化的文件夹分别调用一次增量 `sync`（每个文件夹会先做一次 `FolderSync` 刷新文件夹表）。
 - HTML 正文默认按简化 HTML→文本转换展示（去 script/style、实体解码、块级换行、表格分隔等）；纯图片/仅 `<img>` 且无文字的 HTML 转换结果可能为空，可用 `read --html` 查看原始 HTML。
-- 数据库 schema v1→v2 自动迁移（新增 `body_html` / `html_state` 列，旧数据保留）。
+- 草稿：`draft edit` 是替换式编辑（`Sync Change` 对草稿内容不生效），成功后 ServerId 改变，旧草稿被永久删除；多客户端并发编辑同一草稿为 last-write-wins。`draft new/edit` 不支持 `--bcc`（服务器 Sync 不回传 Bcc）；`--bcc` 仅 `draft send` 本次发送生效。外部 S/MIME 草稿不支持 `draft edit`/`draft send`（`draft delete` 可删）。服务器不回传草稿原生正文类型，HTML/纯文本由本地 `body_is_html` 记录或按 ItemOperations Fetch Type 1/2 内容差异判断；草稿正文被 Sync 截断时，`draft send/edit` 会按需 Fetch 全文；草稿附件始终按当前 `FileReference` Fetch（不信任本地缓存），取不到则拒绝操作。远端已成功但本地清理失败时按 warning 用 `draft delete <server_id> --id --local` 清理本地陈旧行（不联网）。
+- 数据库 schema v1→v2 自动迁移（新增 `body_html` / `html_state` 列，旧数据保留）；v2→v3 自动迁移（新增 `body_is_html` 列，旧数据保留）。
 
 ## 开发与测试
 

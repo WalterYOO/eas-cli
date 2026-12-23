@@ -266,6 +266,26 @@ fn ambiguous_attachment_error(
     ))
 }
 
+/// 读取草稿现有附件字节：始终按 `file_reference` 用 ItemOperations Fetch 取回。
+///
+/// 草稿发送/编辑不能信任本地缓存路径（相对路径、符号链接替换、同名不同
+/// FileReference 都可能指向无关文件），因此不使用 `local_path`，确保字节与
+/// 当前 FileReference 绑定。不修改数据库/文件。
+pub(crate) fn load_draft_attachment_bytes(
+    transport: &dyn CommandTransport,
+    attachment: &StoredAttachment,
+) -> Result<Vec<u8>> {
+    if attachment.file_reference.trim().is_empty() {
+        return Err(Error::Config(
+            "draft attachment metadata is missing a FileReference; run `eas-cli sync -f 草稿箱` before editing or sending"
+                .to_string(),
+        ));
+    }
+    let request = item_ops::build_fetch_attachment_request(&attachment.file_reference)?;
+    let response = transport.post("ItemOperations", &request, true)?;
+    item_ops::parse_fetch_attachment_response(&response)
+}
+
 /// 通过 ItemOperations Fetch 下载附件并落盘，更新 DB `attachment.local_path`。
 ///
 /// - 仅接受已解析的完整消息身份，并在 Fetch 前后与 DB 写入时精确校验（id 复用/
@@ -354,7 +374,27 @@ fn download_attachment_impl<F: FnOnce()>(
     // “选择路径 → 备份/写入 → 更新 DB/回滚”全流程。
     let fresh_message = require_message_exact(store, expected)?;
     let attachment = require_current_attachment(&fresh_message, &attachment, expected)?;
-    let target = choose_target_path(&fresh_message, &attachment, out_path, attachments_dir)?;
+    let target = choose_target_path(
+        &fresh_message,
+        &attachment,
+        explicit_target.as_deref(),
+        attachments_dir,
+    )?;
+    let target = if target.is_absolute() {
+        target
+    } else {
+        std::env::current_dir()
+            .map_err(|err| {
+                io_with_context(
+                    format!(
+                        "failed to resolve current directory for {}",
+                        target.display()
+                    ),
+                    err,
+                )
+            })?
+            .join(&target)
+    };
     let path_string = target.to_str().map(str::to_string).ok_or_else(|| {
         Error::Config(format!(
             "output path is not valid UTF-8: {}",

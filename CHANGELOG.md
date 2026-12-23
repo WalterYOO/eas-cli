@@ -5,6 +5,24 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- 草稿功能（P11b）：
+  - 新增 `eas-cli draft new/edit/send/delete`，固定操作草稿箱（Folder Type=3，不写死 server_id），`TARGET` 默认草稿箱顺序序号、`--id` 按本地 id/ServerId 前缀解析。
+  - 草稿写入采用 EAS 12.0 实测可用方式：`Sync Add` + `AirSyncBase.Body{Type=4}` 完整 RFC 822 MIME（`ClientId` 回显匹配、严格校验整体/逐项 Status 与 SyncKey，失效 SyncKey 不重放 Add）；支持纯文本/HTML 正文与 `multipart/mixed` 附件；`draft new/edit` 不支持 `--bcc`（服务器不回传），`draft send --bcc` 仅本次生效且输出只显示数量。
+  - `draft edit` 为替换式编辑（`Sync Change` 对草稿内容不生效）：`Sync Add` 新 MIME 草稿 + `Sync Delete` 旧草稿（`DeletesAsMoves=0` 永久删除），ServerId 会变化；省略字段不变、空值清空、`--html/--text` 切换类型、`--attach/--no-attach` 管理附件；Add 成功但删旧失败退出 0 并输出 `old_draft_deleted=false` + warning，不重试 Add。
+  - `draft send` 复用 SendMail / MIME / S/MIME 管线（`--sign/--encrypt/--pfx/--pfx-pass-stdin`、`[smime] default_mode`、`--dry-run`），发送前校验至少 1 个收件人，SendMail 成功后永久删除草稿；SendMail 成功但删草稿失败退出 0 并输出 `sent=true, draft_deleted=false` + warning，绝不重试 SendMail。
+  - `draft delete` 永久删除草稿（不回传增量 Sync Delete 事件，成功后本地直接删行）；新增 `--local` 仅清理远端已删后的本地陈旧行（不联网/不取密码/不改 SyncKey）。
+  - Drafts 同步固定 `FilterType=0`；正文截断时按需 ItemOperations Fetch 全文；schema v3 新增 `message.body_is_html`（v2→v3 自动迁移，保留旧数据），HTML/纯文本原生类型由本地记录或 Fetch Type 1/2 差异判断。
+  - 审查整改（Codex 五轮复审）：草稿附件强制绑定 FileReference/按需 Fetch（缺失/变化不静默丢附件）、Fetch/Sync 响应严格校验与缓存一致性、Add 返回 ServerId 冲突保护、S/MIME 草稿拒绝编辑/发送、显示名地址与 inline/Content-ID 保留、本地 DB 部分失败保留远端结果并输出恢复命令（`id=null`/warning）、敏感参数与 HTTP 回显脱敏、`--pfx-pass-stdin` 参数名修正；Sync 带正文时无条件失效 HTML 缓存、Add 后所有本地读取/冲突统一部分成功退出 0、Fetch Type=2 空 Data 不再清空正文（按纯文本处理）、`draft send` 输出 `local_removed`、Add 后读回保留本次已知草稿正文原生类型、短正文/短行服务端回显整段脱敏；承载邮件/草稿正文的 SendMail、Sync Add/Delete 与 ResolveRecipients 不再回显服务端响应体摘要，3xx 也不回显 `Location`，服务层脱敏覆盖控制字符归一化、长串截断前缀与 HTML 实体转义。
+  - 文档同步：README、`skills/eas-cli/SKILL.md` 与 `references/commands.md` / `troubleshooting.md` 补充草稿用法与限制。
+
+### 验证
+
+- 2026-12-23 离线（P11b，五轮审查整改后）：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（单元 625 + CLI 12 通过）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿。
+
 ## [0.1.2] - 2026-12-23
 
 ### 新增

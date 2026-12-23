@@ -329,6 +329,139 @@
   （`[{name, value}]`，`Bcc` 值为 `(N recipients)`）与 `mime_bytes`（数值）。真实发送不含
   `headers`/`mime_bytes`。
 
+## draft（new / edit / send / delete）
+
+```text
+eas-cli draft new [--to ADDR]... [--cc ADDR]... [--subject TEXT]
+  [--body TEXT | --body-file PATH] [--html] [--attach PATH]... [--json]
+eas-cli draft edit <TARGET> [--to ADDR]... [--cc ADDR]... [--subject TEXT]
+  [--body TEXT | --body-file PATH] [--html | --text]
+  [--attach PATH]... [--no-attach] [--id] [--json]
+eas-cli draft send <TARGET> [--bcc ADDR]... [--sign] [--encrypt]
+  [--pfx PATH] [--pfx-pass-stdin] [--dry-run] [--id] [--json]
+eas-cli draft delete <TARGET> [--id] [--local] [--json]
+```
+
+通用规则：
+- 固定操作**草稿箱文件夹（Folder Type=3）**，不使用 `-f`；`TARGET` 默认按草稿箱内顺序序号解析
+  （1 = 最新），`--id` 按既有规则解析本地 message id 或 ServerId 唯一前缀（忽略文件夹限制，
+  但仍须属于草稿箱目标校验）。本地没有草稿文件夹或草稿行时报错退出 1。
+- 草稿写入协议：`Sync Add` 的 `ApplicationData` 只发 `AirSyncBase.Body{Type=4, Data=<完整
+  RFC822 MIME，CRLF>}`（可选 `ClientId`）；**不**单独发 Email Subject/To/Cc 或 Body.Type=1/2
+  （服务器会忽略，P11a 实测）。`draft edit` 不使用 `Sync Change`（对草稿内容不生效），而是
+  **替换式** `Sync Add` 新草稿 + `Sync Delete` 旧草稿（`DeletesAsMoves=0` 永久删除）。
+- 变更前要求本地草稿文件夹已有 `sync_state.sync_key`；缺失时先做 Sync bootstrap（`SyncKey=0`）
+  取新 key（失败不改本地）；`Collection/Status=3`（SyncKey 失效）直接报错并提示先 `sync -f 草稿箱`，
+  不重放 Add。变更请求（Add/Delete）非幂等、不自动重试；成功后保存响应中的新 SyncKey。
+- Drafts 同步固定 `FilterType=0`（不受 `[sync] filter_type` 影响；`sync --all` 同），以便看到
+  超过 3 个月的旧草稿。服务器不在增量 Sync 中回传 Delete 事件，Delete 成功后本地直接删行。
+- `draft new/edit` 均**拒绝 `--bcc`**（EAS Sync 不回传 Bcc，无法往返）：`invalid input`（退出 1），
+  提示改用 `draft send --bcc`。`--bcc` 仅 `draft send` 本次发送生效，输出只显示数量。
+- 外部 S/MIME 草稿（`smime` 标记 signed/encrypted 或含 `smime.p7m`/`smime.p7s` 等特征）不支持
+  `draft edit`/`draft send`，直接拒绝并提示（`draft delete` 仍可删除）。
+- 草稿附件发送/保留时始终按当前 `FileReference` 经 ItemOperations Fetch 取字节（不信任/reuse
+  `local_path` 缓存）；取不到则拒绝操作，绝不静默按 0 附件继续。
+- 所有失败/校验错误不包含正文、Bcc 或凭据（含 HTTP 服务端回显与 clap 参数错误脱敏）；发信、草稿
+  Sync Add/Delete 等承载正文/收件人的请求出错时不回显服务端响应体摘要，3xx 也不回显 `Location` 头（只保留 HTTP 状态与错误分类），
+  服务层脱敏另覆盖控制字符归一化、长串截断前缀与 HTML 实体转义；若服务端 reason 命中少于 4 字符的
+  短敏感串，整段 reason 会退化为 `[redacted]`（调用方的本地上下文与恢复指引仍保留）。草稿命令
+  都会打开本地 DB（可能需要迁移 schema）。
+
+### `draft new [...]`
+
+- 字段至少提供一个：`--to`/`--cc`/`--subject`/`--body`/`--body-file`/`--attach`，否则
+  `invalid input` 退出 1（不是 clap 错误）。`--to`/`--cc` 可重复、可用逗号分隔；地址格式与
+  `send` 相同；允许无收件人、空主题、空正文、无 From（CLI 始终写 From=账号邮箱）。
+- `--body` 与 `--body-file` 互斥（clap，退出 2）；`--body-file -` 读 stdin；`--html` 正文按
+  `text/html` 存储，默认 `text/plain`；`--attach` 可重复，附件以 `multipart/mixed` 写入 MIME。
+- 本地先校验字段/附件并构造 MIME（取密码前）；随后 `Sync Add`，要求整体 Status=1、逐项
+  `Status=1` 且 ServerId 非空；Add 成功后执行一次 Drafts 增量 Sync 读回服务器规范化结果（附件
+  `FileReference`/大小、`DateReceived`、`Read=1` 等）。读回 Sync 失败时草稿已创建：输出
+  `server_id` + `warning`，不重试 Add。
+- 远端 Add 成功但本地插入行失败、Add 后 DB 读回失败或 ServerId 与本地已有行冲突：退出码 0，
+  输出 `id=null`（human `id (not saved locally)`）或 `server_id` + warning，不重试 `draft new`；
+  `sync -f 草稿箱` 导入。读回 Sync 失败/缺附件引用时输出 `server_id` + warning，后续发送/编辑会
+  按当前 FileReference 重新 Fetch 附件，取不到则拒绝。
+- human：首行 `draft created: id <id>, server_id <server_id>`，随后 `Folder:`、`Subject:`、
+  `body_is_html=`、`Attachments: N (...)`，有 warning 时末行 `warning: ...`。
+- JSON：`operation="draft_new"`, `id`（可为 `null`）, `server_id`, `folder`, `folder_server_id`,
+  `subject`, `body_is_html`, `attachments[{name,size?}]`, `sync_key?`, `warning?`。
+
+### `draft edit <TARGET> [...]`
+
+- **替换式编辑**：合并字段后构造完整新 MIME，先 `Sync Add` 新草稿，成功后 `Sync Delete` 旧
+  ServerId（`DeletesAsMoves=0`）；成功后 **ServerId 改变**，默认序号由新行重新计算。
+- 至少给一个变更参数（`--to/--cc/--subject/--body/--body-file/--html/--text/--attach/--no-attach`），
+  否则 `invalid input` 退出 1。省略字段不变；`--to ""` / `--cc ""`（空列表）清空；`--subject ""`
+  清空；`--body`/`--body-file` 省略不变；`--html`/`--text` 切换正文类型（互斥，默认保持原类型）；
+  未给 `--attach` 保留现有附件（始终按当前 `FileReference` 经 ItemOperations Fetch 取字节，
+  不信任 `local_path`），`--attach` 替换全部，
+  `--no-attach` 清空（与 `--attach` 互斥）。`--body`/`--body-file` 互斥（clap）。
+- 正文不全（Sync 截断）时先 Fetch 全文并判定原生 HTML（Type=1/2 内容差异；本地已知
+  `body_is_html` 优先）；显式提供新正文（`--body`/`--body-file`）时无需 Fetch 旧正文。显示名地址
+  按邮箱地址正确解析并保留；保留附件时尽量保留 `is_inline`/`Content-ID`；Fetch 严格校验响应类型/
+  Data 完整，缺 Data 按错误处理，不用旧 HTML 缓存覆盖新正文。附件/正文读取失败在 Add 前报错
+  （本地校验/读取退出 1；Fetch 认证失败保留退出 3、网络错误 4、协议/Status 错误 5），旧草稿不变。
+- 失败语义：
+  - Add 新草稿失败：直接报错，旧草稿保持不变。
+  - Add 响应返回与旧草稿（或本地已有草稿）冲突的 ServerId：在 Delete 旧草稿前拒绝，因远端 Add
+    已返回 ServerId，按部分成功**退出码 0**，输出 `server_id`、`old_draft_deleted=false` + warning，
+    保留旧草稿与本地行；提示先 `sync`、不要重试 `draft edit`/`draft new`。
+  - Add 成功但本地插入新行失败：不删旧草稿、保留旧行，**退出码 0**，`id=null`、新 `server_id`、
+    `old_draft_deleted=false` + warning；不重试 `draft edit`；`sync -f 草稿箱` 导入后按需删旧。
+  - Add 成功但 Delete 旧草稿失败：**退出码 0**，输出 `server_id`（新）、`old_server_id`、
+    `old_draft_deleted=false` + `warning`；本地保留旧行并写入新行；不重试 Add；按 warning 手动
+    `draft delete <旧> --id` 并 `sync -f 草稿箱` 核对。
+  - Add+Delete 成功但本地删旧行失败：`old_draft_deleted=true` + warning，用
+    `draft delete <旧> --id --local` 清理陈旧行，不重试 `draft edit`。
+- human：首行 `draft edited: id <id>, new server_id <server_id>, old server_id <old_server_id>`，
+  随后 `old_draft_deleted=`、`Folder:`、`Subject:`、`body_is_html=`、`Attachments:`，有 warning 时末行；
+  本地未保存时 `id` 显示 `(not saved locally)`。
+- JSON：`operation="draft_edit"`, `id`（可为 `null`）, `server_id`, `old_server_id`,
+  `old_draft_deleted`, `folder`, `folder_server_id`, `subject`, `body_is_html`,
+  `attachments[{name,size?}]`, `sync_key?`, `warning?`。
+
+### `draft send <TARGET> [...]`
+
+- 发送前校验草稿存在、非 S/MIME 草稿（signed/encrypted 或 S/MIME 附件特征直接拒绝）、至少 1 个
+  收件人（To/Cc/`--bcc` 合计，否则 `invalid input` 退出 1，不调用 SendMail）、读正文/附件（缺正文
+  全文时 Fetch；附件始终按当前 `FileReference` Fetch，不信任 `local_path`；Fetch 认证失败保留退出 3、网络错误 4、协议/Status 错误 5；
+  取不到附件拒绝发送、不删草稿）。显示名地址按邮箱地址正确解析。复用 `send` 的 MIME / S/MIME 管线：
+  `--sign`、`--encrypt`、`[smime] default_mode`、`--pfx`、`--pfx-pass-stdin`（规则同 `send`：
+  `--pfx-pass-stdin` 不能与 `--dry-run` 同用，需要签名/加密且使用 pfx 身份；`--body-file` 不适用）。
+  `--bcc` 仅本次发送加入 MIME，输出只显示数量。
+- 顺序：`SendMail`（非幂等、不重试）→ HTTP 200 后对草稿执行 Sync Delete（`DeletesAsMoves=0`）
+  并删本地行。SendMail 失败保留草稿并直接报错；SendMail 成功但删草稿失败：**退出码 0**，
+  `sent=true, draft_deleted=false` + `warning`，保留本地行，**严禁自动重试 SendMail**；服务器已
+  删但本地删行失败时退出 0、`sent=true, draft_deleted=true, local_removed=false` + warning（失效
+  缓存正文），提示用 `draft delete <server_id> --id --local` 清理陈旧本地行；绝不重跑 `draft send`。
+- `--dry-run`：仍需 config + 账号/本地草稿；不联网、不取密码、不读 pfx/证书、不 Fetch 服务器
+  正文/附件（只输出基于本地缓存的 To/Cc/Bcc 数量/Subject/附件元信息/Mode 计划，可能非最新）；
+  不发送、不删草稿。
+- human：dry-run 首行 `dry run: draft send plan, not sent`；真实发送首行 `sent=true`、
+  `draft_deleted=`、`local_removed=`；随后 `Draft: id ..., server_id ...`、`Folder:`、`To:`、`Cc:`、
+  `Bcc: N recipient(s)`、`Subject:`、`body_is_html=`、`Attachments:`、可选 `Mode:`、warning。
+  Bcc 地址永不出现在输出。
+- JSON：`operation="draft_send"`, `sent`, `dry_run`, `draft_deleted`, `local_removed`, `id`,
+  `server_id`, `folder`, `folder_server_id`, `to[]`, `cc[]`, `bcc_count`, `subject`, `body_is_html`,
+  `attachments[{name,size?}]`, `mode?`（非 plain）, `sync_key?`, `warning?`。
+
+### `draft delete <TARGET> [--id] [--local] [--json]`
+
+- `Sync Delete` 固定 `DeletesAsMoves=0` 永久删除（不进入已删除文件夹）；响应要求整体 Status=1、
+  逐项 `Status=1` 且 ServerId 匹配；成功后本地删除消息行及附件（服务器不回传 Delete 事件）。
+  失败不修改本地。非幂等、不重试；网络/解析不确定时先 `sync -f 草稿箱` 核对再决定。
+- 远端 Delete 成功但本地删行失败：退出码 0，`deleted=true, local_removed=false` + warning，失效
+  缓存正文，提示不要重试远端删除，用 `--local` 清理本地行。
+- `--local`：仅清理本地草稿行/附件（不联网、不取密码、不改 SyncKey；远端已删除但本地清理失败
+  后的恢复）；成功输出 `deleted=false, local_removed=true` + warning（远端草稿可能仍存在）；本地
+  行不存在或已变化则报错（先 sync）。与远端 Delete 二选一。
+- human：远端删除首行 `draft deleted: id <id>, server_id <server_id>`，`--local` 首行
+  `draft local row removed: id <id>, server_id <server_id>`；随后 `Folder:`、`deleted=`、
+  `local_removed=`，有 warning 时末行。
+- JSON：`operation="draft_delete"`, `id`, `server_id`, `folder`, `folder_server_id`, `permanent`
+  （=deleted）, `deleted`, `local_removed`, `sync_key?`, `warning?`。
+
 ## mark / move / delete
 
 三者都先做各自所需的本地校验（目标/文件夹；`mark`/`delete` 还需本地 SyncKey；请求编码），再取

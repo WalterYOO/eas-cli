@@ -540,7 +540,8 @@ pub fn lookup_recipient_certs(
 
     if !pending.is_empty() {
         let request = resolve::build_resolve_recipients_request(&pending, MAX_GAL_CERTIFICATES)?;
-        let response_bytes = transport.post("ResolveRecipients", &request, true)?;
+        let response_bytes =
+            transport.post_without_response_snippet("ResolveRecipients", &request, true)?;
         let response: ResolveResponse =
             resolve::parse_resolve_recipients_response(&response_bytes)?;
         let fetched_at = format_utc(now);
@@ -1641,6 +1642,111 @@ mod tests {
         )
         .expect_err("empty response");
         assert!(matches!(err, Error::Protocol(_)), "err={err:?}");
+    }
+
+    #[test]
+    fn lookup_resolve_recipients_500_does_not_echo_hidden_bcc() {
+        use crate::eas::transport::{
+            test_support::{MockResponse, MockServer},
+            Scheme, Transport, TransportConfig,
+        };
+        use std::time::Duration;
+
+        let hidden_bcc = "hidden-bcc@example.com";
+        let server = MockServer::start(vec![MockResponse::status(
+            500,
+            format!("HTTP 500 echoed {hidden_bcc}"),
+        )]);
+        let transport = Transport::new(
+            TransportConfig::new(
+                server.host(),
+                "alice@example.com",
+                "fake-pass-123",
+                "eascli-cert-test",
+                "eascli",
+            )
+            .with_scheme(Scheme::Http)
+            .with_timeout(Duration::from_secs(2))
+            .with_retry(0, Duration::ZERO),
+        );
+        let dir = TempDir::new("resolve_no_snippet");
+        let store = open_store(&dir);
+        let runner = smime::SystemRunner;
+        let err = lookup_recipient_certs(
+            &transport,
+            &store,
+            &runner,
+            &[hidden_bcc.to_string()],
+            CertSourcePreference::CacheFirst,
+            fixed_now(),
+        )
+        .expect_err("HTTP 500");
+        assert!(matches!(err, Error::Protocol(_)), "err={err:?}");
+        let text = err.to_string();
+        assert!(text.contains("500"), "{text}");
+        assert!(!text.contains(hidden_bcc), "{text}");
+        assert!(!text.contains("echoed"), "{text}");
+        assert_eq!(server.request_count(), 1);
+    }
+
+    #[test]
+    fn lookup_resolve_recipients_302_does_not_echo_location() {
+        use crate::eas::transport::{
+            test_support::{MockResponse, MockServer},
+            Scheme, Transport, TransportConfig,
+        };
+        use std::time::Duration;
+
+        let hidden_bcc = "hidden-bcc@example.com";
+        let encoded_bcc = "hidden-bcc%40example.com";
+        let other_encoded_bcc = "hidden%40example.com";
+        let location = format!(
+            "http://evil.example/next?to={encoded_bcc}&bcc={other_encoded_bcc}&raw={hidden_bcc}"
+        );
+        let server = MockServer::start(vec![
+            MockResponse::status(302, "echoed hidden").header("Location", &location),
+            MockResponse::ok(Vec::new()),
+        ]);
+        let transport = Transport::new(
+            TransportConfig::new(
+                server.host(),
+                "alice@example.com",
+                "fake-pass-123",
+                "eascli-cert-test",
+                "eascli",
+            )
+            .with_scheme(Scheme::Http)
+            .with_timeout(Duration::from_secs(2))
+            .with_retry(3, Duration::ZERO),
+        );
+        let dir = TempDir::new("resolve_302_no_location");
+        let store = open_store(&dir);
+        let runner = smime::SystemRunner;
+        let err = lookup_recipient_certs(
+            &transport,
+            &store,
+            &runner,
+            &[hidden_bcc.to_string()],
+            CertSourcePreference::CacheFirst,
+            fixed_now(),
+        )
+        .expect_err("302 redirect");
+        assert!(matches!(err, Error::Protocol(_)), "err={err:?}");
+        let text = err.to_string();
+        assert!(text.contains("302"), "{text}");
+        assert!(text.contains("redirect not followed"), "{text}");
+        for forbidden in [
+            "Location",
+            "evil.example",
+            "/next",
+            hidden_bcc,
+            encoded_bcc,
+            other_encoded_bcc,
+            "echoed",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}: {text}");
+        }
+        assert_eq!(server.request_count(), 1);
     }
 
     #[test]

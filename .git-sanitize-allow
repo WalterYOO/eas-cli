@@ -8,3 +8,6 @@
 ^src/service/certs\.rs:[0-9]+:.*let (secret|real_password|wrong_password) = "
 ^src/service/send\.rs:[0-9]+:.*let secret = "
 ^src/smime\.rs:[0-9]+:.*let (secret|pfx_secret) = "
+
+# 误报：Rust 标识符 `input.local`（draft delete --local），不是主机名
+^src/main\.rs:[0-9]+:.*let outcome = if input\.local \{

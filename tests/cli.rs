@@ -125,11 +125,12 @@ fn help_and_version_work_for_all_commands() {
         "top-level help must document pfx_password_env: {help}"
     );
     assert!(
-        help.contains("--pfx-password-stdin"),
-        "top-level help must document --pfx-password-stdin: {help}"
+        help.contains("--pfx-pass-stdin"),
+        "top-level help must document --pfx-pass-stdin: {help}"
     );
     assert!(!help.contains("pfx_pass_env"), "{help}");
-    assert!(!help.contains("--pfx-pass-stdin"), "{help}");
+    assert!(help.contains("--pfx-pass-stdin"), "{help}");
+    assert!(!help.contains("--pfx-password-stdin"), "{help}");
     assert!(!help.contains("list/read/show"), "{help}");
     assert!(!help.contains("server_id 1"), "{help}");
     assert!(help.contains("`watch` 抑制"), "{help}");
@@ -167,10 +168,11 @@ fn help_and_version_work_for_all_commands() {
     assert_eq!(send_help.status.code(), Some(0));
     let send_text = stdout(&send_help);
     assert!(
-        send_text.contains("--pfx-password-stdin"),
-        "send help must document --pfx-password-stdin: {send_text}"
+        send_text.contains("--pfx-pass-stdin"),
+        "send help must document --pfx-pass-stdin: {send_text}"
     );
-    assert!(!send_text.contains("--pfx-pass-stdin"), "{send_text}");
+    assert!(send_text.contains("--pfx-pass-stdin"), "{send_text}");
+    assert!(!send_text.contains("--pfx-password-stdin"), "{send_text}");
 
     let version = run(&["--version"], None, Stdio::null());
     assert_eq!(version.status.code(), Some(0));

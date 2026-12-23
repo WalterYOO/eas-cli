@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 
 use crate::config::SmimeConfig;
-use crate::eas::resolve::normalize_email_address;
 use crate::eas::send::send_raw_mail;
 use crate::eas::transport::{CommandTransport, RawMailTransport};
 use crate::error::{Error, Result};
@@ -41,6 +40,21 @@ pub struct PreparedMail {
     pub raw_mime: Vec<u8>,
 }
 
+/// 只复制地址/主题/正文（不含附件）用于 Bcc 脱敏与收件人计算。
+#[cfg(test)]
+fn outgoing_mail_from_params(params: &SendParams) -> OutgoingMail {
+    OutgoingMail {
+        from: params.from.clone(),
+        to: params.to.clone(),
+        cc: params.cc.clone(),
+        bcc: params.bcc.clone(),
+        subject: params.subject.clone(),
+        body: params.body.clone(),
+        html: params.html,
+        attachments: Vec::new(),
+    }
+}
+
 /// 读取附件并构造 `OutgoingMail`（不联网、不需要凭据）。
 fn build_outgoing_mail(params: &SendParams) -> Result<OutgoingMail> {
     let mut attachments = Vec::with_capacity(params.attachments.len());
@@ -66,6 +80,8 @@ fn build_outgoing_mail(params: &SendParams) -> Result<OutgoingMail> {
             file_name,
             content_type: None,
             data,
+            is_inline: false,
+            content_id: None,
         });
     }
 
@@ -100,7 +116,8 @@ pub fn send_message(
     save_in_sent_items: bool,
 ) -> Result<PreparedMail> {
     let prepared = build_outgoing(params)?;
-    send_raw_mail(transport, &prepared.raw_mime, save_in_sent_items)?;
+    send_raw_mail(transport, &prepared.raw_mime, save_in_sent_items)
+        .map_err(|err| redact_sensitive_mail_error(err, &prepared.mail))?;
     Ok(prepared)
 }
 
@@ -131,12 +148,18 @@ pub fn dry_run_secure(params: &SendParams, mode: SignMode) -> Result<PreparedMai
     }
 }
 
-fn lookup_encrypt_recipients(params: &SendParams) -> Vec<String> {
+fn bare_mailbox_or_raw(raw: &str) -> String {
+    mime::parse_mailbox(raw)
+        .map(|mailbox| mailbox.address)
+        .unwrap_or_else(|_| raw.trim().to_string())
+}
+
+fn lookup_encrypt_recipients_mail(mail: &OutgoingMail) -> Vec<String> {
     let mut recipients = Vec::new();
-    recipients.extend(params.to.iter().cloned());
-    recipients.extend(params.cc.iter().cloned());
-    recipients.extend(params.bcc.iter().cloned());
-    recipients.push(params.from.clone());
+    recipients.extend(mail.to.iter().map(|value| bare_mailbox_or_raw(value)));
+    recipients.extend(mail.cc.iter().map(|value| bare_mailbox_or_raw(value)));
+    recipients.extend(mail.bcc.iter().map(|value| bare_mailbox_or_raw(value)));
+    recipients.push(bare_mailbox_or_raw(&mail.from));
     recipients
 }
 
@@ -207,17 +230,18 @@ fn redact_address_occurrences(text: &str, address: &str) -> String {
     out
 }
 
-fn hidden_bcc_addresses(params: &SendParams) -> HashSet<String> {
+fn hidden_bcc_addresses_mail(mail: &OutgoingMail) -> HashSet<String> {
     let normalized = |values: &[String]| -> HashSet<String> {
         values
             .iter()
-            .filter_map(|value| normalize_email_address(value).ok())
+            .filter_map(|value| mime::parse_mailbox(value).ok())
+            .map(|mailbox| mailbox.address.to_ascii_lowercase())
             .collect()
     };
-    let bcc: HashSet<String> = normalized(&params.bcc);
-    let mut visible = normalized(&params.to);
-    visible.extend(normalized(&params.cc));
-    visible.extend(normalized(std::slice::from_ref(&params.from)));
+    let bcc: HashSet<String> = normalized(&mail.bcc);
+    let mut visible = normalized(&mail.to);
+    visible.extend(normalized(&mail.cc));
+    visible.extend(normalized(std::slice::from_ref(&mail.from)));
     bcc.into_iter()
         .filter(|address| !visible.contains(address))
         .collect()
@@ -265,8 +289,185 @@ fn redact_hidden_bcc_error(err: Error, hidden_bcc: &HashSet<String>) -> Error {
     }
 }
 
-fn missing_cert_error(outcome: &CertLookupOutcome, params: &SendParams) -> Error {
-    let hidden_bcc = hidden_bcc_addresses(params);
+const REDACTED_PLACEHOLDER: &str = "[redacted]";
+
+const TRUNCATED_ECHO_PREFIX_CHARS: usize = 32;
+
+fn normalize_controls(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn html_escape(text: &str, apostrophe: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str(apostrophe),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 为单个敏感源生成传输/服务端可能产生的变换变体：trim、CRLF/LF、控制字符→空格
+/// （与传输层 `sanitize_text` 一致）以及常见 HTML 实体转义形式。
+fn sensitive_needle_variants(source: &str) -> Vec<String> {
+    let mut forms = Vec::new();
+    for candidate in [
+        source.to_string(),
+        source.trim().to_string(),
+        source.replace("\r\n", "\n"),
+        source.replace('\n', "\r\n"),
+    ] {
+        if candidate.is_empty() {
+            continue;
+        }
+        forms.push(candidate.clone());
+        let normalized = normalize_controls(&candidate);
+        let normalized = normalized.trim().to_string();
+        if !normalized.is_empty() {
+            forms.push(normalized);
+        }
+    }
+    forms.sort();
+    forms.dedup();
+    let mut variants = Vec::new();
+    for form in forms {
+        variants.push(form.clone());
+        variants.push(html_escape(&form, "&#39;"));
+        variants.push(html_escape(&form, "&#x27;"));
+    }
+    variants.retain(|variant| !variant.is_empty());
+    variants.sort();
+    variants.dedup();
+    variants
+}
+
+fn long_echo_prefix(needle: &str) -> String {
+    needle.chars().take(TRUNCATED_ECHO_PREFIX_CHARS).collect()
+}
+
+/// 对可能包含服务端回显的文本做整体脱敏。
+///
+/// 不以正文/行长阈值跳过：所有非空正文、trim 后正文、CRLF/LF 变体、每个非空
+/// trim 行以及 Bcc 原文/地址都被视为敏感内容，并为每个敏感串生成控制字符→空格、
+/// HTML 实体转义等变换变体。
+///
+/// - 若存在 1–3 字符的短敏感串（或其变换变体）且 `reason` 实际包含它，整段返回
+///   `[redacted]` 占位；未命中则保留原诊断文本。
+/// - 对长敏感串（正文或整行及其变换变体），若 `reason` 包含其 >=32 字符前缀
+///   （服务端回显被截断的情形），也整段返回 `[redacted]`。
+/// - 其余情况按最长优先替换长敏感串；Bcc 地址继续做边界脱敏。
+///   （错误枚举分类与调用方拼装的本地上下文/恢复指引由上层保留。）
+pub(crate) fn redact_sensitive_text(reason: &str, mail: &OutgoingMail) -> String {
+    let mut needles: Vec<(String, bool, bool)> = Vec::new();
+    let mut add_source = |source: &str, prefix_check: bool| {
+        if source.is_empty() {
+            return;
+        }
+        let short_source = source.chars().count() < 4;
+        for variant in sensitive_needle_variants(source) {
+            let short = short_source || variant.chars().count() < 4;
+            needles.push((variant, short, prefix_check));
+        }
+    };
+    add_source(&mail.body, true);
+    add_source(mail.body.trim(), true);
+    for line in mail.body.lines() {
+        if !line.trim().is_empty() {
+            add_source(line, true);
+        }
+    }
+    for raw in &mail.bcc {
+        let trimmed = raw.trim();
+        add_source(trimmed, false);
+        if let Ok(address) = mime::mailbox_address(trimmed) {
+            if !address.is_empty() {
+                add_source(&address, false);
+            }
+        }
+    }
+    needles.retain(|(text, _, _)| !text.is_empty());
+    needles.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    let mut merged: Vec<(String, bool, bool)> = Vec::with_capacity(needles.len());
+    for (text, short, prefix_check) in needles {
+        if let Some(last) = merged.last_mut() {
+            if last.0 == text {
+                last.1 |= short;
+                last.2 |= prefix_check;
+                continue;
+            }
+        }
+        merged.push((text, short, prefix_check));
+    }
+    if merged
+        .iter()
+        .any(|(needle, short, _)| *short && reason.contains(needle.as_str()))
+    {
+        return REDACTED_PLACEHOLDER.to_string();
+    }
+    if merged.iter().any(|(needle, _, prefix_check)| {
+        *prefix_check
+            && needle.chars().count() > TRUNCATED_ECHO_PREFIX_CHARS
+            && reason.contains(long_echo_prefix(needle).as_str())
+    }) {
+        return REDACTED_PLACEHOLDER.to_string();
+    }
+    let mut redacted = reason.to_string();
+    for (needle, _, _) in &merged {
+        if needle.chars().count() < 4 {
+            continue;
+        }
+        redacted = redacted.replace(needle.as_str(), REDACTED_PLACEHOLDER);
+    }
+    for raw in &mail.bcc {
+        let trimmed = raw.trim();
+        if let Ok(address) = mime::mailbox_address(trimmed) {
+            redacted = redact_address_occurrences(&redacted, &address);
+        }
+        if !trimmed.is_empty() {
+            redacted = redacted.replace(trimmed, REDACTED_PLACEHOLDER);
+        }
+    }
+    redacted
+}
+
+pub(crate) fn redact_sensitive_mail_error(err: Error, mail: &OutgoingMail) -> Error {
+    match err {
+        Error::Config(message) => Error::Config(redact_sensitive_text(&message, mail)),
+        Error::InvalidInput(message) => Error::InvalidInput(redact_sensitive_text(&message, mail)),
+        Error::Auth(message) => Error::Auth(redact_sensitive_text(&message, mail)),
+        Error::Network(message) => Error::Network(redact_sensitive_text(&message, mail)),
+        Error::Protocol(message) => Error::Protocol(redact_sensitive_text(&message, mail)),
+        Error::Db(message) => Error::Db(redact_sensitive_text(&message, mail)),
+        Error::Wbxml(err) => {
+            let original = err.to_string();
+            let redacted = redact_sensitive_text(&original, mail);
+            if redacted == original {
+                Error::Wbxml(err)
+            } else {
+                Error::Protocol(redacted)
+            }
+        }
+        Error::Io(err) => {
+            let original = err.to_string();
+            let redacted = redact_sensitive_text(&original, mail);
+            if redacted == original {
+                Error::Io(err)
+            } else {
+                Error::Io(std::io::Error::new(err.kind(), redacted))
+            }
+        }
+    }
+}
+
+fn missing_cert_error_mail(outcome: &CertLookupOutcome, mail: &OutgoingMail) -> Error {
+    let hidden_bcc = hidden_bcc_addresses_mail(mail);
     let details: Vec<String> = outcome
         .missing
         .iter()
@@ -288,6 +489,11 @@ fn missing_cert_error(outcome: &CertLookupOutcome, params: &SendParams) -> Error
         &hidden_bcc,
     );
     Error::InvalidInput(message)
+}
+
+#[cfg(test)]
+fn missing_cert_error(outcome: &CertLookupOutcome, params: &SendParams) -> Error {
+    missing_cert_error_mail(outcome, &outgoing_mail_from_params(params))
 }
 
 fn sign_with_pfx(
@@ -358,16 +564,50 @@ pub fn send_secure_message(
     now: DateTime<Utc>,
     save_in_sent_items: bool,
 ) -> Result<PreparedMail> {
-    if mode == SignMode::Plain {
-        return send_message(raw_transport, params, save_in_sent_items);
-    }
     let mail = build_outgoing_mail(params)?;
-    let inner = mime::build_smime_inner_mail(&mail)?;
+    send_secure_mail(
+        command_transport,
+        raw_transport,
+        store,
+        runner,
+        &mail,
+        mode,
+        smime_config,
+        pfx_password_override,
+        now,
+        save_in_sent_items,
+    )
+}
+
+/// 已构造好 [`OutgoingMail`] 时复用同一 S/MIME 发信管线（供 `draft send` 使用）。
+#[allow(clippy::too_many_arguments)]
+pub fn send_secure_mail(
+    command_transport: &dyn CommandTransport,
+    raw_transport: &dyn RawMailTransport,
+    store: &Store,
+    runner: &dyn CommandRunner,
+    mail: &OutgoingMail,
+    mode: SignMode,
+    smime_config: &SmimeConfig,
+    pfx_password_override: Option<&str>,
+    now: DateTime<Utc>,
+    save_in_sent_items: bool,
+) -> Result<PreparedMail> {
+    if mode == SignMode::Plain {
+        let raw_mime = mime::build_mail(mail)?;
+        send_raw_mail(raw_transport, &raw_mime, save_in_sent_items)
+            .map_err(|err| redact_sensitive_mail_error(err, mail))?;
+        return Ok(PreparedMail {
+            mail: mail.clone(),
+            raw_mime,
+        });
+    }
+    let inner = mime::build_smime_inner_mail(mail)?;
 
     let mut recipient_certs: Vec<Vec<u8>> = Vec::new();
     if mode.needs_encrypt() {
-        let hidden_bcc = hidden_bcc_addresses(params);
-        let recipients = lookup_encrypt_recipients(params);
+        let hidden_bcc = hidden_bcc_addresses_mail(mail);
+        let recipients = lookup_encrypt_recipients_mail(mail);
         let mut outcome = certs::lookup_recipient_certs(
             command_transport,
             store,
@@ -377,9 +617,10 @@ pub fn send_secure_message(
             now,
         )
         .map_err(|err| redact_hidden_bcc_error(err, &hidden_bcc))?;
+        let own_bare = bare_mailbox_or_raw(&mail.from);
         certs::apply_own_pfx_fallback(
             &mut outcome,
-            &params.from,
+            &own_bare,
             smime_config,
             pfx_password_override,
             runner,
@@ -388,7 +629,7 @@ pub fn send_secure_message(
         .map_err(|err| redact_hidden_bcc_error(err, &hidden_bcc))?;
         if !outcome.missing.is_empty() {
             return Err(redact_hidden_bcc_error(
-                missing_cert_error(&outcome, params),
+                missing_cert_error_mail(&outcome, mail),
                 &hidden_bcc,
             ));
         }
@@ -402,7 +643,7 @@ pub fn send_secure_message(
     let signed = if mode.needs_sign() {
         Some(sign_with_pfx(
             &inner,
-            &params.from,
+            &mail.from,
             smime_config,
             pfx_password_override,
             runner,
@@ -423,9 +664,13 @@ pub fn send_secure_message(
     let (smime_type, file_name) = mode
         .outer_kind()
         .ok_or_else(|| Error::InvalidInput("plain mode has no S/MIME outer MIME".to_string()))?;
-    let raw_mime = mime::build_smime_outer(&mail, &payload, smime_type, file_name)?;
-    send_raw_mail(raw_transport, &raw_mime, save_in_sent_items)?;
-    Ok(PreparedMail { mail, raw_mime })
+    let raw_mime = mime::build_smime_outer(mail, &payload, smime_type, file_name)?;
+    send_raw_mail(raw_transport, &raw_mime, save_in_sent_items)
+        .map_err(|err| redact_sensitive_mail_error(err, mail))?;
+    Ok(PreparedMail {
+        mail: mail.clone(),
+        raw_mime,
+    })
 }
 
 #[cfg(test)]
@@ -689,6 +934,341 @@ mod tests {
         let err = send_message(&transport, &params, true).expect_err("transport failure");
         assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
         assert_eq!(transport.calls().len(), 1);
+    }
+
+    #[test]
+    fn send_message_redacts_body_and_bcc_echoed_in_server_error() {
+        struct EchoTransport;
+        impl RawMailTransport for EchoTransport {
+            fn send_mail(
+                &self,
+                _raw_mime: &[u8],
+                _save_in_sent_items: bool,
+            ) -> crate::error::Result<()> {
+                Err(Error::Protocol(
+                    "HTTP 500 echoed body: top secret body text / bcc hidden@example.com"
+                        .to_string(),
+                ))
+            }
+        }
+        let mut params = base_params();
+        params.body = "top secret body text".to_string();
+        params.bcc = vec!["hidden@example.com".to_string()];
+        let err = send_message(&EchoTransport, &params, true).expect_err("echoed failure");
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        let text = err.to_string();
+        assert!(!text.contains("top secret body text"), "{text}");
+        assert!(!text.contains("hidden@example.com"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+
+    #[test]
+    fn redaction_replaces_short_bodies_and_short_lines_without_echo_and_keeps_error_kind() {
+        struct EchoTransport {
+            message: String,
+            auth: bool,
+        }
+        impl RawMailTransport for EchoTransport {
+            fn send_mail(
+                &self,
+                _raw_mime: &[u8],
+                _save_in_sent_items: bool,
+            ) -> crate::error::Result<()> {
+                if self.auth {
+                    Err(Error::Auth(self.message.clone()))
+                } else {
+                    Err(Error::Protocol(self.message.clone()))
+                }
+            }
+        }
+        let cases = [
+            ("秘密", "HTTP 500 echoed: 秘密", false),
+            ("x", "HTTP 500 echoed: x", false),
+            ("long secret body text\n秘密", "HTTP 500 echoed: 秘密", true),
+            ("line one\r\nx", "HTTP 500 echoed: line one and x", false),
+        ];
+        for (body, echo, auth) in cases {
+            // `redact_sensitive_text` 直接验证：短正文/短行整段替换为占位，不残留原文。
+            let mut params = base_params();
+            params.body = body.to_string();
+            let mail = build_outgoing_mail(&params).expect("build mail");
+            let redacted = redact_sensitive_text(echo, &mail);
+            assert_eq!(redacted, "[redacted]", "body={body:?}");
+            for line in body.lines() {
+                let trimmed = line.trim();
+                assert!(!redacted.contains(trimmed), "body={body:?}");
+            }
+
+            // send_message 保留错误枚举分类与占位，且不泄漏短正文/短行。
+            let transport = EchoTransport {
+                message: echo.to_string(),
+                auth,
+            };
+            let err = send_message(&transport, &params, true).expect_err("echoed failure");
+            if auth {
+                assert!(matches!(err, Error::Auth(_)), "got {err:?}");
+            } else {
+                assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+            }
+            let text = err.to_string();
+            assert!(text.ends_with("[redacted]"), "body={body:?}: {text}");
+            assert!(
+                !text.contains("HTTP 500 echoed"),
+                "short sensitive text must replace the whole server text: {text}"
+            );
+            assert!(!text.contains("秘密"), "body={body:?}: {text}");
+            assert!(
+                !text.contains("long secret body text"),
+                "body={body:?}: {text}"
+            );
+            assert!(!text.contains("line one"), "body={body:?}: {text}");
+        }
+
+        // 短正文/短行未在 reason 中出现时，不整段脱敏；保留本地诊断文本与错误分类。
+        let non_echo_cases = [
+            ("秘密", "SyncKey is invalid; run `eas-cli sync -f 草稿箱`"),
+            ("x", "Draft Sync Bootstrap: connection refused"),
+            (
+                "long secret body text\n秘密",
+                "Draft Sync Bootstrap: connection refused",
+            ),
+        ];
+        for (body, reason) in non_echo_cases {
+            let mut params = base_params();
+            params.body = body.to_string();
+            let mail = build_outgoing_mail(&params).expect("build mail");
+            assert_eq!(
+                redact_sensitive_text(reason, &mail),
+                reason,
+                "body={body:?}"
+            );
+        }
+        {
+            let mut params = base_params();
+            params.body = "x".to_string();
+            let transport = EchoTransport {
+                message: "Draft Sync Bootstrap: connection refused".to_string(),
+                auth: true,
+            };
+            let err = send_message(&transport, &params, true).expect_err("non-echo failure");
+            assert!(matches!(err, Error::Auth(_)), "got {err:?}");
+            let text = err.to_string();
+            assert!(
+                text.contains("Draft Sync Bootstrap: connection refused"),
+                "{text}"
+            );
+            assert!(!text.contains("[redacted]"), "{text}");
+            assert!(!text.contains('x'), "{text}");
+        }
+
+        // 短敏感串未出现时，仍按最长优先替换出现的较长敏感串。
+        {
+            let mut params = base_params();
+            params.body = "long secret body text\n秘密".to_string();
+            let mail = build_outgoing_mail(&params).expect("build mail");
+            assert_eq!(
+                redact_sensitive_text("HTTP 500 echoed: long secret body text", &mail),
+                "HTTP 500 echoed: [redacted]"
+            );
+        }
+
+        // 长正文/长行按最长优先替换，保留服务端上下文前缀与错误分类。
+        let mut params = base_params();
+        params.body = "long secret body text".to_string();
+        let mail = build_outgoing_mail(&params).expect("build mail");
+        assert_eq!(
+            redact_sensitive_text("HTTP 500 echoed: long secret body text", &mail),
+            "HTTP 500 echoed: [redacted]"
+        );
+    }
+
+    #[test]
+    fn redaction_handles_normalized_truncated_and_html_escaped_echoes() {
+        // 控制字符/制表符被传输层归一化为空格。
+        let mut params = base_params();
+        params.body = "secret\tmore".to_string();
+        let mail = build_outgoing_mail(&params).expect("build mail");
+        assert_eq!(
+            redact_sensitive_text("HTTP 500 echoed: secret more", &mail),
+            "HTTP 500 echoed: [redacted]"
+        );
+        let raw_tab = redact_sensitive_text("HTTP 500 echoed: secret\tmore", &mail);
+        assert!(!raw_tab.contains("secret"), "{raw_tab}");
+        assert!(!raw_tab.contains('\t'), "{raw_tab}");
+
+        // 长单行被传输层截断为前缀（>=32 字符前缀）时整段拒回显。
+        params.body = "L".repeat(300);
+        let mail = build_outgoing_mail(&params).expect("build mail");
+        let truncated = format!("HTTP 500 echoed: {}...", "L".repeat(256));
+        assert_eq!(redact_sensitive_text(&truncated, &mail), "[redacted]");
+        assert_eq!(
+            redact_sensitive_text(&format!("HTTP 500 echoed: {}", "L".repeat(32)), &mail),
+            "[redacted]"
+        );
+        assert_eq!(
+            redact_sensitive_text("SyncKey is invalid; run `eas-cli sync -f 草稿箱`", &mail),
+            "SyncKey is invalid; run `eas-cli sync -f 草稿箱`"
+        );
+
+        // HTML 实体转义的长正文按最长优先替换。
+        params.body = "secret & more".to_string();
+        let mail = build_outgoing_mail(&params).expect("build mail");
+        assert_eq!(
+            redact_sensitive_text("HTTP 500 echoed: secret &amp; more", &mail),
+            "HTTP 500 echoed: [redacted]"
+        );
+        params.body = "secret < more".to_string();
+        let mail = build_outgoing_mail(&params).expect("build mail");
+        assert_eq!(
+            redact_sensitive_text("HTTP 500 echoed: secret &lt; more", &mail),
+            "HTTP 500 echoed: [redacted]"
+        );
+        params.body = "secret > \"more\"".to_string();
+        let mail = build_outgoing_mail(&params).expect("build mail");
+        assert_eq!(
+            redact_sensitive_text("HTTP 500 echoed: secret &gt; &quot;more&quot;", &mail),
+            "HTTP 500 echoed: [redacted]"
+        );
+
+        // 短正文的 HTML 转义变体（含单引号常见形式）命中时整段脱敏。
+        params.body = "a&b".to_string();
+        let mail = build_outgoing_mail(&params).expect("build mail");
+        assert_eq!(
+            redact_sensitive_text("HTTP 500 echoed: a&amp;b", &mail),
+            "[redacted]"
+        );
+        assert_eq!(
+            redact_sensitive_text("SyncKey is invalid", &mail),
+            "SyncKey is invalid"
+        );
+        params.body = "a'b".to_string();
+        let mail = build_outgoing_mail(&params).expect("build mail");
+        assert_eq!(
+            redact_sensitive_text("HTTP 500 echoed: a&#39;b", &mail),
+            "[redacted]"
+        );
+        assert_eq!(
+            redact_sensitive_text("HTTP 500 echoed: a&#x27;b", &mail),
+            "[redacted]"
+        );
+    }
+
+    #[test]
+    fn real_transport_send_mail_500_never_echoes_transformed_body() {
+        use crate::eas::transport::{
+            test_support::{MockResponse, MockServer},
+            Scheme, Transport, TransportConfig,
+        };
+        use std::time::Duration;
+
+        let long_body = "L".repeat(300);
+        let cases = [
+            (
+                "secret\tmore".to_string(),
+                "HTTP 500 echoed: secret\tmore".to_string(),
+            ),
+            (long_body.clone(), format!("HTTP 500 echoed: {long_body}")),
+            (
+                "secret & more".to_string(),
+                "HTTP 500 echoed: secret &amp; more".to_string(),
+            ),
+            ("a&b".to_string(), "HTTP 500 echoed: a&amp;b".to_string()),
+        ];
+        let responses: Vec<MockResponse> = cases
+            .iter()
+            .map(|(_, response)| MockResponse::status(500, response.clone()))
+            .collect();
+        let server = MockServer::start(responses);
+        let transport = Transport::new(
+            TransportConfig::new(
+                server.host(),
+                "alice@example.com",
+                "fake-pass-123",
+                "eascli-test",
+                "eascli",
+            )
+            .with_scheme(Scheme::Http)
+            .with_timeout(Duration::from_secs(2))
+            .with_retry(3, Duration::ZERO),
+        );
+
+        for (index, (body, _)) in cases.iter().enumerate() {
+            let mut params = base_params();
+            params.body = body.clone();
+            params.html = body.contains('&');
+            let err = send_message(&transport, &params, true).expect_err("HTTP 500");
+            assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+            let text = err.to_string();
+            assert!(text.contains("500"), "{text}");
+            assert!(text.contains("HTTP 500 from EAS server"), "{text}");
+            assert!(!text.contains("echoed"), "{text}");
+            if body.contains('\t') {
+                assert!(!text.contains("secret"), "{text}");
+                assert!(!text.contains("secret more"), "{text}");
+            }
+            if *body == long_body {
+                assert!(!text.contains(&long_body[..32]), "{text}");
+            }
+            if body.contains('&') {
+                assert!(!text.contains("&amp;"), "{text}");
+                assert!(!text.contains("secret"), "{text}");
+                assert!(!text.contains("a&b"), "{text}");
+            }
+            assert_eq!(
+                server.request_count(),
+                index + 1,
+                "SendMail must not retry (case {index})"
+            );
+        }
+    }
+
+    #[test]
+    fn real_transport_send_mail_302_never_echoes_sensitive_location() {
+        use crate::eas::transport::{
+            test_support::{MockResponse, MockServer},
+            Scheme, Transport, TransportConfig,
+        };
+        use std::time::Duration;
+
+        let location = "http://evil.example/next?b=secret%09more&bcc=hidden%40example.com&raw=hidden@example.com";
+        let server = MockServer::start(vec![
+            MockResponse::status(302, "echoed secret more").header("Location", location),
+            MockResponse::ok(Vec::new()),
+        ]);
+        let transport = Transport::new(
+            TransportConfig::new(
+                server.host(),
+                "alice@example.com",
+                "fake-pass-123",
+                "eascli-test",
+                "eascli",
+            )
+            .with_scheme(Scheme::Http)
+            .with_timeout(Duration::from_secs(2))
+            .with_retry(3, Duration::ZERO),
+        );
+        let mut params = base_params();
+        params.body = "secret\tmore".to_string();
+        params.bcc = vec!["hidden@example.com".to_string()];
+        let err = send_message(&transport, &params, true).expect_err("302 redirect");
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        let text = err.to_string();
+        assert!(text.contains("302"), "{text}");
+        assert!(text.contains("redirect not followed"), "{text}");
+        for forbidden in [
+            "Location",
+            "evil.example",
+            "/next",
+            "secret",
+            "secret%09more",
+            "hidden",
+            "hidden%40example.com",
+            "hidden@example.com",
+            "echoed",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}: {text}");
+        }
+        assert_eq!(server.request_count(), 1, "SendMail must not retry/follow");
     }
 
     // ------------------------------------------------------------------
