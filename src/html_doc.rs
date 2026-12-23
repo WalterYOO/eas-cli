@@ -165,8 +165,12 @@ impl DocBlock {
     }
 }
 
+const MAX_OSC_PAYLOAD_CHARS: usize = 4096;
+const MAX_CSI_CHARS: usize = 256;
+
 /// 共享文本净化：CRLF/孤立 CR 归一为 LF；剥离 7 位/8 位 CSI/OSC 序列；清理全部
-/// C0/C1 控制字符（含 DEL），仅保留 `\n` 与 `\t`。供 AST 解析与后续终端/agent 渲染复用。
+/// C0/C1 控制字符（含 DEL），仅保留 `\n` 与 `\t`。畸形转义序列在非法字节处中止，
+/// 保留其后的正文继续扫描。供 AST 解析与后续终端/agent 渲染复用。
 pub fn sanitize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -200,24 +204,64 @@ pub fn sanitize_text(input: &str) -> String {
     out
 }
 
-/// CSI：参数/中间字节到 0x40..=0x7E 的终止字节。
+/// CSI 严格状态机：参数字节 0x30..=0x3F → 中间字节 0x20..=0x2F → 终止字节 0x40..=0x7E。
+/// 遇到换行/C0/非 ASCII/ST/不合法字节或超长时中止，且不消费该字节，交由主循环保留正文。
 fn consume_csi<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>) {
-    for c in chars.by_ref() {
-        if ('\u{40}'..='\u{7e}').contains(&c) {
+    let mut in_intermediate = false;
+    let mut consumed = 0usize;
+    while let Some(&ch) = chars.peek() {
+        if consumed >= MAX_CSI_CHARS {
             break;
         }
+        let code = ch as u32;
+        if (0x40..=0x7e).contains(&code) {
+            chars.next();
+            break;
+        }
+        if (0x20..=0x2f).contains(&code) {
+            in_intermediate = true;
+            chars.next();
+            consumed += 1;
+            continue;
+        }
+        if !in_intermediate && (0x30..=0x3f).contains(&code) {
+            chars.next();
+            consumed += 1;
+            continue;
+        }
+        break;
     }
 }
 
-/// OSC：到 BEL、7 位 ST (ESC \\) 或 8 位 ST (U+009C) 结束。
-fn consume_osc<I: Iterator<Item = char>>(chars: &mut std::iter::Peekable<I>) {
-    while let Some(c) = chars.next() {
-        if c == '\u{07}' || c == '\u{009c}' {
-            break;
-        }
-        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
-            chars.next();
-            break;
+/// OSC：到 BEL、7 位 ST (ESC \\) 或 8 位 ST (U+009C) 结束；遇换行/其它控制字符或超过
+/// 合理长度上限时中止且不消费当前字节，保留后续正文继续扫描。ESC 只有后接 `\` 才作为
+/// ST 消费，否则原样留给主循环继续解析后续转义序列。
+fn consume_osc<I: Iterator<Item = char> + Clone>(chars: &mut std::iter::Peekable<I>) {
+    let mut consumed = 0usize;
+    while let Some(&ch) = chars.peek() {
+        match ch {
+            '\u{07}' | '\u{009c}' => {
+                chars.next();
+                break;
+            }
+            '\u{1b}' => {
+                let mut lookahead = chars.clone();
+                lookahead.next();
+                if lookahead.next() == Some('\\') {
+                    chars.next();
+                    chars.next();
+                }
+                break;
+            }
+            '\n' | '\r' => break,
+            c if c.is_control() => break,
+            _ => {
+                if consumed >= MAX_OSC_PAYLOAD_CHARS {
+                    break;
+                }
+                chars.next();
+                consumed += 1;
+            }
         }
     }
 }
@@ -242,6 +286,10 @@ pub fn normalize_content_id(value: &str) -> Option<String> {
 
 /// 解析 HTML 文档为 `DocAst`。空 HTML/解析失败时回退 `html_text::html_to_text`。
 pub fn parse_html_document(html: &str) -> DocAst {
+    parse_html_document_with_table_budget(html, MAX_TABLE_EXPANDED_TEXT_BYTES)
+}
+
+fn parse_html_document_with_table_budget(html: &str, table_text_budget: usize) -> DocAst {
     if html.trim().is_empty() {
         return parse_plain_text(&crate::html_text::html_to_text(html));
     }
@@ -249,7 +297,7 @@ pub fn parse_html_document(html: &str) -> DocAst {
     let root = document.root_element();
     let body = find_element(root, "body").unwrap_or(root);
 
-    let mut ctx = Ctx::new();
+    let mut ctx = Ctx::new_with_table_budget(table_text_budget);
     let base_style = TextStyle::default();
     walk_element(body, &mut ctx, &base_style);
     ctx.flush_paragraph();
@@ -402,10 +450,11 @@ struct Ctx {
     quote_after: bool,
     suppressed: bool,
     anchors: Vec<AnchorAccum>,
+    table_text_budget_limit: usize,
 }
 
 impl Ctx {
-    fn new() -> Self {
+    fn new_with_table_budget(table_text_budget_limit: usize) -> Self {
         Ctx {
             blocks: Vec::new(),
             inline: Vec::new(),
@@ -418,6 +467,7 @@ impl Ctx {
             quote_after: false,
             suppressed: false,
             anchors: Vec::new(),
+            table_text_budget_limit,
         }
     }
 
@@ -611,9 +661,7 @@ fn parse_inline_style(style: &str) -> Vec<(String, String)> {
         if value.chars().count() > 128 {
             value = value.chars().take(128).collect();
         }
-        if !value.is_empty() {
-            declarations.push((property, value));
-        }
+        declarations.push((property, value));
     }
     declarations
 }
@@ -636,7 +684,45 @@ fn collapse_whitespace(input: &str) -> String {
 }
 
 fn collapse_whitespace_trim(input: &str) -> String {
-    collapse_whitespace(input).trim().to_string()
+    let mut out = String::with_capacity(input.len());
+    let mut pending_space = false;
+    let mut started = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if started {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+            started = true;
+        }
+    }
+    out
+}
+
+fn collapse_whitespace_trim_len(input: &str) -> usize {
+    let mut len = 0usize;
+    let mut pending_space = false;
+    let mut started = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if started {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                len += 1;
+                pending_space = false;
+            }
+            len += ch.len_utf8();
+            started = true;
+        }
+    }
+    len
 }
 
 fn safe_url(href: &str) -> Option<String> {
@@ -743,13 +829,247 @@ fn apply_tag_style(parent: &TextStyle, el: ElementRef) -> TextStyle {
 }
 
 fn is_visible_color(value: &str) -> bool {
-    !value.is_empty()
-        && !matches!(
-            value,
-            "transparent" | "none" | "inherit" | "initial" | "unset"
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty()
+        || matches!(
+            value.as_str(),
+            "transparent" | "none" | "inherit" | "initial" | "unset" | "currentcolor"
         )
-        && value != "rgba(0, 0, 0, 0)"
-        && value != "rgba(0,0,0,0)"
+    {
+        return false;
+    }
+    if let Some(hex) = value.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(open) = value.find('(') {
+        if !value.ends_with(')') {
+            return false;
+        }
+        let name = &value[..open];
+        let args = value[open + 1..value.len() - 1].trim();
+        if args.is_empty() || !matches!(name, "rgb" | "rgba" | "hsl" | "hsla") {
+            return false;
+        }
+        if name == "rgba" && color_alpha_is_zero(args) {
+            return false;
+        }
+        return true;
+    }
+    is_css_named_color(&value)
+}
+
+fn color_alpha_is_zero(args: &str) -> bool {
+    let Some(alpha) = args.rsplit(',').next() else {
+        return false;
+    };
+    let alpha = alpha.trim();
+    if let Some(percent) = alpha.strip_suffix('%') {
+        return percent
+            .trim()
+            .parse::<f32>()
+            .map(|value| value <= 0.0)
+            .unwrap_or(false);
+    }
+    alpha
+        .parse::<f32>()
+        .map(|value| value <= 0.0)
+        .unwrap_or(false)
+}
+
+fn is_css_named_color(value: &str) -> bool {
+    matches!(
+        value,
+        "aliceblue"
+            | "antiquewhite"
+            | "aqua"
+            | "aquamarine"
+            | "azure"
+            | "beige"
+            | "bisque"
+            | "black"
+            | "blanchedalmond"
+            | "blue"
+            | "blueviolet"
+            | "brown"
+            | "burlywood"
+            | "cadetblue"
+            | "chartreuse"
+            | "chocolate"
+            | "coral"
+            | "cornflowerblue"
+            | "cornsilk"
+            | "crimson"
+            | "cyan"
+            | "darkblue"
+            | "darkcyan"
+            | "darkgoldenrod"
+            | "darkgray"
+            | "darkgreen"
+            | "darkgrey"
+            | "darkkhaki"
+            | "darkmagenta"
+            | "darkolivegreen"
+            | "darkorange"
+            | "darkorchid"
+            | "darkred"
+            | "darksalmon"
+            | "darkseagreen"
+            | "darkslateblue"
+            | "darkslategray"
+            | "darkslategrey"
+            | "darkturquoise"
+            | "darkviolet"
+            | "deeppink"
+            | "deepskyblue"
+            | "dimgray"
+            | "dimgrey"
+            | "dodgerblue"
+            | "firebrick"
+            | "floralwhite"
+            | "forestgreen"
+            | "fuchsia"
+            | "gainsboro"
+            | "ghostwhite"
+            | "gold"
+            | "goldenrod"
+            | "gray"
+            | "green"
+            | "greenyellow"
+            | "grey"
+            | "honeydew"
+            | "hotpink"
+            | "indianred"
+            | "indigo"
+            | "ivory"
+            | "khaki"
+            | "lavender"
+            | "lavenderblush"
+            | "lawngreen"
+            | "lemonchiffon"
+            | "lightblue"
+            | "lightcoral"
+            | "lightcyan"
+            | "lightgoldenrodyellow"
+            | "lightgray"
+            | "lightgreen"
+            | "lightgrey"
+            | "lightpink"
+            | "lightsalmon"
+            | "lightseagreen"
+            | "lightskyblue"
+            | "lightslategray"
+            | "lightslategrey"
+            | "lightsteelblue"
+            | "lightyellow"
+            | "lime"
+            | "limegreen"
+            | "linen"
+            | "magenta"
+            | "maroon"
+            | "mediumaquamarine"
+            | "mediumblue"
+            | "mediumorchid"
+            | "mediumpurple"
+            | "mediumseagreen"
+            | "mediumslateblue"
+            | "mediumspringgreen"
+            | "mediumturquoise"
+            | "mediumvioletred"
+            | "midnightblue"
+            | "mintcream"
+            | "mistyrose"
+            | "moccasin"
+            | "navajowhite"
+            | "navy"
+            | "oldlace"
+            | "olive"
+            | "olivedrab"
+            | "orange"
+            | "orangered"
+            | "orchid"
+            | "palegoldenrod"
+            | "palegreen"
+            | "paleturquoise"
+            | "palevioletred"
+            | "papayawhip"
+            | "peachpuff"
+            | "peru"
+            | "pink"
+            | "plum"
+            | "powderblue"
+            | "purple"
+            | "rebeccapurple"
+            | "red"
+            | "rosybrown"
+            | "royalblue"
+            | "saddlebrown"
+            | "salmon"
+            | "sandybrown"
+            | "seagreen"
+            | "seashell"
+            | "sienna"
+            | "silver"
+            | "skyblue"
+            | "slateblue"
+            | "slategray"
+            | "slategrey"
+            | "snow"
+            | "springgreen"
+            | "steelblue"
+            | "tan"
+            | "teal"
+            | "thistle"
+            | "tomato"
+            | "turquoise"
+            | "violet"
+            | "wheat"
+            | "white"
+            | "whitesmoke"
+            | "yellow"
+            | "yellowgreen"
+            | "accentcolor"
+            | "accentcolortext"
+            | "activetext"
+            | "buttonborder"
+            | "buttonface"
+            | "buttontext"
+            | "canvas"
+            | "canvastext"
+            | "field"
+            | "fieldtext"
+            | "graytext"
+            | "highlight"
+            | "highlighttext"
+            | "linktext"
+            | "mark"
+            | "marktext"
+            | "selecteditem"
+            | "selecteditemtext"
+            | "visitedtext"
+            | "activeborder"
+            | "activecaption"
+            | "appworkspace"
+            | "background"
+            | "buttonhighlight"
+            | "buttonshadow"
+            | "captiontext"
+            | "inactiveborder"
+            | "inactivecaption"
+            | "inactivecaptiontext"
+            | "infobackground"
+            | "infotext"
+            | "menu"
+            | "menutext"
+            | "scrollbar"
+            | "threeddarkshadow"
+            | "threedface"
+            | "threedhighlight"
+            | "threedlightshadow"
+            | "threedshadow"
+            | "window"
+            | "windowframe"
+            | "windowtext"
+    )
 }
 
 fn is_quote_container(el: ElementRef) -> bool {
@@ -1178,9 +1498,14 @@ fn collect_inline_spans<'a>(
                             }
                         }
                         "table" => {
-                            let text = extract_cell_text(child_el, 0, ctx);
-                            if !text.is_empty() {
-                                push_inline_text(spans, style, &text);
+                            let mut budget = TextBudget::new(ctx.table_text_budget_limit);
+                            match extract_cell_text_with_budget(child_el, 0, ctx, &mut budget) {
+                                Ok(text) => {
+                                    if !text.is_empty() {
+                                        push_inline_text(spans, style, &text);
+                                    }
+                                }
+                                Err(limit) => push_warning(&mut ctx.warnings, limit.message()),
                             }
                         }
                         "a" => {
@@ -1282,6 +1607,44 @@ fn record_image(ctx: &mut Ctx, image: DocImage) {
 // 表格
 // ---------------------------------------------------------------------------
 
+/// 表格文本复制预算：贯穿单元格提取、嵌套表展平、外层网格克隆与降级路径，
+/// 在每次追加/克隆前累计检查，超限即提前中止并降级。
+struct TextBudget {
+    limit: usize,
+    used: usize,
+    exceeded: bool,
+}
+
+impl TextBudget {
+    fn new(limit: usize) -> Self {
+        TextBudget {
+            limit,
+            used: 0,
+            exceeded: false,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> bool {
+        if self.exceeded {
+            return false;
+        }
+        match self.used.checked_add(bytes) {
+            Some(total) if total <= self.limit => {
+                self.used = total;
+                true
+            }
+            _ => {
+                self.exceeded = true;
+                false
+            }
+        }
+    }
+
+    fn is_exceeded(&self) -> bool {
+        self.exceeded
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableLimit {
     Rows,
@@ -1327,7 +1690,8 @@ struct CellPlan<'a> {
 }
 
 fn handle_table(el: ElementRef, ctx: &mut Ctx) {
-    match build_table_grid(el, 0, ctx) {
+    let mut budget = TextBudget::new(ctx.table_text_budget_limit);
+    match build_table_grid(el, 0, ctx, &mut budget) {
         Ok(None) => {}
         Ok(Some(outcome)) => {
             let GridOutcome {
@@ -1351,22 +1715,57 @@ fn handle_table(el: ElementRef, ctx: &mut Ctx) {
         }
         Err(limit) => {
             push_warning(&mut ctx.warnings, limit.message());
+            let mut degrade_budget = TextBudget::new(ctx.table_text_budget_limit);
             let rows = collect_table_rows(el);
             let mut row_texts = Vec::new();
-            for (tr, _) in rows {
-                let mut cells = Vec::new();
+            let mut degrade_budget_hit = false;
+            'rows: for (tr, _) in rows {
+                let mut cells: Vec<String> = Vec::new();
                 for child in tr.children() {
                     if let Some(cell) = ElementRef::wrap(child) {
                         let tag = cell.value().name();
                         if tag == "td" || tag == "th" {
-                            cells.push(extract_cell_text(cell, 0, ctx));
+                            let mut raw = String::new();
+                            let result =
+                                walk_cell_children(cell, 0, ctx, &mut raw, &mut degrade_budget);
+                            let hit = result.is_err() || degrade_budget.is_exceeded();
+                            let text = collapse_whitespace_trim(&raw);
+                            if !text.is_empty() {
+                                cells.push(text);
+                            }
+                            if hit {
+                                degrade_budget_hit = true;
+                                break;
+                            }
                         }
                     }
                 }
-                let joined = collapse_whitespace_trim(&cells.join(" "));
-                if !joined.is_empty() {
-                    row_texts.push(joined);
+                if !cells.is_empty() {
+                    let row_text = if cells.len() == 1 {
+                        cells.pop().unwrap_or_default()
+                    } else {
+                        let join_len = cells
+                            .iter()
+                            .map(String::len)
+                            .sum::<usize>()
+                            .saturating_add(cells.len() - 1);
+                        if degrade_budget.charge(join_len) {
+                            collapse_whitespace_trim(&cells.join(" "))
+                        } else {
+                            degrade_budget_hit = true;
+                            cells.into_iter().next().unwrap_or_default()
+                        }
+                    };
+                    if !row_text.is_empty() {
+                        row_texts.push(row_text);
+                    }
                 }
+                if degrade_budget_hit {
+                    break 'rows;
+                }
+            }
+            if degrade_budget_hit {
+                push_warning(&mut ctx.warnings, TableLimit::TextBytes.message());
             }
             collect_table_media(el, ctx);
             for text in row_texts {
@@ -1482,6 +1881,7 @@ fn build_table_grid(
     table: ElementRef,
     depth: usize,
     ctx: &mut Ctx,
+    budget: &mut TextBudget,
 ) -> Result<Option<GridOutcome>, TableLimit> {
     let rows = collect_table_rows(table);
     if rows.is_empty() {
@@ -1540,17 +1940,13 @@ fn build_table_grid(
     let header_rows = determine_header_rows(&rows, &plans, row_count);
 
     let mut grid = vec![vec![String::new(); max_cols]; row_count];
-    let mut expanded_text_bytes: usize = 0;
     for plan in &plans {
-        let text = extract_cell_text(plan.el, depth, ctx);
-        let area = plan.rowspan.saturating_mul(plan.colspan);
-        let added_bytes = text.len().saturating_mul(area);
-        expanded_text_bytes = expanded_text_bytes.saturating_add(added_bytes);
-        if expanded_text_bytes > MAX_TABLE_EXPANDED_TEXT_BYTES {
-            return Err(TableLimit::TextBytes);
-        }
+        let text = extract_cell_text_with_budget(plan.el, depth, ctx, budget)?;
         for row_cells in grid.iter_mut().skip(plan.row).take(plan.rowspan) {
             for slot in row_cells.iter_mut().skip(plan.col).take(plan.colspan) {
+                if !budget.charge(text.len()) {
+                    return Err(TableLimit::TextBytes);
+                }
                 *slot = text.clone();
             }
         }
@@ -1610,15 +2006,18 @@ fn determine_header_rows(
 
 fn cell_background(cell: ElementRef) -> Option<String> {
     let style = cell.attr("style")?;
+    let mut last: Option<String> = None;
     for (property, value) in parse_inline_style(style) {
         if property == "background-color" {
             let normalized = collapse_whitespace_trim(&value).to_ascii_lowercase();
-            if is_visible_color(&normalized) {
-                return Some(normalized);
-            }
+            last = if is_visible_color(&normalized) {
+                Some(normalized)
+            } else {
+                None
+            };
         }
     }
-    None
+    last
 }
 
 fn cell_all_bold(cell: ElementRef) -> bool {
@@ -1706,40 +2105,75 @@ fn compute_headers(grid: &[Vec<String>], header_rows: usize) -> Vec<String> {
     headers
 }
 
-fn flatten_grid_rows(grid: &[Vec<String>], out: &mut String) {
+fn append_bounded(out: &mut String, budget: &mut TextBudget, text: &str) -> Result<(), TableLimit> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if !budget.charge(text.len()) {
+        return Err(TableLimit::TextBytes);
+    }
+    out.push_str(text);
+    Ok(())
+}
+
+fn push_separator_space_bounded(
+    out: &mut String,
+    budget: &mut TextBudget,
+) -> Result<(), TableLimit> {
+    if !out.is_empty() && !out.chars().last().map(char::is_whitespace).unwrap_or(false) {
+        append_bounded(out, budget, " ")?;
+    }
+    Ok(())
+}
+
+fn flatten_grid_rows_bounded(
+    grid: &[Vec<String>],
+    out: &mut String,
+    budget: &mut TextBudget,
+) -> Result<(), TableLimit> {
     for row in grid {
         for cell in row {
             if !cell.is_empty() {
-                push_separator_space(out);
-                out.push_str(cell);
+                push_separator_space_bounded(out, budget)?;
+                append_bounded(out, budget, cell)?;
             }
         }
     }
+    Ok(())
 }
 
-fn push_separator_space(out: &mut String) {
-    if !out.is_empty() && !out.chars().last().map(char::is_whitespace).unwrap_or(false) {
-        out.push(' ');
-    }
-}
-
-fn extract_cell_text(el: ElementRef, table_depth: usize, ctx: &mut Ctx) -> String {
+fn extract_cell_text_with_budget(
+    el: ElementRef,
+    table_depth: usize,
+    ctx: &mut Ctx,
+    budget: &mut TextBudget,
+) -> Result<String, TableLimit> {
     if is_hidden(el) {
         ctx.suppressed = true;
-        return String::new();
+        return Ok(String::new());
     }
     let mut out = String::new();
-    walk_cell_children(el, table_depth, ctx, &mut out);
-    collapse_whitespace_trim(&out)
+    walk_cell_children(el, table_depth, ctx, &mut out, budget)?;
+    let collapsed_len = collapse_whitespace_trim_len(&out);
+    if !budget.charge(collapsed_len) {
+        return Err(TableLimit::TextBytes);
+    }
+    Ok(collapse_whitespace_trim(&out))
 }
 
-fn walk_cell_children(el: ElementRef, table_depth: usize, ctx: &mut Ctx, out: &mut String) {
+fn walk_cell_children(
+    el: ElementRef,
+    table_depth: usize,
+    ctx: &mut Ctx,
+    out: &mut String,
+    budget: &mut TextBudget,
+) -> Result<(), TableLimit> {
     for child in el.children() {
         match child.value() {
             Node::Text(text) => {
                 let cleaned = sanitize_text(&text.text);
                 if !cleaned.is_empty() {
-                    out.push_str(&cleaned);
+                    append_bounded(out, budget, &cleaned)?;
                 }
             }
             Node::Element(_) => {
@@ -1750,10 +2184,10 @@ fn walk_cell_children(el: ElementRef, table_depth: usize, ctx: &mut Ctx, out: &m
                         continue;
                     }
                     match tag {
-                        "br" => out.push(' '),
+                        "br" => append_bounded(out, budget, " ")?,
                         "table" => {
                             let nested_depth = table_depth + 1;
-                            push_separator_space(out);
+                            push_separator_space_bounded(out, budget)?;
                             if nested_depth > MAX_TABLE_NEST_DEPTH {
                                 push_warning(
                                     &mut ctx.warnings,
@@ -1762,36 +2196,73 @@ fn walk_cell_children(el: ElementRef, table_depth: usize, ctx: &mut Ctx, out: &m
                                         MAX_TABLE_NEST_DEPTH
                                     ),
                                 );
-                                append_plain_text(child_el, out);
+                                append_plain_text_bounded(child_el, out, budget)?;
                             } else {
-                                match build_table_grid(child_el, nested_depth, ctx) {
-                                    Ok(Some(nested)) => flatten_grid_rows(&nested.grid, out),
+                                match build_table_grid(child_el, nested_depth, ctx, budget) {
+                                    Ok(Some(nested)) => {
+                                        flatten_grid_rows_bounded(&nested.grid, out, budget)?
+                                    }
                                     Ok(None) => {}
+                                    Err(TableLimit::TextBytes) => {
+                                        return Err(TableLimit::TextBytes)
+                                    }
                                     Err(_) => {
                                         push_warning(
                                             &mut ctx.warnings,
                                             "嵌套表格超过上限，已按纯文本摊平".to_string(),
                                         );
-                                        append_plain_text(child_el, out);
+                                        append_plain_text_bounded(child_el, out, budget)?;
                                     }
                                 }
                             }
-                            push_separator_space(out);
+                            push_separator_space_bounded(out, budget)?;
                         }
                         "p" | "div" | "li" | "tr" | "td" | "th" | "section" | "article"
                         | "header" | "footer" | "blockquote" | "pre" | "ul" | "ol" | "h1"
                         | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                            out.push(' ');
-                            walk_cell_children(child_el, table_depth, ctx, out);
-                            out.push(' ');
+                            append_bounded(out, budget, " ")?;
+                            walk_cell_children(child_el, table_depth, ctx, out, budget)?;
+                            append_bounded(out, budget, " ")?;
                         }
-                        _ => walk_cell_children(child_el, table_depth, ctx, out),
+                        _ => walk_cell_children(child_el, table_depth, ctx, out, budget)?,
                     }
                 }
             }
             _ => {}
         }
     }
+    Ok(())
+}
+
+fn append_plain_text_bounded(
+    el: ElementRef,
+    out: &mut String,
+    budget: &mut TextBudget,
+) -> Result<(), TableLimit> {
+    for child in el.children() {
+        match child.value() {
+            Node::Text(text) => {
+                let cleaned = sanitize_text(&text.text);
+                if !cleaned.is_empty() {
+                    append_bounded(out, budget, &cleaned)?;
+                }
+            }
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    let tag = child_el.value().name();
+                    if is_hidden(child_el) || is_noise_tag(tag) {
+                        continue;
+                    }
+                    if tag == "br" || is_block_tag(tag) {
+                        append_bounded(out, budget, " ")?;
+                    }
+                    append_plain_text_bounded(child_el, out, budget)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn append_plain_text(el: ElementRef, out: &mut String) {
@@ -2584,5 +3055,134 @@ mod tests {
             .find(|block| matches!(&block.kind, DocBlockKind::Table(_)))
             .unwrap();
         assert_eq!(block.plain_text(), "A B\n1 2");
+    }
+
+    #[test]
+    fn table_sibling_nested_tables_share_text_budget() {
+        let first = "a".repeat(32);
+        let second = "b".repeat(32);
+        let html = format!(
+            "<table><tr><td>前<table><tr><td>{first}</td></tr></table>\
+             <table><tr><td>{second}</td></tr></table>后</td></tr></table>"
+        );
+        // 单个嵌套表可完成；两个兄弟嵌套表累计超过共享预算后应提前降级，不能绕过。
+        let ast = parse_html_document_with_table_budget(&html, 200);
+        assert!(ast
+            .blocks
+            .iter()
+            .all(|block| !matches!(&block.kind, DocBlockKind::Table(_))));
+        assert!(ast
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("展开文本")));
+        let text: String = paragraphs(&ast).concat();
+        assert!(text.contains("前"), "text = {text:?}");
+        assert!(text.contains(&first), "text = {text:?}");
+        assert!(!text.contains(&second), "text = {text:?}");
+        assert!(text.len() <= 200, "len = {}", text.len());
+    }
+
+    #[test]
+    fn table_outer_over_budget_degrade_path_stays_bounded() {
+        let mut cells = String::new();
+        for _ in 0..20 {
+            cells.push_str("<span>aaaa</span>");
+        }
+        cells.push_str("TAIL");
+        let html = format!("<table><tr><td>{cells}</td></tr></table>");
+        let ast = parse_html_document_with_table_budget(&html, 64);
+        assert!(ast
+            .blocks
+            .iter()
+            .all(|block| !matches!(&block.kind, DocBlockKind::Table(_))));
+        assert!(ast
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("展开文本")));
+        let text: String = paragraphs(&ast).concat();
+        assert!(!text.is_empty());
+        assert!(!text.contains("TAIL"), "text = {text:?}");
+        assert!(text.len() <= 64, "len = {}", text.len());
+
+        // 降级路径再次遇到超预算的嵌套表时同样提前中止，且不透支预算。
+        let html = format!(
+            "<table><tr><td>前<table><tr><td>{}</td></tr></table>后</td></tr></table>",
+            "z".repeat(200)
+        );
+        let nested = parse_html_document_with_table_budget(&html, 64);
+        assert!(nested
+            .blocks
+            .iter()
+            .all(|block| !matches!(&block.kind, DocBlockKind::Table(_))));
+        assert!(nested
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("展开文本")));
+        let nested_text: String = paragraphs(&nested).concat();
+        assert!(!nested_text.contains('z'), "text = {nested_text:?}");
+        assert!(nested_text.len() <= 64, "len = {}", nested_text.len());
+    }
+
+    #[test]
+    fn sanitize_text_malformed_escape_sequences_keep_body() {
+        // CSI 遇非 ASCII 中止但不吞掉后续正文。
+        assert_eq!(sanitize_text("前\u{009b}中a后"), "前中a后");
+        // 未结束的 CSI 不能被 ST (U+009C) 提前终止后吞掉正文。
+        assert_eq!(sanitize_text("a\u{009b}31\u{009c}b"), "ab");
+        // CSI 遇换行/ESC 中止，后续正文保留。
+        assert_eq!(sanitize_text("a\u{009b}31\nb"), "a\nb");
+        assert_eq!(sanitize_text("a\u{001b}[31\u{001b}[32mb"), "ab");
+        // 中间字节后出现参数数字属非法字节：中止且不消费该数字。
+        assert_eq!(sanitize_text("a\u{009b}31 32mb"), "a32mb");
+
+        // OSC 遇换行中止，保留换行与后续正文。
+        assert_eq!(sanitize_text("前\u{001b}]0;title\n正文"), "前\n正文");
+        assert_eq!(sanitize_text("前\u{001b}]0;title\r\n正文"), "前\n正文");
+        // 未终止的 OSC 超过长度上限后中止，尾部正文保留（BEL 仍按控制字符清理）。
+        let payload = "x".repeat(MAX_OSC_PAYLOAD_CHARS + 100);
+        let out = sanitize_text(&format!("a\u{001b}]{payload}\u{0007}TAIL"));
+        assert_eq!(out, format!("a{}TAIL", "x".repeat(100)));
+        // ESC 后非 `\` 时结束 OSC，不吞掉后续字符；后续若紧跟 CSI 仍应正常识别。
+        assert_eq!(sanitize_text("a\u{001b}]0;x\u{001b}b"), "ab");
+        assert_eq!(sanitize_text("a\u{001b}]0;x\u{001b}[31mb"), "ab");
+        assert_eq!(sanitize_text("a\u{001b}]0;x\u{001b}\\b"), "ab");
+    }
+
+    #[test]
+    fn table_header_background_uses_last_declaration() {
+        let transparent = parse_html_document(
+            r#"<table><tr><td style="background-color:#eee;background-color:transparent">A</td></tr></table>"#,
+        );
+        let table = first_table(&transparent);
+        assert!(table.headers.is_empty());
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0][0], "A");
+
+        let invalid = parse_html_document(
+            r#"<table><tr><td style="background-color:#eee;background-color:not-a-color">A</td></tr></table>"#,
+        );
+        assert!(first_table(&invalid).headers.is_empty());
+
+        let alpha_zero = parse_html_document(
+            r#"<table><tr><td style="background-color:#eee;background-color:rgba(0,0,0,0)">A</td></tr></table>"#,
+        );
+        assert!(first_table(&alpha_zero).headers.is_empty());
+
+        let empty = parse_html_document(
+            r#"<table><tr><td style="background-color:#eee;background-color:">A</td></tr></table>"#,
+        );
+        assert!(first_table(&empty).headers.is_empty());
+
+        let replaced = parse_html_document(
+            r#"<table><tr><td style="background-color:#eee;background-color:#fafafa">A</td><td style="background-color:#fafafa;background-color:#eeeeee">B</td></tr></table>"#,
+        );
+        assert!(first_table(&replaced).headers.is_empty());
+
+        let visible = parse_html_document(
+            r#"<table><tr><td style="background-color:transparent;background-color:#F0F0F0">A</td><td style="background-color:#f0f0f0">B</td></tr></table>"#,
+        );
+        let table = first_table(&visible);
+        assert_eq!(table.headers, vec!["A", "B"]);
+        assert!(table.rows.is_empty());
     }
 }
