@@ -5,7 +5,7 @@
 ## 项目
 
 - Rust CLI `eas-cli`：macOS / Windows 下通过 EAS 12.0（ActiveSync）访问公司邮箱。
-- 事实来源：`DESIGN.md`（协议 / 架构 / 存储 / CLI / S/MIME 设计）与 `PLAN.md`（P0–P11 阶段、任务与验收标准）。
+- 事实来源：`DESIGN.md`（协议 / 架构 / 存储 / CLI / S/MIME 设计）与 `PLAN.md`（P0–P13 阶段、任务与验收标准）。
 - 只做主控任务书指定的当前阶段，不提前实现后续阶段内容；发现设计/计划有问题写进报告，不要擅自改 `DESIGN.md` / `PLAN.md`。
 
 ## 角色与隔离

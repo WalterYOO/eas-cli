@@ -1,6 +1,6 @@
 # eas-cli 设计文档
 
-- 状态：草案 v0.2（2026-12-23）
+- 状态：草案 v0.3（2026-12-23）
 - 配套文档：[PLAN.md](PLAN.md)（开发计划）
 - 协议验证依据：`~/scratch/2026-12-21-eas-spike/`（spike 脚本与抓包响应，2026-12-21 实测）
 
@@ -32,6 +32,7 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 - 邮件状态：已读/未读、移动、删除（归档）
 - S/MIME（P8）：收信解密/验签、发信签名+加密（macOS 钥匙串 / Windows 原生证书库；也支持 pfx + openssl）
 - 草稿（P11）：在草稿箱创建、编辑、发送、删除草稿
+- EML 导出（P12）：按需从服务器取完整原始 MIME 写出 `.eml`（保留原始头、附件与 S/MIME 原始信封）；EML 导入列入 P13，先做协议 spike 再决定是否实现
 
 ### 1.3 非目标
 
@@ -63,6 +64,7 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 | Search | 服务器对 `Search(Store=Mailbox)` 返回 `Status=3`，**不依赖它**；搜索走本地 SQLite |
 | S/MIME | 部分邮件正文为空（`EstimatedDataSize=0`）+ 附件 `smime.p7m`（加密）；`security find-identity -v -p smime` 有 2 个有效身份 |
 | 收件人证书 | `ResolveRecipients` + `CertificateRetrieval` 可从公司 GAL 取到 DER 证书：实测 `alice@example.com`、`bob@example.com`、`carol@example.com` 各返回 1 张（EXAMPLE-CA 签发、EKU 含 E-mail Protection、KeyUsage 含 Key Encipherment，有效期 2030/2031）；外部地址 `test@example.com` 无 Response 项。**每个收件人必须是一个单独的 `<To>` 元素**（把多个地址拼进一个 `<To>` 字符串时服务器只回 `Status=1`、没有 Response） |
+| EML / 原始 MIME（P12 实测 2026-12-23） | `ItemOperations Fetch` 的 Options **同时**带 `AirSyncBase:BodyPreference{Type=4, TruncationSize, AllOrNone=0}` 与 `AirSync:MIMESupport=2` 时，返回 `AirSyncBase.Body{Type=4, Data=<完整原始 RFC822 MIME，CRLF>}`（WBXML `STR_I` 文本，`EstimatedDataSize` 与实际长度一致）。样本：普通纯文本 217525 字符（`multipart/mixed`）、S/MIME 签名 169785 字符（`multipart/signed`，导出后 `openssl cms -verify -inform SMIME -noverify` 的 CMS 签名完整性验证成功，未校验证书链）、S/MIME 加密 483228 字符（`application/pkcs7-mime` base64）、带附件 262075 字符（`multipart/related`）。**只给 Type=4 不带 `MIMESupport=2`，或 `MIMESupport=1`** → 服务器静默回退 `Body.Type=1` 纯文本（加密信 Data 为空）；Fetch 忽略 `TruncationSize=1000` 与 `MIMETruncation=0/1`，不返回 `Truncated`。`Sync` 路径在 `MIMESupport=2` 且 `MIMETruncation` 省略/`8` 时也内联 `Body.Type=4` 原始 MIME（278KB 样本完整）；`MIMETruncation=0` → `Truncated=1` 无 Data，`6` → 截断约 51199 字符；本次探针的 `SyncKey=0` 请求带特定 Options 组合（`FilterType=6`/`MIMESupport=2`/`MIMETruncation`/`BodyPreference Type=4`）时返回 WBXML 仅含顶层 `Sync/Status=5`、无 `Collection/Commands`（不是 HTTP 空 body，也无邮件数据），不能泛化为「握手不能带 Options」——现有 Sync 初始同步带 Options（`MIMESupport=0`）正常，P12 不改 Sync。详见 `docs/eas-notes.md`「P12 EML 原始 MIME 实测」 |
 | 其它观察 | 部分邮件正文是 HTML-only（text body 为空的情况需处理，见 §10 风险）；`DateReceived` 为 ISO-8601 UTC 字符串 |
 
 > 抓包与最小实现：`~/scratch/2026-12-21-eas-spike/spike.py` ~ `spike5.py`，响应样本在 `responses/*.wbxml` / `*.json`。这些文件含真实邮件内容，仅作本地参考，不进 git。
@@ -145,6 +147,7 @@ eas-cli/
     │   ├── read.rs           # 读信（lazy fetch 全文）
     │   ├── send.rs           # 发信编排（含签名/加密）
     │   ├── draft.rs          # （P11）草稿创建/替换式编辑/发送/删除编排（草稿箱 type=3）
+    │   ├── eml.rs            # （P12）EML 导出编排：原始 MIME Fetch、路径/权限、原子写
     │   ├── watch.rs          # Ping 长轮询编排 + 变化文件夹增量 sync + 事件输出
     │   └── certs.rs          # （P8）收件人证书查找/校验/缓存
     ├── html_text.rs          # 纯函数 HTML → 可读文本
@@ -355,6 +358,31 @@ struct WbxmlNode { page: u8, token: u8, name: Option<&'static str>, value: Wbxml
 </ItemOperations>
 ```
 响应：`ItemOperations.Status`、`Response.Fetch.Status`、`Properties` 里的 `Body.Data`（或附件 `ItemOperations.Data` base64）。注意 `CollectionId`/`ServerId` 在 AirSync 页，`FileReference` 在 AirSyncBase 页。
+
+取原始 MIME（P12 EML 导出）：
+```xml
+<ItemOperations xmlns="ItemOperations">
+  <Fetch>
+    <Store>Mailbox</Store>
+    <CollectionId xmlns="AirSync">{folder_id}</CollectionId>
+    <ServerId xmlns="AirSync">{server_id}</ServerId>
+    <Options>
+      <BodyPreference xmlns="AirSyncBase">
+        <Type>4</Type>
+        <TruncationSize>10000000</TruncationSize>
+        <AllOrNone>0</AllOrNone>
+      </BodyPreference>
+      <MIMESupport xmlns="AirSync">2</MIMESupport>
+    </Options>
+  </Fetch>
+</ItemOperations>
+```
+- 实测（2026-12-23）：`BodyPreference/Type=4` **必须**配合 `AirSync:MIMESupport=2`（WBXML 中 `MIMESupport` 在 AirSync 页，服务器接受它出现在 ItemOperations `Options` 内）；缺少 `MIMESupport` 或值为 `1` 时服务器静默返回 `Body.Type=1` 纯文本（加密信 Data 为空）。
+- 成功响应 `Body{Type=4, EstimatedDataSize, Data}`：`Data` 是完整原始 MIME 文本（CRLF，WBXML `STR_I`），包含原始头、`multipart/*` 分段、附件与 S/MIME 原始信封（加密信为 `application/pkcs7-mime` base64，不自动解密；签名信保留 `multipart/signed`）。
+- Fetch 不按 `TruncationSize`/`MIMETruncation` 截断（实测 `TruncationSize=1000` 仍返回完整 MIME，响应无 `Truncated`）；客户端仍必须校验 `Body.Type==4`、`Data` 非空、`Truncated` 缺失或明确为假，否则报协议错误，不能把回退的纯文本当 `.eml` 写出。
+- **字节保真**：现有 `wbxml/reader.rs` 的 `STR_I` 默认用 `String::from_utf8_lossy`，`item_ops.rs` 对 `OPAQUE` 也做有损转换（为 Sync 容错）；EML 导出必须走**严格解码路径**：任何非法 UTF-8 的 `STR_I` 立即返回 `Error::Protocol`（不改现有 Sync 的容错行为）；`OPAQUE` 保留原始字节不做 UTF-8 转换。严格模式还必须拒绝静默丢内容：同一元素内混合 `STR_I` 与 `OPAQUE`、重复 `OPAQUE`、`AirSyncBase:Data` 含非文本子元素均报协议错误；连续合法 `STR_I` 仍按顺序拼接。解析返回 `Vec<u8>`（MIME 原始字节），`Text` 严格解码后按原 UTF-8 字节写出，`OPAQUE` 原样写出；不 trim、不做换行归一化。
+- `EstimatedDataSize` 校验：必须存在且为合法十进制整数（单位按**字节**），并与 `Data` 实际字节数一致；缺失/非法/不一致、`Truncated=1`/空值/未知值、`Data` 为空均报 `Error::Protocol`。
+- 不改现有 `Sync` 请求（保持 `MIMESupport=0`）和本地 schema：导出按需联网 Fetch，不在本地缓存 raw MIME。`Sync` 路径的 `MIMESupport=2` 行为只作为备选记录（见 §2 与 `docs/eas-notes.md`）；本次探针带特定 Options 的 `SyncKey=0` 返回 `Status=5` 仅作观察，不能泛化为正常 Sync 不能带 Options。
 
 #### SendMail（12.0）
 
@@ -672,6 +700,16 @@ eas-cli [--config PATH] [--json] <command> [args]
   certs <email>... [--refresh] [--json]
                              查询收件人证书（缓存优先，未命中查 GAL 并写 cert_cache）
 
+EML（P12）
+  export <TARGET> [-f FOLDER] [--id] [-o PATH] [--json]
+                             联网 ItemOperations Fetch 原始 MIME 并写出 .eml（不改业务数据；
+                             TARGET 规则同 download：--id 为布尔开关，按当前账号范围解析本地 id / ServerId
+                             唯一前缀并忽略 -f；否则为文件夹内顺序序号，默认收件箱）；
+                             默认写到 <data_dir>/eml/<safe_account>-<account_id>/<safe_server_id>.eml
+                             （已存在则追加 -2/-3…，原子不覆盖）；-o 指定目标文件（父目录自动创建，已存在则原子替换）；
+                             响应非 Body.Type=4 / Data 为空 / Truncated=1 / 长度不符均报协议错误；
+                             严格 UTF-8 解码 + 私密临时文件 + 原子发布
+
 草稿（P11）
   draft new [--to A,B] [--cc ...] [--subject S]
        [--body TEXT | --body-file F] [--html] [--attach F]... [--json]
@@ -703,11 +741,14 @@ S/MIME（P8）
 - 退出码：0 成功；1 一般/配置/数据库/输入错误；2 用法错误（clap）；3 认证失败；4 网络错误；5 协议/WBXML/服务器 Status 错误；130/143 被 SIGINT/SIGTERM 中断
 - 全局选项：`--config PATH`、`--json`（错误写 stderr，不污染 stdout）、`-q/--quiet`（作用于 `sync`/`watch`）；`send --html` 表示正文按 text/html 发送（不是渲染选项）
 - 草稿命令固定操作草稿箱（Type=3，不使用 `-f`）：`TARGET` 默认草稿箱内顺序序号（1=最新），`--id` 走既有规则；查看草稿用 `list -f 草稿箱` / `show -f 草稿箱` / `read -f 草稿箱`。`draft new/edit` 不支持 `--bcc`（EAS Sync 不回传 Bcc，无法往返），`--bcc` 仅 `draft send` 本次生效；`draft new/edit` 的 `--body`/`--body-file` 可省略（可只存收件人或主题）；`draft edit` 成功后 ServerId 会变化（替换式 Add+Delete），输出含新/旧 `server_id` 与 `old_draft_deleted`
+- EML 导出：`export` 的 human 输出一行 `Exported <bytes> bytes to <path>`（只打印路径与字节数；不打印原始 MIME 头/正文）；`--json` 只允许输出本地缓存元数据：`id`（本地数字 id）/ `folder_id`（本地数字 folder id）/ `folder_server_id`（Fetch 使用的文件夹 ServerId）/ `server_id` / `subject`（本地 subject，NULL 时输出 `null`）/ `path`（实际写入的绝对路径）/ `bytes`（实际写入字节数）/ `body_type`（应为 4）/ `truncated`（应为 false）。stdout、stderr 与错误链都不得包含原始 MIME 头/正文或服务器响应片段（`export` 若复用会附带脱敏响应片段的 transport 错误，需屏蔽为仅状态码/上下文；用含敏感哨兵的合成响应测试）。默认文件名使用与附件相同的 sanitize 规则，路径不逃逸数据目录；默认路径为 `<data_dir>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`（`account_id` 为本地 `account.id`，避免清洗后同名账号碰撞），默认文件已存在时原子发布失败并追加 `-2`/`-3`… 不覆盖，`-o` 显式覆盖已有文件走原子替换；`--id` 沿用 `resolve_cli_target`（当前账号范围、忽略 `-f`），`-o` 目标是目录/symlink/junction/reparse point 时报输入错误。导出的是服务器存储的原始 MIME（不重新编码、不改 CRLF、不重新签名/解密）
+- 导出写盘：默认目录逐级校验/用 `secure_fs::create_private_dir`（0700 / Windows 私密 DACL）创建；临时文件用 `secure_fs::write_private_file`（创建即 0600 / Windows 私密 DACL，不覆盖已有；Unix 写入/flush 失败须清理自己创建的临时文件），默认路径用**原子不覆盖发布原语**（已存在则重选 `-2`/`-3`，不能先检查再 rename），`-o` 用 `secure_fs::replace_file` 允许覆盖；失败清理本次临时文件且保留已有目标文件。复用 `Store::open` 既有打开/迁移流程（允许初始化/迁移 schema，不新增 schema 变更），导出过程不写任何业务数据（message/attachment/folder/sync_state 不变）
+- EML 导入（P13，**暂不实现**）：命令与语义见 §7.2，先由协议 spike 决定；P12 不提供 `import` / `send --eml`
 - 不打印任何密码
 
 ---
 
-## 7. MIME 构建（发信）
+## 7. MIME 构建（发信）与 EML 导出（P12）
 
 - 用 `mail-builder`：
   - headers：From = 账号邮箱；To/Cc/Bcc 逗号分隔；Subject（库做 RFC 2047 编码）；Date（RFC 2822）；Message-ID（`<uuid@domain>`）；MIME-Version
@@ -717,6 +758,53 @@ S/MIME（P8）
   - 统一 CRLF
 - 12.0 SendMail 不需要 WBXML 包装（spike 已验证 raw message/rfc822 200）
 - 发送后本地不做 opimistic 插入；等下次 `sync` 在 Inbox/已发送里看到
+
+### 7.1 EML 导出（P12）
+
+目标：把服务器上的一封邮件按原始 MIME 导出为 `.eml`（RFC 822 字节，CRLF），可归档、导入其它客户端或作为证据；加密信保持原始 `smime.p7m`，签名信保持原始 `multipart/signed`（不重新封装）。
+
+- 协议：`ItemOperations Fetch`，`Options` 里同时给 `BodyPreference{Type=4, TruncationSize=10000000, AllOrNone=0}` 与 `AirSync:MIMESupport=2`（§4.3）。只给 Type=4 会被服务器静默降级成 Type=1，因此解析层必须严格校验 `Body.Type==4`。
+- 严格解码（字节保真）：
+  - `wbxml/reader.rs` 现有默认是 `from_utf8_lossy` 容错；为原始 MIME 增加严格解码入口（如 `decode_strict` 或 `WbxmlReader::strict()`），遇到任何非法 UTF-8 的 `STR_I` 返回 `WbxmlError`→`Error::Protocol`；现有 Sync 等调用保持原容错行为不变。
+  - 严格模式同时拒绝：同一元素内混合 `STR_I` 与 `OPAQUE`、重复 `OPAQUE`、`AirSyncBase:Data` 含非文本子元素；连续合法 `STR_I` 仍按顺序拼接。
+  - `OPAQUE` 值不解码为字符串，保留原始字节；`Data` 为 `Text` 时严格 UTF-8 解码后取原字节，为 `Opaque` 时原样使用。最终返回 `Vec<u8>` 原始 MIME 字节，不 trim、不做换行归一化。
+- 纯函数（`eas/item_ops.rs`）：
+  - `build_fetch_raw_mime_request(folder_id, server_id) -> Result<Vec<u8>>`（WBXML）
+  - `parse_fetch_raw_mime_response(&[u8]) -> Result<Vec<u8>>`：严格解码后校验 `ItemOperations.Status=1`、`Response/Fetch.Status=1`（若存在）、`Properties/AirSyncBase.Body`、`Body.Type==4`、`Data` 非空；`Truncated` 必须缺失或明确为 `0`/`false`（`1`/`true`/空值/未知值均报错）；`EstimatedDataSize` 必须存在、为合法十进制整数且等于 `Data` 的实际字节数（缺失/非法/不一致均报错）；返回原始 MIME 字节。
+- 服务编排（`service/eml.rs`）：
+  - target 解析复用 `service::read::resolve_cli_target`：`--id` 为布尔开关，在当前账号范围解析本地 id / ServerId 唯一前缀并忽略 `-f`；否则按文件夹顺序序号（默认收件箱）。取本地 `message.folder_id`（JSON `folder_id`）、`folder.server_id`（JSON `folder_server_id`，Fetch 的 CollectionId）与 `message.server_id`；本地无此邮件时提示先 `sync`。
+  - 走现有 transport 发 Fetch，不需要额外认证流程。复用 `Store::open` 既有打开/迁移流程（允许初始化/迁移 schema，不新增 schema 变更），但导出过程不写任何业务数据（`message`/`attachment`/`folder`/`sync_state` 行不变）。
+  - 路径：
+    - 默认：`<data_dir>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`（`safe_account` 为入库时已 ASCII 小写规范化的邮箱按附件 sanitize 规则清洗，`account_id` 为本地 `account.id`，用于区分清洗后同名的不同账号；两者与 `safe_server_id` 均校验不逃逸/Windows 保留名/大小写碰撞）；逐级创建缺失目录（`create_private_dir` 只建单级，已存在目录须先校验为真实目录且非 symlink/junction/reparse point，不安全组件报错；默认 `eml` 树权限 0700 / Windows 私密 DACL）；若目标文件已存在，依次尝试 `<safe_server_id>.eml`、`<safe_server_id>-2.eml`、`<safe_server_id>-3.eml`…（有上限，耗尽报错；按平台/卷等价规则判断大小写与 Unicode 规范化碰撞）**不覆盖**。
+    - `-o PATH`：目标文件路径（目录/symlink/junction/reparse point 报输入错误），缺失父目录创建，已存在的目标文件允许原子替换。
+  - 写盘：
+    - 默认路径**不覆盖发布必须原子**：新增/复用 `secure_fs` 的不覆盖发布原语（Unix `link(2)`+删除临时或 `renamex_np(RENAME_EXCL)`/`renameat2(RENAME_NOREPLACE)` 等可用原子原语；Windows `MoveFileExW` 不带 `REPLACE_EXISTING`），目标已存在时返回 `AlreadyExists` 并由上层重选 `-2`/`-3` 后缀重试，不能先检查再 `replace_file`（并发窗口）；`-o` 才调用允许覆盖的 `replace_file` 原子替换。**默认发布必须使用具有原子不覆盖语义的系统原语**；平台或文件系统不支持时报错，保留已有目标并清理临时文件；目录锁只能作为辅助措施，不能作为唯一保证；补原语不支持时返回错误、保留已有目标并清理临时文件的测试。
+    - 同目录临时文件用 `secure_fs::write_private_file`（创建即 0600 / Windows 私密 DACL，`create_new`）；`write_private_file` 在 Unix 上若已 `create_new` 创建成功但后续 write/flush/权限收紧失败，必须删除自己刚创建的临时文件（不得删除预存在文件）；成功后的临时文件由导出侧在替换/发布失败时清理。任何失败保留已有目标文件、不落半成品。
+  - 错误/隐私：错误信息不含 MIME 正文/头、不含服务器响应片段；`export` 若复用会把响应片段带进错误的 transport 错误，需屏蔽为仅状态码/上下文（用带敏感哨兵的合成响应验证 stdout/stderr/错误链无泄漏）。
+- CLI/输出：`export <TARGET> [-f FOLDER] [--id] [-o PATH] [--json]`；human 只输出 `Exported <bytes> bytes to <path>`；JSON 仅含本地缓存元数据 `id` / `folder_id` / `folder_server_id` / `server_id` / `subject`（NULL→`null`）/ `path`（实际绝对路径）/ `bytes`（实际文件字节数）/ `body_type`（4）/ `truncated`（false）。退出码：输入/文件/DB 错误 1，clap 用法错误 2，认证 3，网络 4，协议 5。
+- 不做：不解密、不验签、不重新生成 Message-ID/Date、不把 raw MIME 缓存进 DB；离线不能导出（必须联网）
+
+### 7.2 EML 导入（P13 候选，先 spike 再决定）
+
+**范围决定**：P12 只做导出（只读、协议已实测）。导入会写邮件（发信不可逆 / 草稿会落到服务器），且有未验证的服务器行为，列为 P13；当前不提供任何导入命令。P13 先做 13a spike（主控联网、合成 `.eml`、自发自收并清理），结果回填后再决定实现哪种形态。
+
+候选形态：
+
+1. **草稿导入（优先候选）**：`draft import <FILE.eml> [--json]` —— 读 `.eml` 原始 MIME，走 P11a 已验证的 `Sync Add AirSyncBase.Body{Type=4, Data=<MIME>}` 建服务器草稿（不直接发信；用户可在网页/其它客户端检查后再发）。需 spike：MIME 里的 `From`/`Date`/`Message-ID`/`Bcc` 服务器如何处理，带 `smime.p7m`/`multipart/signed` 的草稿能否创建与读回，超大附件限制；并评估 P11 的 `draft edit`/`draft send` 会重建 MIME，对导入的签名信、加密信与 Bcc 有什么影响。
+2. **直接发信**：`send --eml <FILE.eml>` —— 原始 MIME 直接走 `SendMail`。需 spike（必须用 P12 `Body.Type=4 + MIMESupport=2` Fetch 取回并与导入前逐项/逐字节比对原始 MIME，分别记录 CMS 签名实体完整性 `cms_integrity_ok`（`-noverify`）与证书链可信性 `chain_trusted`；证书链失败不等于服务器改写；核对加密信封能否识别；无法取回时标记未验证）：服务器是否重写/拒绝与认证账号不一致的 `From`，收件人是否只取 MIME 头（是否需要 `--to` 覆盖/拒绝 `--bcc`），是否改写 `Date`/`Message-ID`，加密信能否透传，大小限制。
+
+签名语义需分清（不能笼统说「改头就坏签名」）：
+- `multipart/signed` 的 CMS 签名保护的是被签名的 MIME 实体（正文/附件段），外层 `From`/`Date`/`Subject` 等头不在 CMS 签名范围内；改写外层头不必然破坏 CMS 签名，但可能破坏 DKIM 或收件端展示，仍不在未经验证时静默修改。
+- 加密信（`application/pkcs7-mime` enveloped-data）应尽量原样透传；外层头处理需由 13a 实测。
+- 草稿读回对比不能只看普通 Sync（P11a 已确认 Sync 不回传 Bcc、`DateReceived` 是创建时间，且字段可能不可见/被剥离/被改写）；13a 需在草稿 Add 后用 P12 的 `Body.Type=4` Fetch 取原始 MIME，与导入前 `.eml` 逐项/逐字节比对，分别判定「字段不可见」「服务器剥离」「服务器改写」，并分别记录 CMS 签名实体完整性（`cms_integrity_ok`，`-noverify`）与证书链可信性（`chain_trusted`；证书链失败不等于服务器改写）、核对加密信封能否识别；无法取得原始 MIME 时标记「未验证」。若 Sync 与 Type=4 Fetch 两条读取路径都不返回某字段，只能记录为「两条读取路径均不可见，服务器存储状态未确认」，不要臆断为剥离或改写。
+
+若后续实现，通用约束：
+- 默认原样透传字节（CRLF 不归一化），**不得**静默修改签名实体或加密正文；需要修改头时明确报错或要求显式选项
+- `.eml` 解析失败/为空/超限/含不支持结构时拒绝并给可读错误；`--dry-run` 只做校验与摘要、不发送
+- 草稿/发信输出不打印正文与 Bcc 地址；合成测试样本（含合成密钥、响应、日志）不入库
+- Bcc 隐私验证：同一地址同时用作 To/Cc/Bcc 可能被服务器去重/合并，不能独立验证；需使用受控且可区分的自有地址/别名，没有该环境时在结论中记录为未验证
+- 13a 测试需带唯一测试前缀；非幂等请求（Add/SendMail）超时不得自动重放；失败后按测试标识核查服务器残留并清理
+- 13a spike 前不写实现任务书（13b/13c 待定）
 
 ## 8. S/MIME（P8）
 
@@ -855,6 +943,10 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | 服务器草稿 Bcc 不可往返（MIME Bcc 被接受但 Sync 不返回） | CLI 读回的草稿缺少 Bcc | v1 草稿 `--bcc` 拒绝（`draft new/edit`）；`draft send --bcc` 仅发送时加入 MIME；文档标注；外部客户端草稿如有 Bcc 本 CLI 不感知 |
 | 服务器草稿原生正文类型不可见（Sync Body.Type 仅为偏好） | HTML/纯文本判定错误 | CLI 创建/编辑时本地记录 `body_is_html`；外部草稿用 Fetch Type=1 vs Type=2 内容差异判定；`draft edit/send` 按需 Fetch 全文 |
 | 多客户端/并发编辑同一草稿（EAS 12.0 无版本号） | 后写覆盖先写 | 替换式编辑基于本地缓存重建完整 MIME；建议先 `sync -f 草稿箱`；文档说明 last-write-wins；替换后 ServerId 变化 |
+| EML 导出原始 MIME 的字节保真（**P12a 部分验证 2026-12-23**） | 导出的 `.eml` 非原始字节 | 实测普通/签名/加密/附件 4 类样本，`Body.Data` 为 CRLF 原文；签名样本导出后 `openssl cms -verify -inform SMIME -noverify` 的 CMS 签名完整性验证成功（`-noverify` 不校验证书链）。`Data` 经 WBXML `STR_I` UTF-8 文本传输，本次样本 MIME 全为 ASCII（因此字符数等于 UTF-8 字节数）；非 UTF-8 的 8bit 历史邮件未测。实现必须走严格解码（非法 UTF-8 报协议错误、`OPAQUE` 保留字节），`Body.Type!=4`/长度不符拒绝写出；验收需用同封独立 Fetch 原始字节比对，不能只靠验签成功推断整封原样 |
+| EML 导出大邮件（50MB 附件未测） | 内存/超时/响应截断 | WBXML 响应整体进内存且无流式；实现必须整体校验 `Truncated`/`EstimatedDataSize` 与实际字节数后再写盘，失败不落半成品；大邮件真实验收按需另做并记录耗时/内存，必要时后续再评估上限提示 |
+| EML 导出依赖服务器存储的 MIME | 与发件人原始字节可能有服务器侧差异 | 导出的是服务器存储的原始 RFC822 MIME；签名样本 CMS 验签成功只说明受保护 MIME 实体完整（不证明外层头与服务器存储版本外的一切）；不承诺修复服务器侧已有改写；文档注明「服务器存储版本」 |
+| EML 导入服务器行为未测（P13） | From 伪造/被改写、Bcc 泄露、签名/加密语义、超大附件拒收 | P13 先做 13a spike（合成 `.eml`、自发自收、清理）再决定；用 P12 Fetch 比对导入前后原始 MIME；Bcc 用可区分地址验证（否则标未验证）；默认原样透传、不静默改签名实体/加密正文；未验证前不提供导入命令 |
 
 ## 11. 参考资料
 
@@ -862,3 +954,4 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 - MS-ASCMD（EAS 命令）、MS-ASHTTP（HTTP 头/认证）、MS-ASAIRS（AirSyncBase）、MS-ASEMAIL
 - 参考实现：`pyactivesync`（PyPI 0.17.0，含完整 WBXML token 表与 16.1 客户端实现；已下载于 `~/scratch/2026-12-21-eas-spike/ref/`）
 - spike 脚本与样本：`~/scratch/2026-12-21-eas-spike/{spike.py,spike2.py,spike3.py,spike4.py,spike5.py,responses/}`
+- EML 原始 MIME 探针（P12a，仅本地 scratch，含真实邮件样本不入库）：`~/scratch/2026-12-23-eml-probe/`

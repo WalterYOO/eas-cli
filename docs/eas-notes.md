@@ -98,3 +98,27 @@
 - **发送草稿流程**：Add MIME 草稿（To=自己）→ Sync 确认 → raw `SendMail`（`SaveInSentItems=1`）→ HTTP 200 空 body → Sync Delete 草稿（Status=1）→ 草稿箱无残留 → Inbox `FilterType=6` 同步命中测试信（From/To=自己、Subject 一致）→ Inbox `DeletesAsMoves=0` 永久删除。全程无独立 send-draft 命令。
 - **HTML/正文表头细节**：MIME 用 `Content-Type: text/html` 时 Sync Type=1 给转换文本、Fetch Type=2 给原始 HTML；纯文本 MIME `Content-Type: text/plain`。
 - **清理**：最终校验草稿箱回到基线 7 封、无 `EAS-SPIKE-P11A-*`；收件箱和已删除文件夹也无该前缀残留。
+
+## P12 EML 原始 MIME 实测（2026-12-23）
+
+目的：确认 EAS 12.0 能否直接取回完整原始 MIME，用于 `.eml` 导出。全部为只读 Fetch/Sync（未改任何邮件），脚本与响应在本地 scratch `~/scratch/2026-12-23-eml-probe/`（含真实邮件内容，**不入库**）。
+
+- **ItemOperations Fetch 需要 `MIMESupport=2`**：
+  - 请求 Options 同时带 `AirSyncBase:BodyPreference{Type=4, TruncationSize=10000000, AllOrNone=0}` 与 `AirSync:MIMESupport=2` → HTTP 200，响应 `Body.Type=4`，`Body.Data` 为完整原始 RFC822 MIME 文本（CRLF，WBXML `STR_I`）；`EstimatedDataSize` 与实际长度一致（样本 MIME 全为 ASCII，字符数==UTF-8 字节数；实现按字节校验）。
+  - 只带 `BodyPreference Type=4`（无 `MIMESupport`）→ 静默回退 `Body.Type=1` 纯文本（加密信 `EstimatedDataSize=0`、Data 为空）；带 `MIMESupport=1`（普通/签名/加密信都试了）→ 同样回退 `Body.Type=1`（加密信 Data 为空）。**必须用 2**，且客户端要校验响应 Type=4。
+  - Fetch 的 `TruncationSize` 与 `MIMETruncation` 被忽略：`TruncationSize=1000` 仍返回完整 217525 字符；`MIMETruncation=0/1` 同样完整；响应无 `Truncated` 字段。
+- **字节保真注意**：探针用 Python WBXML 解码（UTF-8 严格解码），未覆盖非法 UTF-8 场景；仓库现有 `wbxml/reader.rs` 默认 `from_utf8_lossy`、`item_ops.rs` 对 `OPAQUE` 有损转换，P12b 需为导出加严格解码路径（见 DESIGN §4.3/§7.1）。
+- **样本结果**（同一账号收件箱真实邮件）：
+  | 样本 | Data 长度（字符；本批 ASCII 样本等于字节数） | 结构 | 验证 |
+  | --- | --- | --- | --- |
+  | 普通纯文本 | 217525 | `multipart/mixed`，含 Received/Date/From/To/Subject/Message-ID/MIME-Version | CRLF 完整 |
+  | S/MIME 签名 | 169785 | `multipart/signed` + `smime.p7s` | 导出 `.eml` 后 `openssl cms -verify -inform SMIME -noverify` → **CMS Verification successful**（`-noverify` 只验证 CMS 签名完整性，不校验证书链）；全文件无孤立 LF（2342 个 CRLF） |
+  | S/MIME 加密 | 483228 | `application/pkcs7-mime; ... base64` | 原始信封完整（未解密） |
+  | 带附件 | 262075 | `multipart/related` | 结构完整 |
+  - 最大加密样本 483228 字符（约 487KB 响应）仍完整返回；50MB 附件邮件未测。
+  - 原始 MIME 中 `Subject` 已按 RFC 2047 编码（`=?UTF-8?B?...?=`），`From` 也有编码头；导出不需要重新编码。
+- **Sync 路径（备选，不进 P12）**：
+  - `Sync` Options 带 `MIMESupport=2` 且 `MIMETruncation` 省略或 `8` 时，`Commands/Add/ApplicationData/AirSyncBase.Body{Type=4}` 直接内联完整原始 MIME（278486 字符样本完整，无 `Truncated`）。
+  - `MIMETruncation=0` → `Truncated=1`、无 Data；`MIMETruncation=6` → `Truncated=1`、Data 51199 字符。
+  - 本次探针的 `SyncKey=0` 请求带特定 Options 组合（`FilterType=6`/`MIMESupport=2`/`MIMETruncation`/`BodyPreference Type=4`）时，WBXML 响应仅含顶层 `Sync/Status=5`、无 `Collection/Commands`（不是 HTTP 空 body，也无邮件数据）；不能泛化为「握手不能带 Options」——现有 Sync 初始同步带 Options（`MIMESupport=0`）正常，P12 不改 Sync。已有增量 key 只返回变化邮件，不适合导出旧信；因此 P12 用逐封 Fetch。
+- **清理**：未创建/删除/修改任何服务器邮件；探针仅 Fetch/Sync（推进了 spike 设备的 SyncKey，无邮件变更）。

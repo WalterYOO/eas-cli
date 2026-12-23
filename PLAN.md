@@ -1,6 +1,6 @@
 # eas-cli 开发计划
 
-- 状态：草案 v0.2（2026-12-23）
+- 状态：草案 v0.3（2026-12-23）
 - 设计依据：[DESIGN.md](DESIGN.md)
 - 原则：**先解锁后续、先做不确定性最大的、先做验证成本最低的**；每个阶段都有可执行的验收命令，没过验收不算完成。
 
@@ -22,8 +22,10 @@
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
 | P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 | P11 | 草稿功能（创建/编辑/发送/删除） | 🔄 P11a 已完成（2026-12-23）；P11b 待开始 | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
+| P12 | EML 导出（原始 MIME） | 🔄 P12a 已完成（2026-12-23）；P12b 待开始 | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
+| P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
 
-> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。
+> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）且先做 13a spike 再决定是否出 13b/13c；13a 中「用真实 `draft edit/send` 评估重建 MIME 影响」一项依赖 P11b 完成，P11b 未完成前该子项记为待验证，其余 13a 项可先行。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。
 
 ---
 
@@ -453,12 +455,391 @@ eas-cli draft delete <TARGET>
 
 ---
 
+## P12 · EML 导出（原始 MIME）
+
+设计依据：[DESIGN.md](DESIGN.md) §2「EML / 原始 MIME」、§4.3「ItemOperations Fetch（取原始 MIME）」、§6「EML（P12）」、§7.1「EML 导出（P12）」。
+
+### 12a 协议 spike（已完成 2026-12-23；主控联网，只读）
+
+状态：**已完成（2026-12-23）**；完整实测见 `docs/eas-notes.md`「P12 EML 原始 MIME 实测（2026-12-23）」，设计已回填 DESIGN.md §2/§4.3/§6/§7.1/§10。
+
+任务：
+- [x] `ItemOperations Fetch` Options 同时带 `AirSyncBase:BodyPreference{Type=4, TruncationSize, AllOrNone=0}` 与 `AirSync:MIMESupport=2`：返回 `Body.Type=4` + 完整原始 RFC822 MIME（CRLF）；`EstimatedDataSize` 与实际长度一致。
+- [x] 反例：只带 `BodyPreference Type=4`（无 MIMESupport）或 `MIMESupport=1` → 静默回退 `Body.Type=1`（加密信 Data 为空）；Fetch 忽略 `TruncationSize=1000` / `MIMETruncation=0/1`，无 `Truncated`。
+- [x] 样本：普通纯文本（`multipart/mixed`）、S/MIME 签名（`multipart/signed`，导出 `.eml` 后 `openssl cms -verify -inform SMIME -noverify` 的 CMS 签名完整性验证成功；`-noverify` 不校验证书链）、S/MIME 加密（`application/pkcs7-mime` base64，483228 字符）、带附件（`multipart/related`）。
+- [x] `Sync` 备选路径记录：`MIMESupport=2` + `MIMETruncation` 省略/`8` 内联原始 MIME；`MIMETruncation=0` 无 Data、`6` 截断约 51199 字符；本次探针 `SyncKey=0` 请求带特定 Options 组合返回 WBXML 顶层 `Sync/Status=5`（无 `Collection/Commands`，不是 HTTP 空 body；不能泛化为握手不能带 Options）。P12 决定仍用逐封 Fetch、不改 Sync。
+- [x] 注意：探针用 Python 严格 UTF-8 解码；仓库现有 `wbxml/reader.rs` 为 lossy 容错、`item_ops.rs` 对 OPAQUE 有损转换，12b 必须为导出加严格解码路径（不改 Sync 容错）。
+- [x] 未测项写入 DESIGN §10：50MB 大附件、非 UTF-8 8bit 历史邮件。
+
+脚本（本地 scratch，不入库）：`~/scratch/2026-12-23-eml-probe/probe_fetch_mime.py`、`probe_sync_mime.py`、`probe_sync_mime2.py`、`probe_more.py`、`probe_limits.py`、`inspect_mime.py`。
+
+### 12b 实现（开发 worker；离线）
+
+任务：
+- [ ] 严格 WBXML 解码（字节保真）：
+  - `wbxml/reader.rs` 增加严格解码入口（如 `decode_strict`/`WbxmlReader::strict()`）：`STR_I` 出现非法 UTF-8 即返回错误；不得改变现有默认 lossy 容错行为（Sync 等调用不受影响）。严格模式还必须拒绝静默丢内容：同一元素内混合 `STR_I` 与 `OPAQUE`、重复 `OPAQUE`、`AirSyncBase:Data` 含非文本子元素均报错；连续合法 `STR_I` 仍按顺序拼接。补单测：非法 UTF-8 严格模式报错、默认模式行为不变、合法非 ASCII 原样保留、混合 STR_I/OPAQUE、重复 OPAQUE、Data 带子元素均报错。
+- [ ] `eas/item_ops.rs`（纯函数，便于单测）：
+  - `build_fetch_raw_mime_request(folder_id, server_id) -> Result<Vec<u8>>`：Options 里 `BodyPreference{Type=4, TruncationSize=10000000, AllOrNone=0}` + `AirSync:MIMESupport=2`（`MIMESupport` 在 AirSync 页，token 已有）；WBXML 字节比对单测。
+  - `parse_fetch_raw_mime_response(&[u8]) -> Result<Vec<u8>>`：用严格解码解析；校验顶层 `ItemOperations.Status=1`、`Response/Fetch.Status=1`（若存在）、`Properties/AirSyncBase.Body`、`Body.Type==4`、`Data` 非空；`Truncated` 必须缺失或明确为 `0`/`false`（`1`/`true`/空值/未知值报错）；`EstimatedDataSize` 必须存在、为合法十进制整数（字节）且等于 `Data` 实际字节数（缺失/非法/不匹配报错）；`Data` 为 `Text` 时严格 UTF-8 解码后取原字节，为 `Opaque` 时保留原始字节（不得 `from_utf8_lossy`）；返回 `Vec<u8>` 原始 MIME，保留 CRLF、不 trim/不归一化；`Data` 混合 `STR_I`/`OPAQUE`、重复 `OPAQUE`、非文本子元素均报错（S2）。**不得**把回退的 `Type=1` 当成功；协议错误用 `Error::Protocol`，错误信息不含 MIME 内容。合成 WBXML 夹具覆盖：成功（含非 ASCII/CRLF/尾部空白逐字节一致）、连续 STR_I 拼接、`OPAQUE` 原样、非法 UTF-8、混合/重复 OPAQUE、Data 带子元素、Type=1、空 Data、Truncated 各异常值、EstimatedDataSize 缺失/非法/不匹配、Status 错误。
+- [ ] `service/eml.rs`：
+  - target 解析复用 `service::read::resolve_cli_target`：`--id` 为布尔开关，在当前账号范围解析本地 id / ServerId 唯一前缀并忽略 `-f`；否则按顺序序号（默认收件箱）；本地无该邮件时提示先 `sync`；取 `message.folder_id`、`folder.server_id`、`message.server_id` Fetch。补跨账号、前缀歧义、序号越界测试。
+  - DB：复用 `Store::open` 既有打开/迁移流程（允许初始化/迁移 schema；不新增 schema 变更），但导出过程不得 INSERT/UPDATE/DELETE 业务表（`message`/`attachment`/`folder`/`sync_state` 行不变）；补无 DB/旧版本 DB 行为测试（正常初始化/迁移后找不到邮件报错）。
+  - 路径：默认 `<data_dir>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`（`safe_account` 为入库时已 ASCII 小写规范化的 `account.email`、`safe_server_id` 为 `server_id`，两者均按 `attachments::sanitize_file_name` 同一规则清洗；`account_id` 为本地 `account.id`，保证清洗后同名账号不碰撞；三者均校验不逃逸、Windows 保留名、大小写/清洗后碰撞）；目录逐级创建/校验：缺失组件用 `secure_fs::create_private_dir`（只建单级），已存在组件必须校验为真实目录且非 symlink/junction/reparse point，不安全组件报错；默认 `eml` 树权限 0700 / Windows DACL；默认目标已存在则依次尝试 `-2`/`-3`…（有上限，耗尽报错），**不覆盖**。`-o PATH` 为目标文件（目录/symlink/junction/reparse point 报输入错误）；缺失父目录创建；已存在文件允许原子替换。
+  - 原子不覆盖发布（S1）：在 `secure_fs` 新增/复用不覆盖发布原语（优先平台原子原语：Unix `link(2)`+删临时或 `renamex_np(RENAME_EXCL)`/`renameat2(RENAME_NOREPLACE)` 等；Windows `MoveFileExW` 不带 `REPLACE_EXISTING`），目标已存在返回 `AlreadyExists` 交上层重选后缀；**不得**用“检查不存在 → `replace_file`”规避（并发两个导出会互相覆盖）；**默认发布必须使用具有原子不覆盖语义的系统原语；平台或文件系统不支持时返回错误，保留已有目标并清理临时文件；目录锁只能作为辅助措施，不能作为唯一保证**；仅 `-o` 显式路径使用允许覆盖的 `secure_fs::replace_file`。补两个并发导出同目标、清洗后同名、已有默认文件内容不变、`-o` 覆盖、原子原语不支持时返回错误并保留旧文件/清理临时文件（可通过注入发布函数模拟）测试。
+  - 写盘/清理（S3）：同目录临时文件用 `secure_fs::write_private_file`（创建即 0600 / Windows 私密 DACL、`create_new` 不覆盖）；强化该 helper（或导出侧封装）：Unix 上 `create_new` 成功后若 write/flush/权限收紧失败，必须删除自己刚创建的临时文件，且绝不删除预存在文件；成功后的临时文件在发布/替换失败时由导出侧清理。任何失败保留已有目标文件、不落半成品。补 Unix 0600、写入/flush 失败清理、预存在同名临时文件不被删、发布/替换失败清理与保留旧文件测试（Windows 权限/ACL 测试按现有平台测试方式）。
+  - 错误/隐私：human 只输出路径/字节数；JSON 只允许本地缓存元数据 `id/folder_id/folder_server_id/server_id/subject/path/bytes/body_type/truncated`（`subject` 为 NULL 时 `null`，`path` 为实际绝对路径，`bytes` 为写入文件字节数）；stdout、stderr 与错误链不得含原始 MIME 头/正文或服务器响应片段。`export` 若复用会附带脱敏响应片段的 transport 错误，需屏蔽为仅状态码/上下文；用带敏感哨兵的合成响应测试 stdout/stderr/错误链无泄漏。不得在日志记录 MIME 内容。
+- [ ] CLI：`cli.rs` 新增 `export <TARGET> [-f FOLDER] [--id] [-o PATH] [--json]`；`main.rs` human 一行 `Exported <bytes> bytes to <path>` 与上述 JSON 字段；退出码沿用现有约定（输入/文件/DB 1、clap 用法 2、认证 3、网络 4、协议 5）。
+- [ ] 离线测试：target 解析（含 `--id` 为布尔开关、忽略 `-f`、跨账号/歧义/越界）、默认/-o 路径与碰撞（含清洗后同名账号、目录逐级复用/拒绝不安全组件）、不覆盖默认/显式覆盖、并发导出不互相覆盖（S1）、原子写、失败保留旧文件与临时文件清理、Type=1 拒绝、空 Data/Truncated 异常/长度异常、严格 UTF-8/OPAQUE 字节保真、混合/重复 OPAQUE 拒绝（S2）、JSON 字段/退出码、无响应片段泄漏、无 DB 业务写入；全部用合成样本（不含真实邮件内容）。不联网、不用真实凭据。
+- [ ] 文档（协调者在代码集成后更新；开发 worker 不改文档）：README `export` 用法与限制（需联网、导出服务器存储原始 MIME、加密信不解密、不缓存、默认不覆盖）、`skills/eas-cli/SKILL.md` 与 `skills/eas-cli/references/commands.md`、CHANGELOG；确认 DESIGN/PLAN 与实测一致。
+- [ ] 离线验收：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；新增测试覆盖；独立审查（新 review worker，Codex）无 blocker/should-fix 或已复审通过。
+
+**验收（离线）**：上述命令全绿；`export` 请求字节/严格响应解析/路径/私密原子写/错误路径/隐私测试覆盖；不联网、不提交真实邮件夹具。
+
+### 12c 真实环境验收（主控；联网）
+
+**前置**：同步完成后采集 DB 基线（导出前后对比 `message`/`attachment`/`folder`/`sync_state` 行内容不变）；在本地缓存中选定四类样本并记下本地数字 id（12c 脚本按数字 id 查询本地缓存，不使用 ServerId 前缀；不要依赖「最新一封」恰好是某类）：
+- `PLAIN_ID`（普通纯文本）、`SIGNED_ID`（S/MIME 签名）、`ENCRYPTED_ID`（S/MIME 加密）、`ATTACH_ID`（带附件）
+- 另准备独立的原始 MIME 参照：用探针脚本对同一 ServerId 再做一次 `Body.Type=4 + MIMESupport=2` Fetch，把 `Data` 写成参照文件（`ref/*.eml`），用于逐字节比对；验签只证明受签 MIME 实体完整，不能替代整封字节比对。
+- 隐私/清理纪律（S4）：`umask 077`，每次验收用 `mktemp -d` 建独立私有临时目录，不写固定 `out/`；`--json` 输出与邮件头/结构检查只在私有目录内解析，终端/验收日志只记录文件名、字节数、布尔结果和退出码，**不打印真实 subject/邮件头/正文**；`trap cleanup` 清理本次 `mktemp` 目录与身份复核通过的本次登记文件；默认路径导出前记录目录基线清单；每次默认导出成功后立即从 JSON 返回路径校验其位于预期 `eml` 目录、不在基线中，并登记设备号、inode、大小与内容摘要；退出时（含失败中断路径）只删除已登记、`lstat` 为普通文件且设备号/inode/大小/摘要全部一致的文件，不按目录 diff 删除，不误删同期其他进程或用户已有导出。
+
+**验收脚本骨架**（`set -euo pipefail`，失败即停；运行前由主控准备 `PROBE`（scratch 探针，接口 `fetch_ref.py <CollectionId> <ServerId> <out.eml>`，用 `Body.Type=4 + MIMESupport=2` 独立 Fetch 并将 `Data` 原样写文件、不打印内容）、`EML_ROOT`（CLI 数据目录下 `eml/`）与 `DB` 路径；`PLAIN_ID` 等四个样本必须使用本地数字 id，不使用 ServerId 前缀，另在本地缓存确认其确实对应所需类别；下列生成步骤均为可执行命令，不可省略）：
+```
+set -euo pipefail
+umask 077
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/eas-eml-accept.XXXXXX")
+cleanup() {
+  # 只删本次 mktemp 目录，以及本次登记、位于 EML_ROOT、基线不存在、身份摘要一致且路径无符号链接的文件
+  python3 - "$OUT/created.list" "$EML_ROOT" "$OUT/default_before.json" <<'PY' 2>/dev/null || true
+import hashlib, json, os, pathlib, stat, sys
+created = pathlib.Path(sys.argv[1]); root = pathlib.Path(os.path.abspath(sys.argv[2])); base = pathlib.Path(sys.argv[3])
+if not base.exists() or not created.exists():
+    sys.exit(0)  # 基线缺失禁止删除任何默认导出文件
+baseline = set(json.loads(base.read_text()))
+def safe_parents(q, root):
+    cur = q.parent
+    while True:
+        try:
+            st = cur.lstat()
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+        if cur == root:
+            return True
+        if root not in cur.parents:
+            return False
+        cur = cur.parent
+for line in created.read_text().splitlines():
+    r = json.loads(line); q = pathlib.Path(os.path.abspath(r["path"]))
+    if q == root or root not in q.parents or str(q) in baseline or not safe_parents(q, root):
+        continue
+    try:
+        st = q.lstat()
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino, st.st_size) != (r["dev"], r["ino"], r["size"]):
+            continue
+        if hashlib.sha256(q.read_bytes()).hexdigest() != r["sha256"]:
+            continue
+        q.unlink()
+    except FileNotFoundError:
+        pass
+PY
+  rm -rf "$OUT"
+}
+trap cleanup EXIT
+mkdir -p "$OUT/ref"
+# 0) 准备基线（实际命令）：从本地缓存查询四类样本的期望字段与默认目录/文件主体；只写私有文件，不打印
+python3 - "$DB" "$EML_ROOT" "$PLAIN_ID" "$SIGNED_ID" "$ENCRYPTED_ID" "$ATTACH_ID" > "$OUT/expected.json" <<'PY'
+import json, os, pathlib, sqlite3, sys, unicodedata
+db, eml_root, ids = sys.argv[1], pathlib.Path(os.path.abspath(sys.argv[2])), sys.argv[3:]
+con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+RESERVED = {"CON","PRN","AUX","NUL","COM1","COM2","COM3","COM4","COM5","COM6","COM7","COM8","COM9","LPT1","LPT2","LPT3","LPT4","LPT5","LPT6","LPT7","LPT8","LPT9"}
+def avoid_reserved(name):
+    stem = name.split(".")[0].rstrip()
+    return "_" + name if stem.upper() in RESERVED else name
+def split_name(name):
+    if "." in name:
+        stem, ext = name.rsplit(".", 1)
+        if stem: return stem, "." + ext
+    return name, ""
+def truncate(name):
+    if len(name) <= 180 and len(name.encode()) <= 240: return name
+    stem, ext = split_name(name)
+    ec, eb = len(ext), len(ext.encode())
+    if stem and ec < 180 and eb < 240:
+        maxc, maxb = 180 - ec, 240 - eb
+        t, nb = [], 0
+        for i, ch in enumerate(stem):
+            if i >= maxc or nb + len(ch.encode()) > maxb: break
+            t.append(ch); nb += len(ch.encode())
+        ts = "".join(t)
+        while ts and (ts[-1].isspace() or ts[-1] == "."): ts = ts[:-1]
+        if ts: return ts + ext
+    out, nb = [], 0
+    for i, ch in enumerate(name):
+        if i >= 180 or nb + len(ch.encode()) > 240: break
+        out.append(ch); nb += len(ch.encode())
+    return "".join(out)
+def sanitize(name):
+    cleaned = "".join("_" if (ch == "\0" or unicodedata.category(ch) == "Cc" or ch in '/\\<>:"|?*') else ch for ch in name)
+    t = cleaned
+    while t and (t[0].isspace() or t[0] == "."): t = t[1:]
+    while t and (t[-1].isspace() or t[-1] == "."): t = t[:-1]
+    if not t: return "attachment"
+    t = avoid_reserved(t.replace("..", "_"))
+    t = truncate(t)
+    while t and (t[0].isspace() or t[0] == "."): t = t[1:]
+    while t and (t[-1].isspace() or t[-1] == "."): t = t[:-1]
+    if not t or t in (".", ".."): return "attachment"
+    return avoid_reserved(t)
+assert len(ids) == 4, "four local numeric ids required"
+out = {}
+for name, mid in zip(("plain", "signed", "encrypted", "attachment"), ids):
+    assert mid.isdigit(), (name, "must be local numeric id")
+    row = con.execute("SELECT m.id,m.folder_id,f.server_id,m.server_id,m.subject,f.account_id,a.email FROM message m JOIN folder f ON f.id=m.folder_id JOIN account a ON a.id=f.account_id WHERE m.id=?", (int(mid),)).fetchone()
+    assert row, name
+    mid2, fid, fserver, server_id, subject, account_id, email = row
+    out[name] = {"id": mid2, "folder_id": fid, "folder_server_id": fserver, "server_id": server_id, "subject": subject}
+    if name == "plain":
+        out["_default_dir"] = str(eml_root / f"{sanitize(email)}-{account_id}")  # account.email 已在入库时 ASCII 小写规范化
+        out["_default_stem"] = sanitize(server_id)
+json.dump(out, sys.stdout, ensure_ascii=False)
+PY
+# 记录默认根目录已有条目（文件与目录，首次默认导出前；绝对路径不 resolve）与 DB 业务表基线摘要
+python3 - "$EML_ROOT" "$OUT/default_before.json" <<'PY'
+import json, os, pathlib, sys
+root = pathlib.Path(os.path.abspath(sys.argv[1])); entries = []
+if root.exists():
+    for d, dirs, names in os.walk(root):
+        entries.extend(os.path.abspath(os.path.join(d, n)) for n in dirs + names)
+json.dump(sorted(entries), open(sys.argv[2], "w"))
+PY
+python3 - "$DB" "$OUT/db.before" <<'PY'
+import hashlib, json, sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+h = hashlib.sha256()
+for table in ("message", "attachment", "folder", "sync_state"):
+    rows = con.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+    h.update(json.dumps(rows, ensure_ascii=False, default=str).encode())
+open(sys.argv[2], "w").write(h.hexdigest())
+PY
+# 默认导出登记函数：验证预期账号目录/文件名、无符号链接、不在基线，并登记设备号/inode/大小/摘要
+register_default() {
+  python3 - "$1" "$OUT" "$EML_ROOT" "$OUT/default_before.json" "$OUT/expected.json" "${2:-}" <<'PY'
+import hashlib, json, os, pathlib, stat, sys, unicodedata
+def fold(name): return unicodedata.normalize("NFC", name).casefold()
+meta = json.loads(pathlib.Path(sys.argv[1]).read_text()); out = pathlib.Path(sys.argv[2])
+root = pathlib.Path(os.path.abspath(sys.argv[3])); baseline = set(json.loads(pathlib.Path(sys.argv[4]).read_text()))
+expected = json.loads(pathlib.Path(sys.argv[5]).read_text()); ddir = pathlib.Path(os.path.abspath(expected["_default_dir"])); stem = expected["_default_stem"]
+created = out / "created.list"
+taken = set()
+for p in baseline:
+    pp = pathlib.Path(p)
+    if pp.parent == ddir: taken.add(fold(pp.name))
+if created.exists():
+    for line in created.read_text().splitlines():
+        cp = pathlib.Path(os.path.abspath(json.loads(line)["path"]))
+        if cp.parent == ddir: taken.add(fold(cp.name))
+def next_name():
+    n = 1
+    while True:
+        name = f"{stem}.eml" if n == 1 else f"{stem}-{n}.eml"
+        if fold(name) not in taken: return name
+        n += 1
+q = pathlib.Path(os.path.abspath(meta["path"]))
+assert q.parent == ddir and q.name == next_name(), "unexpected default path"
+cur = q.parent
+while True:
+    st = cur.lstat()
+    assert stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode), "unsafe directory component"
+    if cur == root: break
+    assert root in cur.parents, "not under EML_ROOT"
+    cur = cur.parent
+assert str(q) not in baseline
+st = q.lstat(); assert stat.S_ISREG(st.st_mode), "not a regular file"
+rec = {"path": str(q), "dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "sha256": hashlib.sha256(q.read_bytes()).hexdigest()}
+with open(created, "a") as f: f.write(json.dumps(rec) + "\n")
+if sys.argv[6]: pathlib.Path(sys.argv[6]).write_bytes(q.read_bytes())
+PY
+}
+# 1) 四类样本导出（--id 是布尔开关，TARGET 是参数值）；JSON 只落私有文件不打印
+eas-cli export --id "$PLAIN_ID"     -o "$OUT/plain.eml"      --json > "$OUT/plain.json"
+eas-cli export --id "$SIGNED_ID"    -o "$OUT/signed.eml"     --json > "$OUT/signed.json"
+eas-cli export --id "$ENCRYPTED_ID" -o "$OUT/encrypted.eml"  --json > "$OUT/encrypted.json"
+eas-cli export --id "$ATTACH_ID"    -o "$OUT/attachment.eml" --json > "$OUT/attachment.json"
+# 2) 参照文件（实际生成命令）：对四类样本同一 ServerId 独立 Fetch；参照缺失与字节不一致分别报错
+python3 - "$OUT/expected.json" "$PROBE" "$OUT/ref" <<'PY'
+import json, pathlib, subprocess, sys
+expected = json.load(open(sys.argv[1])); probe, ref = sys.argv[2], pathlib.Path(sys.argv[3])
+for name in ("plain", "signed", "encrypted", "attachment"):
+    out = ref / f"{name}.eml"
+    subprocess.run([sys.executable, probe, expected[name]["folder_server_id"], expected[name]["server_id"], str(out)], check=True)
+    assert out.exists() and out.stat().st_size > 0, (name, "ref missing")
+PY
+for name in plain signed encrypted attachment; do
+  if ! cmp -s "$OUT/$name.eml" "$OUT/ref/$name.eml"; then echo "byte mismatch: $name"; exit 1; fi
+done
+# 3) 签名：CMS 签名完整性（-noverify 不校验证书链），不输出内容
+openssl cms -verify -in "$OUT/signed.eml" -inform SMIME -noverify -out /dev/null
+# 4) 加密样本核实顶层 Content-Type、smime-type 及最外层 CMS ContentInfo 为 envelopedData（不打印头/不解密）
+python3 - "$OUT/encrypted.eml" <<'PY'
+import email, pathlib, re, subprocess, sys
+p = pathlib.Path(sys.argv[1])
+msg = email.message_from_bytes(p.read_bytes())
+assert msg.get_content_type() == "application/pkcs7-mime"
+assert (msg.get_param("smime-type") or "").lower() == "enveloped-data"
+proc = subprocess.run(["openssl", "cms", "-cmsout", "-in", str(p), "-inform", "SMIME", "-print"], capture_output=True, text=True)
+assert proc.returncode == 0
+m = re.search(r"^  contentType:\s+(\S+)", proc.stdout, re.M)
+assert m and m.group(1) == "pkcs7-envelopedData", "unexpected outer contentType"
+print("encrypted type ok")
+PY
+# 5) 默认路径：每次成功后立即登记（含归属/命名/无符号链接校验），再继续其他断言
+eas-cli export --id "$PLAIN_ID" --json > "$OUT/default1.json"
+register_default "$OUT/default1.json" "$OUT/default1.bin"
+eas-cli export --id "$PLAIN_ID" --json > "$OUT/default2.json"
+register_default "$OUT/default2.json"
+# 6) 统一校验六次导出的 JSON（精确类型/白名单/缓存基线）、路径名、权限、CRLF、与参照字节一致；重复导出后缀与旧文件不变
+python3 - "$OUT" "$EML_ROOT" <<'PY'
+import json, os, pathlib, stat, sys, unicodedata
+def fold(name): return unicodedata.normalize("NFC", name).casefold()
+out = pathlib.Path(sys.argv[1]); eml_root = pathlib.Path(os.path.abspath(sys.argv[2]))
+expected = json.loads((out / "expected.json").read_text()); ddir = pathlib.Path(os.path.abspath(expected["_default_dir"])); stem = expected["_default_stem"]
+before = set(json.loads((out / "default_before.json").read_text()))
+taken = {fold(pathlib.Path(p).name) for p in before if pathlib.Path(p).parent == ddir}
+def available(taken):
+    n = 1
+    while True:
+        name = f"{stem}.eml" if n == 1 else f"{stem}-{n}.eml"
+        if fold(name) not in taken: return name
+        n += 1
+first_name = available(taken); second_name = available(taken | {fold(first_name)})
+cases = [(n, out / f"{n}.eml", out / f"{n}.json") for n in ("plain", "signed", "encrypted", "attachment")]
+cases += [("default1", ddir / first_name, out / "default1.json"), ("default2", ddir / second_name, out / "default2.json")]
+ref_plain = (out / "ref" / "plain.eml").read_bytes()
+for name, p, jp in cases:
+    meta = json.loads(jp.read_text()); exp = expected["plain" if name.startswith("default") else name]
+    assert set(meta) == {"id", "folder_id", "folder_server_id", "server_id", "subject", "path", "bytes", "body_type", "truncated"}
+    assert type(meta["id"]) is int and meta["id"] == exp["id"]
+    assert type(meta["folder_id"]) is int and meta["folder_id"] == exp["folder_id"]
+    assert isinstance(meta["folder_server_id"], str) and meta["folder_server_id"] == exp["folder_server_id"]
+    assert isinstance(meta["server_id"], str) and meta["server_id"] == exp["server_id"]
+    assert meta["subject"] == exp["subject"]  # 基线在内存中比对，不打印
+    assert type(meta["body_type"]) is int and meta["body_type"] == 4 and meta["truncated"] is False
+    assert pathlib.Path(meta["path"]).is_absolute() and os.path.abspath(meta["path"]) == str(p)
+    assert type(meta["bytes"]) is int and meta["bytes"] == len(p.read_bytes()) == p.stat().st_size
+    st = p.lstat(); assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600, (name, "mode not 0600")
+    b = p.read_bytes(); assert b.count(b"\n") == b.count(b"\r\n"), (name, "lone LF")
+    if name.startswith("default"): assert b == ref_plain, (name, "default export differs from ref")
+    print(name, "ok", len(b))
+for d in (eml_root, ddir):
+    st = d.lstat(); assert stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o700, "dir mode not 0700"
+first = pathlib.Path(os.path.abspath(json.loads((out / "default1.json").read_text())["path"]))
+second = pathlib.Path(os.path.abspath(json.loads((out / "default2.json").read_text())["path"]))
+assert first.parent == second.parent == ddir
+assert first.name == first_name and second.name == second_name, (first.name, first_name, second.name, second_name)
+assert first.read_bytes() == (out / "default1.bin").read_bytes(), "first export overwritten"
+PY
+# 7) -o 覆盖：已有文件原子替换为新内容，权限仍 0600
+printf 'pre-existing' > "$OUT/overwrite.eml"
+eas-cli export --id "$PLAIN_ID" -o "$OUT/overwrite.eml" --json > "$OUT/overwrite.json"
+cmp -s "$OUT/overwrite.eml" "$OUT/ref/plain.eml"
+python3 - "$OUT/overwrite.eml" "$OUT/overwrite.json" <<'PY'
+import json, pathlib, stat, sys
+p = pathlib.Path(sys.argv[1]); meta = json.loads(pathlib.Path(sys.argv[2]).read_text())
+assert stat.S_IMODE(p.stat().st_mode) == 0o600 and meta["bytes"] == p.stat().st_size
+PY
+# 8) 失败路径与退出码（精确断言；已有目标不变且不留临时文件）
+mkdir -p "$OUT/fail"; printf 'existing-target' > "$OUT/fail/target.eml"
+FAIL_BEFORE=$(ls -A "$OUT/fail")
+set +e
+eas-cli export --id "$OUT/definitely-missing-id" -o "$OUT/fail/target.eml" --json > "$OUT/err.json" 2> "$OUT/err.log"; rc=$?
+set -e
+test "$rc" -eq 1
+test "$FAIL_BEFORE" = "$(ls -A "$OUT/fail")"
+test "$(cat "$OUT/fail/target.eml")" = "existing-target"
+mkdir "$OUT/fail/target-dir"; printf 'sentinel' > "$OUT/fail/target-dir/sentinel"; FAIL_BEFORE=$(ls -A "$OUT/fail"); DIR_BEFORE=$(cat "$OUT/fail/target-dir/sentinel")
+set +e
+eas-cli export --id "$PLAIN_ID" -o "$OUT/fail/target-dir" > /dev/null 2>&1; rc=$?
+set -e
+test "$rc" -eq 1
+test "$FAIL_BEFORE" = "$(ls -A "$OUT/fail")"
+test -d "$OUT/fail/target-dir" && test "$(cat "$OUT/fail/target-dir/sentinel")" = "$DIR_BEFORE"
+test "$(ls -A "$OUT/fail/target-dir")" = "sentinel"
+FAIL_BEFORE=$(ls -A "$OUT/fail")
+set +e
+eas-cli export 999999 -o "$OUT/fail/target.eml" --json > /dev/null 2>&1; rc=$?
+set -e
+test "$rc" -eq 1
+test "$FAIL_BEFORE" = "$(ls -A "$OUT/fail")"
+test "$(cat "$OUT/fail/target.eml")" = "existing-target"
+FAIL_BEFORE=$(ls -A "$OUT/fail")
+set +e
+eas-cli export > /dev/null 2>&1; rc=$?
+set -e
+test "$rc" -eq 2
+test "$FAIL_BEFORE" = "$(ls -A "$OUT/fail")"
+FAIL_BEFORE=$(ls -A "$OUT/fail")
+set +e
+eas-cli export --bogus-option > /dev/null 2>&1; rc=$?
+set -e
+test "$rc" -eq 2
+test "$FAIL_BEFORE" = "$(ls -A "$OUT/fail")"
+# 9) 导出前后 DB 业务表摘要一致（导出未写业务表）
+python3 - "$DB" "$OUT/db.after" <<'PY'
+import hashlib, json, sqlite3, sys
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+h = hashlib.sha256()
+for table in ("message", "attachment", "folder", "sync_state"):
+    rows = con.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+    h.update(json.dumps(rows, ensure_ascii=False, default=str).encode())
+open(sys.argv[2], "w").write(h.hexdigest())
+PY
+cmp -s "$OUT/db.before" "$OUT/db.after"
+```
+验收点：
+- 普通/签名/加密/附件各 ≥1 封；导出文件与同封独立 Fetch 参照 `cmp -s` 字节一致（CRLF 保留、无孤立 LF）；六次导出（四类 `-o` + 两次默认）均校验 JSON 白名单与精确类型（`type(v) is int`，拒 bool/float）、`bytes` 等于实际文件字节数、`body_type=4`、`truncated=false`、`path` 为实际绝对路径、`folder_id` 为本地数字 id、`folder_server_id` 等于本地/CollectionId 基线、`subject` 与本地缓存一致（脚本不打印）、文件精确 `0600`；两份默认导出文件内容也与独立参照 `ref/plain.eml` 逐字节一致。
+- 签名 `.eml` 的 `openssl cms -verify -inform SMIME -noverify` 通过（仅 CMS 完整性，不校验证书链）；加密样本核实 `application/pkcs7-mime` 且为 `enveloped-data`（不是 opaque signed-data），保持原始信封未解密。
+- 默认路径落在 `<data_dir>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`；路径名按运行前目录基线（含目录等占位项、按目标账号目录内文件名，按目标卷大小写不敏感 + Unicode NFC 规范化等价规则）独立计算两次最小可用后缀（首次 `base`，第二次 `base-2` 或下一个）；旧文件内容逐字节不变；`-o` 可原子覆盖已有文件且保持 `0600`；默认 `eml` 根目录、账号目录及文件权限分别精确 `0700`/`0700`/`0600`（Unix）。
+- 失败路径与退出码（脚本 `set +e` 逐项断言：不存在的 `--id` → exit 1 且已有 `-o` 目标不变、目标目录无临时残留；`-o` 指向已存在目录 → exit 1；序号越界（`export 999999`）→ exit 1；缺 TARGET → exit 2；未知参数 → exit 2；协议错误 Type=1/空 Data/Truncated/长度不符/混合 OPAQUE → exit 5 由离线测试覆盖，避免真实服务器构造异常）。
+- 导出前后 DB 业务表（`message`/`attachment`/`folder`/`sync_state`）行内容摘要一致；终端/日志/错误输出不含原始 MIME 头/正文、服务器响应片段或凭据。
+- 清理：`trap cleanup` 删除本次 `mktemp` 目录，并只删除本次成功登记、位于 `eml` 根目录、基线不存在、`lstat` 为普通文件且设备号/inode/大小/内容摘要未变化的新建文件（失败中断也按登记清理）；不按目录 diff 清理，不删用户已有或其它进程产生的文件；服务器侧无邮件变更。
+
+**验收记录**：待补。
+
+---
+
+## P13 · EML 导入（评估；待 13a spike 决策，暂不实现）
+
+设计依据：[DESIGN.md](DESIGN.md) §7.2「EML 导入（P13 候选，先 spike 再决定）」。
+
+结论先行：P12 只做导出。导入会写邮件（发信不可逆 / 草稿落到服务器），且服务器对 From/收件人/签名信的处理未验证，**13a 通过前不提供导入命令，也不写 13b/13c**。
+
+依赖：13a 中「用真实 `draft edit`/`draft send` 评估重建 MIME 的影响」依赖 P11b 可用；P11b 未完成前该子项记为待验证，其余 13a 项（原始 Sync Add/Delete、raw SendMail、P12 Fetch 比对）可先行。
+
+### 13a 协议 spike（主控联网；暂未开始）
+
+任务（只用合成 `.eml`/合成证书/合成 pfx，完成后删除测试信/草稿与临时密钥；记录唯一测试前缀如 `EAS-SPIKE-P13-<时间>`）：
+- [ ] 准备合成 `.eml`：普通带附件、HTML、`To/Cc/Bcc` 齐全、`From` 与账号不一致、带 `Date`/`Message-ID`、S/MIME 签名（合成 pfx）、S/MIME 加密（自签证书）。Bcc 隐私测试不得只用同一地址同时充当 To/Cc/Bcc（可能被去重）；需使用受控且可区分的自有地址/别名；若没有该环境，在结论中明确记为「Bcc 独立性未验证」。
+- [ ] 评估草稿形态：`Sync Add Body.Type=4 Data=<.eml 原始 MIME>`（P11a 已验证通道）→ 响应 `Responses/Add Status`/ServerId → 普通 Sync 核对可见字段，**并**对新建草稿做 P12 `Body.Type=4 + MIMESupport=2` Fetch 取原始 MIME，与导入前 `.eml` 逐项/逐字节比对，分别判定「字段不可见（Sync 不返回）」「服务器剥离」「服务器改写」，分别记录 CMS 签名实体完整性（`cms_integrity_ok`，如 `openssl cms -verify -inform SMIME -noverify`，仅签名/内容完整性）与证书链可信性（`chain_trusted`，用显式合成根或默认链校验；证书链失败不等于服务器改写）、加密信封能否识别（`application/pkcs7-mime` enveloped-data）；无法取得原始 MIME 时该项标记「未验证」而非推断；若 Sync 与 Type=4 Fetch 两条读取路径都不返回某字段，记录为「两条读取路径均不可见，服务器存储状态未确认」，不臆断为剥离/改写；覆盖 Bcc、附件、签名信封、加密信封、超大附件限制。
+- [ ] 评估 P11 `draft edit`/`draft send` 对导入草稿的影响（依赖 P11b；未完成前标待验证）：替换式 edit 重建 MIME 后签名/加密/Bcc/附件是否保留或丢失；send 后自发自收核对。
+- [ ] 评估直接发信形态：raw `SendMail`（`Content-Type: message/rfc822`）提交原样 `.eml` → 自发自收读回（**必须**用 P12 `Body.Type=4 + MIMESupport=2` Fetch 取原始 MIME 与导入前逐项/逐字节比对，分别记录 CMS 签名实体完整性与证书链可信性（`cms_integrity_ok` / `chain_trusted`，证书链失败不等于服务器改写）、核对加密信封识别，并用收件箱视图核对可见字段；无法取得原始 MIME 时该项标记「未验证」而非推断）：服务器是否改写/拒绝 From（与认证账号不一致时）、收件人是否只取 MIME 头、Date/Message-ID 是否改写、签名信受签 MIME 实体 CMS 完整性（`cms_integrity_ok`，`-noverify`）与证书链（`chain_trusted`）分别记录、加密信封能否识别（enveloped-data）且是否原样透传（无法取回原始 MIME 时标记未验证；证书链失败不等于服务器改写）、大小限制；注意 `multipart/signed` 只保护被签名 MIME 实体，外层头改写不等于 CMS 失效，但需记录 DKIM/展示影响。
+- [ ] 安全/隐私：Bcc 地址是否泄露到可见头/其它收件人；原 `.eml` 的 DKIM/签名头在改写后的处理策略。
+- [ ] 测试纪律：Add/SendMail 等非幂等请求超时不得自动重放；失败后按唯一测试前缀核查服务器残留并清理；合成密钥/响应/日志不提交、测试后清理。
+- [ ] 结论回填 DESIGN.md §7.2 / §10 与 `docs/eas-notes.md`；据此决定是否做 13b/13c，以及选 `draft import` 还是 `send --eml`（或都不做）。
+- [ ] 清理测试草稿/测试信并确认无残留。
+
+**验收（spike）**：上述问题逐项有实测结论（含响应/命令/日志摘要，已脱敏），测试数据清理干净；未验证前不在代码里加入口。
+
+---
+
 ## 不确定点 / 需要验证的清单（按优先级）
 
-1. **HTML-only 邮件正文**（P3）——决定读信是否残废，最优先确认
-2. **SaveInSentItems 是否生效**（P5）——决定已发送副本
+1. ~~**HTML-only 邮件正文**（P3）~~ 已验证（2026-12-22）：真实服务器支持 `Type=2` HTML Fetch 并缓存（`read --html`）；纯文本缺失时回退 Fetch HTML 并转文本的路径由离线单测覆盖（真实样本 HTML 为纯图片/仅样式，未触发非空文本转换）；详见 P9「HTML 读信验收记录」与 DESIGN §10
+2. ~~**SaveInSentItems 是否生效**（P5）~~ 已验证（2026-12-22）：本服务器上不生效（`send` 后已发送文件夹看不到副本）；详见 DESIGN §10
 3. ~~**Sync Change/Delete 语义**（P6）~~ 已验证（2026-12-22）：读状态/删除走 Sync Commands（响应在 `Responses`），移动走 MoveItems（Status=3 成功）；详见 `docs/eas-notes.md`
 4. ~~**S/MIME `security cms` 解密**（P8）~~ 已验证（2026-12-22）：正常 HOME + 钥匙串授权下 `read` 成功解密真实 `smime.p7m`（含 signed-inner 验签），另修复 warning 重复 bug；详见 8a 验收记录
 5. ~~**发信签名+加密的互操作**（P8b）~~ 已用真实公司 pfx 经 eas-cli `send --sign --encrypt` 自发自收实测通过（2026-12-22，`decrypted_and_verified` + CA 链校验；测试信已删）；Apple Mail/对方客户端实际打开确认未单独执行
 6. ~~**草稿 Sync Add/Change/Delete 与发送草稿**（P11a）~~ 已验证（2026-12-23）：草稿创建必须 `AirSyncBase.Body{Type=4, Data=<完整 MIME>}`（字段式被忽略）；Sync Change 对草稿内容无效（仅 Read 生效），编辑改为替换式 Add+Delete；Drafts 必须 `FilterType=0`；附件/HTML/长正文/Bcc/SendMail 流程均已实测；详见 `docs/eas-notes.md`「P11a 草稿实测」
-7. 以上每项验证完，结果补进 `DESIGN.md` §2 或 `docs/eas-notes.md`
+7. ~~**原始 MIME / EML 导出**（P12a）~~ 已验证（2026-12-23）：Fetch 需 `BodyPreference Type=4` + `AirSync:MIMESupport=2`，返回完整原始 MIME（签名样本导出后 `openssl cms -verify -inform SMIME -noverify` 的 CMS 签名完整性验证通过，未校验证书链）；详见 `docs/eas-notes.md`「P12 EML 原始 MIME 实测」
+8. **EML 导入的服务器行为**（P13a，待做）：From 改写/伪造、收件人来源与 Bcc（需可区分地址）、签名实体/加密信透传、P11 draft edit/send 重建 MIME 的影响、大小限制；需用 P12 Type=4 Fetch 比对导入前后原始 MIME；spike 前不实现导入
+9. 以上每项验证完，结果补进 `DESIGN.md` §2 或 `docs/eas-notes.md`
