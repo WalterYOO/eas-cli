@@ -131,6 +131,167 @@ pub fn tighten_file_permissions(path: &Path) -> Result<()> {
     }
 }
 
+/// 校验并收紧已存在目录为私有权限（Unix 0700；Windows 通过目录句柄设置私密 DACL）。
+///
+/// - Unix：以 `O_NOFOLLOW | O_DIRECTORY` 打开目录句柄（不跟随 symlink），校验为目录后
+///   在句柄上 `fchmod(0700)` 并复核模式；打开/收紧失败返回错误，调用方应拒绝使用。
+/// - Windows：以 `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` 打开句柄，
+///   拒绝 symlink/junction/reparse point/非目录，再在同一句柄上设置私有 DACL。
+pub fn tighten_dir_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        tighten_dir_permissions_unix(path)
+    }
+    #[cfg(windows)]
+    {
+        tighten_dir_permissions_windows(path).map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to tighten permissions on directory {}: {err}",
+                    path.display()
+                ),
+            ))
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn tighten_dir_permissions_unix(path: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("directory path contains NUL byte: {}", path.display()),
+        ))
+    })?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to open export directory without following links {}: {err}",
+                path.display()
+            ),
+        )));
+    }
+    // SAFETY: open 返回的是本次调用新创建的 fd，交由 OwnedFd 负责关闭。
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let raw = fd.as_raw_fd();
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fd 有效，stat 指向已初始化的栈内存。
+    if unsafe { libc::fstat(raw, &mut stat) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to inspect directory {}: {err}", path.display()),
+        )));
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(Error::Config(format!(
+            "refusing to use export directory that is not a real directory: {}",
+            path.display()
+        )));
+    }
+    // SAFETY: fd 指向已校验的目录。
+    if unsafe { libc::fchmod(raw, 0o700) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to tighten permissions on directory {}: {err}",
+                path.display()
+            ),
+        )));
+    }
+    let mut verify: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fd 有效，verify 指向已初始化的栈内存。
+    if unsafe { libc::fstat(raw, &mut verify) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to verify directory {}: {err}", path.display()),
+        )));
+    }
+    let mode = verify.st_mode & 0o777;
+    if mode != 0o700 {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to tighten permissions on directory {}: mode is {mode:o}, expected 700",
+                path.display()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn tighten_dir_permissions_windows(path: &Path) -> std::io::Result<()> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
+
+    let wide = wide_null(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let attributes = info.dwFileAttributes;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || attributes & FILE_ATTRIBUTE_DEVICE != 0
+            || attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to use export directory that is not a real directory \
+                 (symlink, junction, reparse point, or non-directory)",
+            ));
+        }
+        let descriptor = private_security_descriptor(true)?;
+        let dacl = descriptor_dacl(&descriptor)?;
+        apply_private_acl_handle(handle, dacl)
+    })();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result
+}
+
 #[cfg(windows)]
 fn wide_null(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;

@@ -146,14 +146,16 @@ pub fn export_eml(
     store: &Store,
     prepared: PreparedExport,
 ) -> Result<ExportOutcome> {
-    export_eml_with(
+    export_eml_with_replace(
         transport,
         store,
         prepared,
         &secure_fs::publish_file_noreplace,
+        &secure_fs::replace_file,
     )
 }
 
+#[cfg(test)]
 fn export_eml_with<P>(
     transport: &dyn CommandTransport,
     store: &Store,
@@ -162,6 +164,26 @@ fn export_eml_with<P>(
 ) -> Result<ExportOutcome>
 where
     P: Fn(&Path, &Path) -> io::Result<()>,
+{
+    export_eml_with_replace(
+        transport,
+        store,
+        prepared,
+        publish,
+        &secure_fs::replace_file,
+    )
+}
+
+fn export_eml_with_replace<P, R>(
+    transport: &dyn CommandTransport,
+    store: &Store,
+    prepared: PreparedExport,
+    publish: &P,
+    replace: &R,
+) -> Result<ExportOutcome>
+where
+    P: Fn(&Path, &Path) -> io::Result<()>,
+    R: Fn(&Path, &Path) -> io::Result<()>,
 {
     let response = transport
         .post("ItemOperations", &prepared.request, true)
@@ -172,7 +194,7 @@ where
     let _current = require_message_exact(store, &prepared.identity)?;
 
     let path = match prepared.plan {
-        TargetPlan::Explicit(target) => publish_explicit(&target, &bytes)?,
+        TargetPlan::Explicit(target) => publish_explicit(&target, &bytes, replace)?,
         TargetPlan::Default {
             data_dir,
             account_dir_name,
@@ -221,7 +243,10 @@ fn add_sync_hint(message: String) -> String {
     }
 }
 
-fn publish_explicit(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
+fn publish_explicit<R>(target: &Path, bytes: &[u8], replace: &R) -> Result<PathBuf>
+where
+    R: Fn(&Path, &Path) -> io::Result<()>,
+{
     validate_explicit_target_existing(target)?;
     let parent = target
         .parent()
@@ -230,7 +255,7 @@ fn publish_explicit(target: &Path, bytes: &[u8]) -> Result<PathBuf> {
     ensure_parent_directory(parent)?;
     validate_explicit_target_existing(target)?;
     let temp = create_temp_file(parent, bytes)?;
-    let result = secure_fs::replace_file(&temp, target);
+    let result = replace(&temp, target);
     match result {
         Ok(()) => {
             let _ = fs::remove_file(&temp);
@@ -520,11 +545,12 @@ fn ensure_parent_directory(parent: &Path) -> Result<()> {
 }
 
 /// 创建或校验默认导出树的单个目录组件：缺失时用 `create_private_dir` 单级创建
-/// （0700 / Windows 私密 DACL），已存在时要求是真实目录且非 symlink/junction/reparse point。
+/// （0700 / Windows 私密 DACL）；无论新建或复用，都要求是真实目录（非 symlink/junction/
+/// reparse point），并通过不跟随链接的目录句柄校验、收紧为私有权限；无法收紧则拒绝使用。
 fn ensure_secure_dir(path: &Path) -> Result<()> {
     validate_existing_ancestors(path)?;
     match fs::symlink_metadata(path) {
-        Ok(meta) => check_real_directory_metadata(path, &meta),
+        Ok(meta) => check_real_directory_metadata(path, &meta)?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             match secure_fs::create_private_dir(path) {
                 Ok(()) => {}
@@ -542,13 +568,16 @@ fn ensure_secure_dir(path: &Path) -> Result<()> {
                     err,
                 )
             })?;
-            check_real_directory_metadata(path, &meta)
+            check_real_directory_metadata(path, &meta)?;
         }
-        Err(err) => Err(io_with_context(
-            format!("failed to inspect directory {}", path.display()),
-            err,
-        )),
+        Err(err) => {
+            return Err(io_with_context(
+                format!("failed to inspect directory {}", path.display()),
+                err,
+            ))
+        }
     }
+    secure_fs::tighten_dir_permissions(path)
 }
 
 /// 若路径已存在，要求它是真实目录（不跟随 symlink）；不存在则允许。
@@ -1975,6 +2004,114 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["1_abc.eml".to_string()]);
+    }
+
+    #[test]
+    fn explicit_replace_failure_preserves_existing_target_and_cleans_temp() {
+        let fixture = setup_fixture("explicit-replace-fail");
+        let out_dir = fixture.root.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let target = out_dir.join("mail.eml");
+        fs::write(&target, b"old target").unwrap();
+        let transport = MockTransport::ok(raw_mime_response(b"Subject: x\r\n\r\nnew bytes"));
+        let prepared = prepare_export(
+            &fixture.store,
+            &fixture.account,
+            None,
+            "1",
+            false,
+            Some(&target),
+            &fixture.data_dir,
+        )
+        .unwrap();
+        let replace = |_source: &Path, _destination: &Path| -> io::Result<()> {
+            Err(io::Error::other("simulated replace_file failure"))
+        };
+        let err = export_eml_with_replace(
+            &transport,
+            &fixture.store,
+            prepared,
+            &secure_fs::publish_file_noreplace,
+            &replace,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to replace output file"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"old target");
+        assert!(temp_files_in(&out_dir).is_empty());
+        let names: Vec<String> = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["mail.eml".to_string()]);
+    }
+
+    #[test]
+    fn existing_loose_default_directories_are_tightened_to_private() {
+        let fixture = setup_fixture("tighten-existing");
+        let eml_dir = fixture.data_dir.join(EXPORT_DIR_NAME);
+        let account_dir = expected_default_path(&fixture.data_dir, &fixture.account, "1_abc")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(&account_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [&fixture.data_dir, &eml_dir, &account_dir] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let mime = b"Subject: loose\r\n\r\nbody";
+        let transport = MockTransport::ok(raw_mime_response(mime));
+        let prepared = prepare_export(
+            &fixture.store,
+            &fixture.account,
+            None,
+            "1",
+            false,
+            None,
+            &fixture.data_dir,
+        )
+        .unwrap();
+        let outcome = export_eml(&transport, &fixture.store, prepared).unwrap();
+        assert_eq!(fs::read(&outcome.path).unwrap(), mime);
+        let mode = |path: &Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                0o700
+            }
+        };
+        assert_eq!(mode(&fixture.data_dir), 0o700);
+        assert_eq!(mode(&eml_dir), 0o700);
+        assert_eq!(mode(&account_dir), 0o700);
+        assert_eq!(mode(&outcome.path), 0o600);
+        // 目录句柄不跟随链接：symlink 不得被当作目录收紧，其指向的真实目录权限保持不变。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let real_dir = fixture.root.path().join("real-loose");
+            fs::create_dir_all(&real_dir).unwrap();
+            fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let link = fixture.root.path().join("loose-link");
+            std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+            let err = secure_fs::tighten_dir_permissions(&link).unwrap_err();
+            assert!(matches!(err, Error::Io(_) | Error::Config(_)), "err={err}");
+            let real_mode = fs::symlink_metadata(&real_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(real_mode, 0o755);
+        }
     }
 
     #[test]
