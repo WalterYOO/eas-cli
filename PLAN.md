@@ -22,7 +22,7 @@
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
 | P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；`<windows-test-host>` 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 | P11 | 草稿功能（创建/编辑/发送/删除） | 🔄 P11a 已完成（2026-12-23）；P11b 待开始 | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
-| P12 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 📝 设计已写入并按五轮 Codex 审查修订（2026-12-23）；待开始 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
+| P12 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 📝 设计已写入并按六轮 Codex 审查修订（2026-12-23）；待开始 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P12 依赖 P3/P4/P8（读信/附件/S/MIME 管线），与 P11 互不依赖：12a/12b（`smime.rs` 内层 MIME、`html_doc.rs` 独立模块）可先并行开发；涉及 `cli.rs`/`main.rs`/`service/read.rs` 的 12c–12f 需在 P11b 集成后的 main 上开发，或先冻结接口后 rebase；P12 合并前 rebase 到 P11b 集成后的 main，冲突文件串行合入。
 
@@ -457,7 +457,7 @@ eas-cli draft delete <TARGET>
 ## P12 · 读信展示双模式（human / `--agent`）+ `--open` 可视化预览
 
 设计依据：[DESIGN.md](DESIGN.md) §6.1（read 双模式与 `--open`）、§6.1.6（S/MIME 内层 MIME）、§8.1、§3.1/§3.2（模块与依赖）、§2（正文承载格式抽样）。
-状态：**设计已写入并按五轮 Codex 审查修订（2026-12-23）；待开始**。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
+状态：**设计已写入并按六轮 Codex 审查修订（2026-12-23）；待开始**。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
 历史清理边界：真实 spike 邮件主题片段已从工作树移除（DESIGN §8.1 改为 `<redacted-subject>`，自 `aae4bee` 起生效），但其原文仍存在于 main 基线 `3ddf584` 及更早历史，以及本 P12 分支脱敏前提交 `e5db62d`、`efc5a51`、`d94a06a` 的 DESIGN.md 历史中。本轮按约定不重写历史；彻底清除需用户批准并重写所有受影响历史及引用，本文不复述主题内容。
 
 实现前置（协调者，联网）：
@@ -467,7 +467,7 @@ eas-cli draft delete <TARGET>
 ### 12a S/MIME 内层 MIME 保留（`smime.rs` 扩展；前置，先做）
 
 任务：
-- [ ] 解密（enveloped-data）与验签（signed-data / signed inner）成功后返回 `InnerMime { html, text, inline_parts, attachments, warnings }` 与 `InnerPart { content_id, filename, mime, size, data }`；part 字节仅在命令生命周期内持有（内存或 0700/0600 临时文件，Windows 受保护 DACL）并结束清理；不把解密明文写回 DB/日志。
+- [ ] 解密（enveloped-data）与验签（signed-data / signed inner）成功后返回 `InnerMime { html, text, inline_parts, attachments, warnings }` 与 `InnerPart { content_id, filename, mime, size, data }`；`InnerPart.data` 始终在内存 `Vec<u8>` 持有（受 `MAX_MIME_TOTAL_BYTES=64 MiB` 限制），命令结束即释放，不落临时文件；不把解密明文写回 DB/日志。
 - [ ] MIME 树递归算法（复用 `MAX_MIME_DEPTH=16`，新增 `MAX_MIME_PARTS=1000`、`MAX_MIME_TOTAL_BYTES=64 MiB`，超限停止收集保留已有结果并 warning）：
   - 叶子：`text/html`→`html`（首个非空）、`text/plain`→`text`（首个非空）、`image/*` 或带 `Content-ID`/`Content-Disposition: inline`→`inline_parts`、其余→`attachments`；`filename` 可空。
   - `multipart/alternative`：递归全部子 part，`html`/`text` 各取首个非空；`inline_parts`/`attachments` 合并并按 `(content_id,size,filename)` 去重；旧 `body_text` 仍 plain 优先。
@@ -489,10 +489,10 @@ eas-cli draft delete <TARGET>
 ### 12c 读信 Fetch 策略、CLI 模式与兼容矩阵（`service/read.rs`、`cli.rs`、`main.rs`）
 
 任务：
-- [ ] 默认 human/`--agent`/`--open`：`body_html` 缺失/为空或 `html_state != full` 时，即使 `body_text` 非空也 ItemOperations Fetch Type=2；成功后缓存使用；Fetch 的认证/网络/协议错误沿用现有 `read` 行为转 warning 并 exit 0、回退本地可用正文（缓存 HTML/`body_text`；S/MIME 内层按 12a 不回退外层）；凭据解析失败但存在本地正文/HTML/S/MIME 时降级 exit 0，否则沿现有认证错误码非零退出；S/MIME 权威内层不回退外层 HTML；`--fetch` 在 P12 模式下强制重取 HTML/重新解密。
+- [ ] 默认 human/`--agent`/`--open`：非 S/MIME 与 detached 签名：`body_html` 缺失/为空或 `html_state != full` 时，即使 `body_text` 非空也 ItemOperations Fetch Type=2；成功后缓存使用；Fetch 的认证/网络/协议错误沿用现有 `read` 行为转 warning 并 exit 0、回退本地可用正文（缓存 HTML/`body_text`）；凭据解析失败但存在本地正文/HTML/S/MIME 时降级 exit 0，否则沿现有认证错误码非零退出。S/MIME 加密（enveloped-data）与 opaque signedData：走权威内层 MIME（12a），不回退外层 HTML，也不对外层做 Type=2 Fetch；detached 签名（`smime.p7s`/`multipart/signed`）走外层正文并展示验签状态（`verification_failed` 不影响展示）。`--fetch` 在 P12 模式下：非 S/MIME/detached 强制重取外层 Type=2（detached 重新验签）；加密/opaque signedData 不取外层 Type=2，改为重新解密/验签内层。
 - [ ] 兼容矩阵：`--html`/`--json`/`--html --json` 保持旧 Fetch 与输出行为；`--agent` 与 `--json`/`--html`/`--open` 互斥；`--open` 与 `--json`/`--html`/`--agent` 互斥；`--allow-remote`/`--print-path` 仅与 `--open` 同用；非法组合退出 2；`--fetch`/`--id`/`-f`/`--latest/--reverse` 合法组合。
-- [ ] 模式路由：外层 HTML/S/MIME 内层/纯文本 → AST 或净化 DOM；S/MIME 解密/验签失败展示 error/warning 且 exit 0；正文 Fetch 错误转 warning exit 0，凭据解析失败有本地内容时降级 exit 0、无本地内容时沿现有认证错误码退出（与 DESIGN §6.1.1 一致）。
-- [ ] 离线测试：非空 `body_text`+缺失 HTML 触发 Fetch、HTML-only、截断后 Fetch 成功/失败回退（warning + exit 0）、S/MIME 权威不回退、`--fetch` 各模式、`--html --json` 回归、非法组合、退出码（Fetch 失败转 warning exit 0 / 无本地内容凭据失败非零）。
+- [ ] 模式路由：外层 HTML/detached 签名/加密或 opaque signedData 内层/纯文本 → AST 或净化 DOM；S/MIME 解密/验签失败展示 error/warning 且 exit 0；正文 Fetch 错误转 warning exit 0，凭据解析失败有本地内容时降级 exit 0、无本地内容时沿现有认证错误码退出（与 DESIGN §6.1.1 一致）。
+- [ ] 离线测试：非空 `body_text`+缺失 HTML 触发 Fetch、HTML-only、截断后 Fetch 成功/失败回退（warning + exit 0）、S/MIME 加密/opaque 权威不回退外层、detached 签名走外层 HTML 且 `--fetch` 重取外层并重验签、加密/opaque `--fetch` 不取外层 Type=2 只重解密验签、`--html --json` 回归、非法组合、退出码（Fetch 失败转 warning exit 0 / 无本地内容凭据失败非零）。
 
 ### 12d 默认 human 终端富文本（`render/text.rs`）
 
@@ -514,13 +514,13 @@ eas-cli draft delete <TARGET>
 
 任务：
 - [ ] 生成完整本地 HTML 页面：`index.html` 人工头信息栏（主题/From/To/Cc/时间/S/MIME 状态/附件列表与大小/warnings，全部 HTML 转义；受信任外壳：普通 DB 附件一律 fail-closed 不生成链接，唯一例外是 CLI 把三重校验通过的内层光栅附件写入当前预览目录固定安全名 `attachment-<n>.<ext>` 后生成的链接，绝不接受邮件提供的文件名/路径/URL）+ `body.html` 正文区（**净化后的原 HTML DOM**，非 AST；纯文本严格转义 `<pre>`）；外壳用 `<iframe id="mail-body" sandbox="" src="body.html">` 隔离（不启用任何 allow-*：无脚本/同源/弹窗/顶层导航）。
-- [ ] DOM allowlist 净化：允许安全结构/排版/表格/链接/图片/style 标签；剥离 `script/iframe/frame/object/embed/form/base/meta/link/svg/math/template/noscript` 等；属性白名单，剥 `on*`/`srcdoc`/`srcset`/`formaction`/`ping`/`background` 及 `javascript:`/`vbscript:`/`data:text/html`；`a href` 仅 http/https/mailto + `rel`；`img src` 仅光栅 `data:image/(png|jpeg|gif|webp)`，禁止任意 `file:`（正文不出现本地文件链接）；CSS 声明 allowlist 解析（安全属性；拒绝 `@import`/`url()`/`image-set()`/`expression()`/`behavior`，规范化转义/注释，无法解析丢弃）。
+- [ ] DOM allowlist 净化：允许安全结构/排版/表格/链接/图片/style 标签；剥离 `script/iframe/frame/object/embed/form/base/meta/link/svg/math/template/noscript` 等；属性白名单（另允许 `img` 上净化器写入的 `data-eas-remote-src`），剥 `on*`/`srcdoc`/`srcset`/`formaction`/`ping`/`background` 及 `javascript:`/`vbscript:`；原始 HTML 自带 `data:` URL（含 `data:image/*`、`data:text/html`）在净化阶段一律剥离，只保留 `cid:` 占位，后续由 CLI 对魔数校验通过且未超上限的 CID 写回 `data:image/...`；`a href` 仅 http/https/mailto + `rel`；`img src` 仅允许 CLI 重写生成的光栅 `data:image/(png|jpeg|gif|webp)`（或 `--allow-remote` 的 https），禁止任意 `file:`（正文不出现本地文件链接）；`data-eas-remote-src` 仅可出现在 `img`、值 HTML 转义、永不加载；CSS 声明 allowlist 解析（安全属性；拒绝 `@import`/`url()`/`image-set()`/`expression()`/`behavior`，规范化转义/注释，无法解析丢弃）。
 - [ ] CSP（外壳与正文分离）：`index.html` 为 `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src file:`（仅允许加载同目录 `body.html`）；`body.html` 自带 CSP 为 `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src 'none'`（禁止嵌套 frame）；默认远程图片写 `data-eas-remote-src` 占位不加载并在头栏提示数量；`--allow-remote` 仅把 `body.html` 的 `img-src` 改为 `data: https:`（仍禁脚本/外部 CSS/字体/file:）。
-- [ ] 内嵌图片：取正文引用 `cid:`（本地 `local_path` 优先，否则幂等 Fetch），普通邮件无 DB MIME，仅依据文件头魔数识别 PNG/JPEG/GIF/WebP 并用验证后的魔数决定 `data:image/...;base64,...` MIME（不写 `file:`，不改变 CSP `img-src data:`）；S/MIME 内层 CID 图片另需魔数与 `InnerPart.mime` 一致；无法识别/SVG/其它类型占位+warning；失败占位+warning。普通（非内嵌）附件只列清单并提示 `eas-cli download --id <message_id> <attach-id>`；因 DB/`Attachment` 无 MIME 字段且 P12 不改 schema，普通（非内嵌）附件一律 fail-closed：即使本地已缓存也不生成 `a href`，只保留原缓存路径，不复制为 `.bin`。S/MIME 内层附件有 `InnerPart.mime`：仅当 `InnerPart.mime`、规范化扩展名与文件魔数三者一致且属于 `PREVIEW_OPENABLE_EXTS={png,jpg,jpeg,gif,webp}` 光栅类型时写入 `attachment-<n>.<ext>` 并允许头栏链接；否则写入 `attachment-<n>.bin` 且不生成 `a href`，只显示文件名/大小/预览目录位置；HTML/XHTML/SVG/XML/JS/宏文档/PDF 等主动内容一律不可点击。
+- [ ] 内嵌图片：取正文引用 `cid:`（本地 `local_path` 优先，否则幂等 Fetch），普通邮件无 DB MIME，仅依据文件头魔数识别 PNG/JPEG/GIF/WebP 并用验证后的魔数决定 `data:image/...;base64,...` MIME（不写 `file:`，不改变 CSP `img-src data:`）；S/MIME 内层 CID 图片另需魔数与 `InnerPart.mime` 一致；无法识别/SVG/其它类型占位+warning；失败占位+warning；仅 `--open` 实际取图/内嵌时适用上限 `MAX_INLINE_IMAGE_COUNT=100`、`MAX_INLINE_IMAGE_BYTES=10 MiB`（单图）、`MAX_INLINE_IMAGE_TOTAL_BYTES=50 MiB`（累计），元数据估算或实际大小超限时不 Fetch/不内嵌，原位置占位+头栏 warning。普通（非内嵌）附件只列清单并提示 `eas-cli download --id <message_id> <attach-id>`；因 DB/`Attachment` 无 MIME 字段且 P12 不改 schema，普通（非内嵌）附件一律 fail-closed：即使本地已缓存也不生成 `a href`，只保留原缓存路径，不复制为 `.bin`。S/MIME 内层附件有 `InnerPart.mime`：仅当 `InnerPart.mime`、规范化扩展名与文件魔数三者一致且属于 `PREVIEW_OPENABLE_EXTS={png,jpg,jpeg,gif,webp}` 光栅类型时写入 `attachment-<n>.<ext>` 并允许头栏链接；否则写入 `attachment-<n>.bin` 且不生成 `a href`，只显示文件名/大小/预览目录位置；HTML/XHTML/SVG/XML/JS/宏文档/PDF 等主动内容一律不可点击。
 - [ ] 预览文件与生命周期：根 `<数据目录>/preview/<account_hash>/`；最终 `<message_id>-<server_id_hash>/`；临时 `.tmp-<key>-<pid>-<nonce>/`；备份 `.old-<key>-<nonce>/`；锁 `<数据目录>/preview/<account_hash>/.locks/<key>.lock`（持久零字节文件，启动清理不删除，避免 unlink/recreate 竞态）；最终目录含 `.eas-cli-preview.json` marker（version/tool/account_hash/folder_id/message_id/server_id/server_id_hash/created_at）、`index.html`、`body.html`、内层附件安全文件（marker 最后写入并校验匹配目录名）。Unix 0700/0600、Windows `secure_fs` 受保护 DACL、拒绝 symlink/junction/reparse。替换协议：最终目录存在则先 rename 为 `.old-*` → rename 临时目录为最终 → 删 `.old-*`；第二步失败还原 `.old-*` 并删临时目录；`.old-*` 恢复前校验 marker 的 tool/account_hash/message_id/server_id_hash 与目录名及父 account_hash 一致，无效 marker 不恢复不删除。锁用 OS 级排他文件锁（Rust std `File::try_lock`，flock/LockFileEx，崩溃自动释放，无陈旧锁/owner token TOCTOU）；获取失败 100ms 轮询最多 `PREVIEW_LOCK_TIMEOUT_SECS=30` 后 exit 1；建临时目录、替换、回滚及启动清理条目均须持对应 key 锁；启动清理对候选先 `try_lock`，拿不到跳过；取得对应 key 排他锁后在锁内复核并删除 `.tmp-*`，`.old-*` 在最终缺失且 marker 一致时恢复、最终存在且 marker 一致时删除，无法占锁/marker 无效跳过；`PREVIEW_RETENTION_DAYS=7` 仅持锁清理 marker 校验通过且超期的最终目录；不写解密明文/预览内容入 SQLite。
-- [ ] 浏览器启动：macOS `open`；Windows `ShellExecuteW`（`Win32_UI_Shell`）；Linux 尝试 `xdg-open`（best-effort，不在 P12 验收范围）；失败输出 `preview: <绝对路径>` + warning exit 0，成功输出 `opened: <绝对路径>`；`--open --print-path` 不启动浏览器、stdout 仅输出一行绝对路径；launcher 可注入以便离线测试。
+- [ ] 浏览器启动：macOS `open`；Windows `ShellExecuteW`（`Win32_UI_Shell`）；Linux 尝试 `xdg-open`（best-effort，不在 P12 验收范围）；失败输出 `preview: <index.html 的绝对路径>` + warning exit 0，成功输出 `opened: <index.html 的绝对路径>`；`--open --print-path` 不启动浏览器、stdout 仅输出一行 `index.html` 的绝对路径；launcher 可注入以便离线测试。
 - [ ] 退出码/降级：无 HTML 纯文本生成 `<pre>`；S/MIME 解密/验签失败沿用 read 行为（错误/warning，exit 0）；单图失败占位+warning 不阻断；正文 Fetch 的认证/网络/协议错误沿用现有 read 行为转 warning 并 exit 0（按可用本地正文生成页面）；凭据解析失败但存在本地正文/HTML/S/MIME 时降级 exit 0，否则沿现有认证错误码非零退出；`--open` 与 `--agent`/`--html`/`--json` 互斥，`--allow-remote`/`--print-path` 仅配 `--open`。
-- [ ] 测试：XSS/`<base>`/`<meta refresh>`/svg/math/CSS URL/file: 路径/远程拦截、`--allow-remote` HTTPS、头栏转义与附件打开白名单（普通（非内嵌）附件即使已缓存也无 `a href` 且不复制 `.bin`；内层伪装 `.txt` 实为 HTML、扩展名/`InnerPart.mime`/魔数不一致、PDF/SVG/JS/宏文档及主动内容附件均无 `a href` 且落盘 `.bin`；三者一致的光栅内层附件可点击；普通 CID 按魔数识别、内层 CID 魔数与 MIME 不一致占位 warning）、外壳/正文 CSP 静态断言（body 显示、嵌套 iframe/脚本被阻止）、marker/持锁清理/崩溃残留 `.tmp`/活动锁跳过/并发锁等待与超时/`.old` marker 校验回滚/替换失败/symlink-junction、纯文本、内层 HTML/CID/附件、模式互斥、launcher/print-path。
+- [ ] 测试：XSS/`<base>`/`<meta refresh>`/svg/math/CSS URL/file: 路径/远程拦截、`--allow-remote` HTTPS、原始 HTML 自带 `data:image/*`/`data:text/html` 被剥离、`data-eas-remote-src` 仅出现在 `img` 且 HTML 转义、CID 内嵌图片数量/单图/总量超限时占位+warning、头栏转义与附件打开白名单（普通（非内嵌）附件即使已缓存也无 `a href` 且不复制 `.bin`；内层伪装 `.txt` 实为 HTML、扩展名/`InnerPart.mime`/魔数不一致、PDF/SVG/JS/宏文档及主动内容附件均无 `a href` 且落盘 `.bin`；三者一致的光栅内层附件可点击；普通 CID 按魔数识别、内层 CID 魔数与 MIME 不一致占位 warning）、外壳/正文 CSP 静态断言（body 显示、嵌套 iframe/脚本被阻止）、marker/持锁清理/崩溃残留 `.tmp`/活动锁跳过/并发锁等待与超时/`.old` marker 校验回滚/替换失败/symlink-junction、纯文本、内层 HTML/CID/附件、模式互斥、launcher/print-path（断言输出 index.html 绝对路径）。
 
 ### 12g 文档与验收
 
@@ -529,10 +529,10 @@ eas-cli draft delete <TARGET>
 - 真实环境验收（主控，联网，抽样）：普通 HTML 邮件（含表格/内嵌图）、纯 HTML-only、纯文本通知、S/MIME 加密（含 HTML/内嵌图/普通附件）与签名邮件各至少 1 封，核对：
   - 默认 `read` 终端富文本可读、CJK 表格对齐、内嵌图占位、S/MIME 状态/退出码正确；非空 `body_text` 但缺 HTML 的邮件能触发 Fetch；
   - `read --agent` JSON 可解析、表格 `headers/rows/spans` 与 Webmail 一致、无原始 HTML/CSS 噪声、字段兜底/`warnings`/`smime` 投影正确；
-  - `read --open` 在 macOS Safari/Chrome 与 Windows Edge 浏览器页面显示头信息栏/附件/内嵌图片/正文排版，正文 iframe 正常显示且嵌套 iframe/脚本被阻止；默认阻止远程资源并提示，`--allow-remote` 仅 HTTPS 图片生效，`--print-path` 输出稳定路径，预览目录清理/diff 无残留；
+  - `read --open` 在 macOS Safari/Chrome 与 Windows Edge 浏览器页面显示头信息栏/附件/内嵌图片/正文排版，正文 iframe 正常显示且嵌套 iframe/脚本被阻止；默认阻止远程资源并提示，`--allow-remote` 仅 HTTPS 图片生效，`--print-path` 输出 `index.html` 的绝对路径，预览目录清理/diff 无残留；
   - `read --html`、`read --json`、`read --html --json` 旧行为不回归；
   - 清理预览目录/临时附件，确认无真实邮件内容/凭据入库；
-  - Windows 真机（交互式桌面会话）核验 `--open` `ShellExecuteW` 启动、预览目录 ACL/marker 清理、`--open --print-path`；Linux 仅 best-effort 不作验收门槛。
+  - Windows 真机（交互式桌面会话）核验 `--open` `ShellExecuteW` 启动、预览目录 ACL/marker 清理、`--open --print-path`（输出 `index.html` 绝对路径）；Linux 仅 best-effort 不作验收门槛。
 - 独立审查（新 review worker，Codex）审查 P12 提交；按 findings 裁决修复后复审。
 
 **验收记录**：待补。
