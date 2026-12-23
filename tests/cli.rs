@@ -2805,3 +2805,175 @@ fn no_quote_skips_quote_body_fetch_and_body_option_semantics() {
         assert_eq!(value["warnings"], serde_json::json!([]));
     }
 }
+
+#[test]
+fn send_reply_to_and_draft_new_distinguish_empty_to_cc_and_bcc_recipients() {
+    let (tmp, config) = setup_mail_fixture("reply-empty-bcc");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+    migrate_fixture_db(&tmp, &config);
+    {
+        let conn = fixture_conn(&tmp);
+        // 消息 1：原邮件 From 为当前账号自身且 To/Cc 为空 → 自动推导为空。
+        conn.execute(
+            "UPDATE message SET from_addr = 'Alice <alice@example.com>',
+                    to_addrs = '[]', cc_addrs = '[]' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        cache_reply_headers(&conn, 1, "<orig-1@example.com>", None, None, None);
+        cache_reply_headers(&conn, 4, "<orig-4@example.com>", None, None, None);
+    }
+
+    // reply：自动推导为空 + 合法 --bcc → 允许 dry-run 计划。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "reply",
+            "1",
+            "--id",
+            "--bcc",
+            "bcc@example.com",
+            "--body",
+            "x",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let value = json_out(&out);
+    assert_eq!(value["sent"], false);
+    assert_eq!(value["to"], serde_json::json!([]));
+    assert_eq!(value["cc"], serde_json::json!([]));
+    assert_eq!(value["bcc_count"], 1);
+
+    // send --reply-to：自动推导为空 + 合法 --bcc → 允许 dry-run 计划。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "1",
+            "--no-quote",
+            "--body",
+            "x",
+            "--bcc",
+            "bcc@example.com",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let value = json_out(&out);
+    assert_eq!(value["to"], serde_json::json!([]));
+    assert_eq!(value["cc"], serde_json::json!([]));
+    assert_eq!(value["bcc_count"], 1);
+
+    // 自动推导为空且无 bcc：仍拒绝（exit 1）。
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "1",
+            "--no-quote",
+            "--body",
+            "x",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let err = assert_fails_with(&out, "no recipients could be derived");
+    assert!(err.contains("--to/--cc/--bcc"), "{err}");
+
+    // 显式 --to "" 清空自动推导结果：有 bcc 允许。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--to",
+            "",
+            "--no-quote",
+            "--body",
+            "x",
+            "--bcc",
+            "bcc@example.com",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let value = json_out(&out);
+    assert_eq!(value["to"], serde_json::json!([]));
+    assert_eq!(value["cc"], serde_json::json!([]));
+    assert_eq!(value["bcc_count"], 1);
+
+    // 显式 --to "" --cc "" 且无 bcc：仍拒绝（exit 1）。
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--reply-to",
+            "4",
+            "--to",
+            "",
+            "--cc",
+            "",
+            "--no-quote",
+            "--body",
+            "x",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let err = assert_fails_with(
+        &out,
+        "message has no recipients (To/Cc/Bcc); pass --to/--cc/--bcc",
+    );
+    assert!(!err.contains("at least one field"), "{err}");
+
+    // draft new --reply-to --to "" --cc ""：接受显式清空（允许空收件人草稿）；
+    // 夹具无草稿箱，因此在收件人推导之后才报 drafts folder 缺失。
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "draft",
+            "new",
+            "--reply-to",
+            "4",
+            "--to",
+            "",
+            "--cc",
+            "",
+            "--no-quote",
+            "--body",
+            "x",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("drafts folder (type=3) not found locally"),
+        "{err}"
+    );
+    assert!(!err.contains("no recipients"), "{err}");
+    assert!(!err.contains("at least one field"), "{err}");
+}

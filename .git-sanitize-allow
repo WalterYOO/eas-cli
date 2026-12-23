@@ -13,4 +13,4 @@
 ^src/main\.rs:[0-9]+:.*let outcome = if input\.local \{
 
 # P14 回复 S/MIME mock 测试的合成 pfx 密码
-^src/main\.rs:(8825|8892):[[:space:]]+let (sign_secret|encrypt_secret) = "
+^src/main\.rs:[0-9]+:[[:space:]]+(let sign_secret = "main-sign-pfx-secret";|let encrypt_secret = "main-encrypt-pfx-secret";)$

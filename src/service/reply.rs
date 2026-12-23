@@ -169,12 +169,15 @@ fn resolved_local_from(message: &StoredMessage) -> Option<String> {
 
 /// 解析显式 CLI 地址参数（每个 flag 的整串交给共享解析器；任一非法项 → InvalidInput）。
 ///
-/// `values` 为空表示未提供该 flag；`vec![""]` 表示显式空值（返回 `Some(vec![])`）。
+/// `None` 表示未提供该 flag；`Some(&["".to_string()])` 表示显式空值（返回 `Some(vec![])`）。
 /// 错误信息不包含原始地址值。
-pub fn parse_explicit_override(field: &str, values: &[String]) -> Result<Option<Vec<String>>> {
-    if values.is_empty() {
+pub fn parse_explicit_override(
+    field: &str,
+    values: Option<&[String]>,
+) -> Result<Option<Vec<String>>> {
+    let Some(values) = values else {
         return Ok(None);
-    }
+    };
     let mut addresses = Vec::new();
     let mut invalid_count = 0usize;
     for value in values {
@@ -192,7 +195,7 @@ pub fn parse_explicit_override(field: &str, values: &[String]) -> Result<Option<
 
 /// 解析显式收件人列表（`--bcc` 等不需要区分 optional 的场景）。
 pub fn parse_explicit_addresses(field: &str, values: &[String]) -> Result<Vec<String>> {
-    Ok(parse_explicit_override(field, values)?.unwrap_or_default())
+    Ok(parse_explicit_override(field, Some(values))?.unwrap_or_default())
 }
 
 fn normalize_self_address(email: &str) -> String {
@@ -248,7 +251,8 @@ pub struct ReplyRecipients {
 /// - `all = true`：Reply-All（主地址 + 原 To / 原 Cc，排除自身、去重、Cc 移除 To 中地址）；
 /// - `to_override` / `cc_override`：显式覆盖（`Some(vec![])` 为显式清空，不参与排除/去重）；
 /// - `allow_empty_after_explicit`：仅 `draft new --reply-to` 为 true；自动推导全空仍拒绝，
-///   显式清空非空自动结果后允许最终为空。
+///   显式清空非空自动结果后允许最终为空；
+/// - `has_bcc`：最终 To/Cc/Bcc 全为空才拒绝；仅 `--bcc` 提供收件人时允许。
 pub fn derive_recipients(
     ctx: &ReplyContext,
     self_email: &str,
@@ -256,6 +260,7 @@ pub fn derive_recipients(
     to_override: Option<Vec<String>>,
     cc_override: Option<Vec<String>>,
     allow_empty_after_explicit: bool,
+    has_bcc: bool,
 ) -> Result<ReplyRecipients> {
     let self_lower = normalize_self_address(self_email);
     let mut warnings = Vec::new();
@@ -325,16 +330,16 @@ pub fn derive_recipients(
         None => auto_cc,
     };
     // 显式覆盖不参与自身排除/去重，但保持原顺序。
-    if to.is_empty() && cc.is_empty() {
+    if to.is_empty() && cc.is_empty() && !has_bcc {
         if auto_empty {
             return Err(Error::InvalidInput(
-                "no recipients could be derived from the original message; pass explicit --to/--cc"
+                "no recipients could be derived from the original message; pass explicit --to/--cc/--bcc"
                     .to_string(),
             ));
         }
         if !allow_empty_after_explicit {
             return Err(Error::InvalidInput(
-                "message has no recipients (To/Cc); pass --to/--cc".to_string(),
+                "message has no recipients (To/Cc/Bcc); pass --to/--cc/--bcc".to_string(),
             ));
         }
     }
@@ -1594,12 +1599,14 @@ mod tests {
             &["other@example.com"],
             &["cc@example.com"],
         );
-        let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+        let out =
+            derive_recipients(&ctx, "alice@example.com", false, None, None, false, false).unwrap();
         assert_eq!(out.to, vec!["Reply@Example.com".to_string()]);
         assert!(out.cc.is_empty());
 
         let ctx = recipients_context(None, Some("From@Example.com"), &[], &["cc@example.com"]);
-        let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+        let out =
+            derive_recipients(&ctx, "alice@example.com", false, None, None, false, false).unwrap();
         assert_eq!(out.to, vec!["From@Example.com".to_string()]);
         assert!(out.cc.is_empty(), "cc exception only applies to fallback");
 
@@ -1614,7 +1621,8 @@ mod tests {
             ],
             &["cc@example.com"],
         );
-        let out = derive_recipients(&ctx, "Alice@Example.com", false, None, None, false).unwrap();
+        let out =
+            derive_recipients(&ctx, "Alice@Example.com", false, None, None, false, false).unwrap();
         assert_eq!(
             out.to,
             vec![
@@ -1639,11 +1647,11 @@ mod tests {
                 &["orig@example.com"],
                 &[],
             );
-            let out =
-                derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+            let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false, false)
+                .unwrap();
             assert_eq!(out.to, vec!["From@Example.com".to_string()], "{reply_to}");
-            let out =
-                derive_recipients(&ctx, "alice@example.com", true, None, None, false).unwrap();
+            let out = derive_recipients(&ctx, "alice@example.com", true, None, None, false, false)
+                .unwrap();
             assert_eq!(
                 out.to,
                 vec![
@@ -1661,12 +1669,14 @@ mod tests {
             &["orig@example.com"],
             &[],
         );
-        let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+        let out =
+            derive_recipients(&ctx, "alice@example.com", false, None, None, false, false).unwrap();
         assert_eq!(out.to, vec!["Reply@Example.com".to_string()]);
 
         // Reply-To 与 From 均无效时回退原 To。
         let ctx = recipients_context(Some("bad@"), Some("also bad@"), &["orig@example.com"], &[]);
-        let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+        let out =
+            derive_recipients(&ctx, "alice@example.com", false, None, None, false, false).unwrap();
         assert_eq!(out.to, vec!["orig@example.com".to_string()]);
     }
 
@@ -1685,7 +1695,8 @@ mod tests {
                 "cc2@example.com",
             ],
         );
-        let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+        let out =
+            derive_recipients(&ctx, "alice@example.com", false, None, None, false, false).unwrap();
         assert!(out.to.is_empty());
         assert_eq!(
             out.cc,
@@ -1699,7 +1710,8 @@ mod tests {
 
         // 无主地址时也进入回退分支。
         let ctx = recipients_context(None, None, &[], &["cc@example.com"]);
-        let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+        let out =
+            derive_recipients(&ctx, "alice@example.com", false, None, None, false, false).unwrap();
         assert!(out.to.is_empty());
         assert_eq!(out.cc, vec!["cc@example.com".to_string()]);
     }
@@ -1725,7 +1737,8 @@ mod tests {
                 "badcc@",
             ],
         );
-        let out = derive_recipients(&ctx, "alice@example.com", true, None, None, false).unwrap();
+        let out =
+            derive_recipients(&ctx, "alice@example.com", true, None, None, false, false).unwrap();
         assert_eq!(
             out.to,
             vec![
@@ -1748,7 +1761,8 @@ mod tests {
             &["alice@example.com"],
             &["cc@example.com"],
         );
-        let out = derive_recipients(&ctx, "alice@example.com", true, None, None, false).unwrap();
+        let out =
+            derive_recipients(&ctx, "alice@example.com", true, None, None, false, false).unwrap();
         assert!(out.to.is_empty());
         assert_eq!(out.cc, vec!["cc@example.com".to_string()]);
     }
@@ -1772,6 +1786,7 @@ mod tests {
                 "a@example.com".to_string(),
             ]),
             None,
+            false,
             false,
         )
         .unwrap();
@@ -1798,6 +1813,7 @@ mod tests {
             Some(vec!["explicit@example.com".to_string()]),
             None,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(out.to, vec!["explicit@example.com".to_string()]);
@@ -1812,6 +1828,7 @@ mod tests {
             Some(Vec::new()),
             None,
             false,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
@@ -1822,6 +1839,7 @@ mod tests {
             Some(Vec::new()),
             None,
             true,
+            false,
         )
         .unwrap();
         assert!(out.to.is_empty() && out.cc.is_empty());
@@ -1834,8 +1852,16 @@ mod tests {
             &["alice@example.com"],
         );
         for allow in [false, true] {
-            let err = derive_recipients(&empty_ctx, "alice@example.com", false, None, None, allow)
-                .unwrap_err();
+            let err = derive_recipients(
+                &empty_ctx,
+                "alice@example.com",
+                false,
+                None,
+                None,
+                allow,
+                false,
+            )
+            .unwrap_err();
             assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
             let err = derive_recipients(
                 &empty_ctx,
@@ -1844,6 +1870,7 @@ mod tests {
                 Some(Vec::new()),
                 None,
                 allow,
+                false,
             )
             .unwrap_err();
             assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
@@ -1856,13 +1883,111 @@ mod tests {
             Some(vec!["override@example.com".to_string()]),
             None,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(out.to, vec!["override@example.com".to_string()]);
         // 自动全空（all 模式）同样拒绝。
-        let err =
-            derive_recipients(&empty_ctx, "alice@example.com", true, None, None, true).unwrap_err();
+        let err = derive_recipients(
+            &empty_ctx,
+            "alice@example.com",
+            true,
+            None,
+            None,
+            true,
+            false,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    }
+
+    #[test]
+    fn bcc_allows_empty_to_cc_and_error_text_mentions_bcc() {
+        // 自动推导为空 + has_bcc：允许（单回复与 Reply-All）。
+        let empty_ctx = recipients_context(
+            None,
+            None,
+            &["bad@", "alice@example.com"],
+            &["alice@example.com"],
+        );
+        for all in [false, true] {
+            let err = derive_recipients(
+                &empty_ctx,
+                "alice@example.com",
+                all,
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+            assert_eq!(err.exit_code(), 1);
+            let text = err.to_string();
+            assert!(text.contains("no recipients could be derived"), "{text}");
+            assert!(text.contains("--to/--cc/--bcc"), "{text}");
+
+            let out = derive_recipients(
+                &empty_ctx,
+                "alice@example.com",
+                all,
+                None,
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+            assert!(out.to.is_empty() && out.cc.is_empty());
+        }
+
+        // 显式清空自动推导结果：无 bcc 仍拒绝（含 draft new 允许清空路径）；
+        // 有合法 bcc 允许。错误文案包含 --bcc。
+        let ctx = recipients_context(
+            Some("primary@example.com"),
+            None,
+            &["orig@example.com"],
+            &[],
+        );
+        let err = derive_recipients(
+            &ctx,
+            "alice@example.com",
+            false,
+            Some(Vec::new()),
+            Some(Vec::new()),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        let text = err.to_string();
+        assert!(
+            text.contains("message has no recipients (To/Cc/Bcc); pass --to/--cc/--bcc"),
+            "{text}"
+        );
+        let out = derive_recipients(
+            &ctx,
+            "alice@example.com",
+            false,
+            Some(Vec::new()),
+            Some(Vec::new()),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(out.to.is_empty() && out.cc.is_empty());
+
+        // draft new --reply-to 无 bcc：显式清空非空自动结果仍允许。
+        let out = derive_recipients(
+            &ctx,
+            "alice@example.com",
+            false,
+            Some(Vec::new()),
+            Some(Vec::new()),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(out.to.is_empty() && out.cc.is_empty());
     }
 
     // ---------------- 回复上下文 / 缓存 / dry-run ----------------
@@ -1951,8 +2076,8 @@ mod tests {
                 "dry_run={dry_run}"
             );
             assert_eq!(ctx.resolved_from.as_deref(), Some("Sender@Example.com"));
-            let out =
-                derive_recipients(&ctx, "alice@example.com", false, None, None, false).unwrap();
+            let out = derive_recipients(&ctx, "alice@example.com", false, None, None, false, false)
+                .unwrap();
             assert_eq!(out.to, vec!["Sender@Example.com".to_string()]);
             assert!(out.cc.is_empty(), "dry_run={dry_run}");
         }
@@ -3031,16 +3156,16 @@ mod tests {
             other_id
         );
 
-        // 显式 CLI 地址解析：空串返回 Some(空列表)；非法项报错且不回显地址。
-        assert_eq!(parse_explicit_override("--to", &[]).unwrap(), None);
+        // 显式 CLI 地址解析：未提供与显式空串可区分；非法项报错且不回显地址。
+        assert_eq!(parse_explicit_override("--to", None).unwrap(), None);
         assert_eq!(
-            parse_explicit_override("--to", &["".to_string()]).unwrap(),
+            parse_explicit_override("--to", Some(&["".to_string()][..])).unwrap(),
             Some(Vec::new())
         );
         assert_eq!(
             parse_explicit_override(
                 "--to",
-                &["\"Doe, Jane\" <Jane.Doe@Example.com>, Bob@Example.com".to_string()]
+                Some(&["\"Doe, Jane\" <Jane.Doe@Example.com>, Bob@Example.com".to_string()][..])
             )
             .unwrap(),
             Some(vec![
@@ -3049,7 +3174,7 @@ mod tests {
             ])
         );
         let sentinel = "SECRET_BAD_ADDRESS@@Example.com";
-        let err = parse_explicit_override("--to", &[sentinel.to_string()]).unwrap_err();
+        let err = parse_explicit_override("--to", Some(&[sentinel.to_string()][..])).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         assert!(!err.to_string().contains(sentinel), "{err}");
         let err =

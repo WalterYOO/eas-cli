@@ -321,13 +321,13 @@ pub enum Command {
     /// Windows 未配置 --pfx / [smime] pfx_path 时，签名使用 CurrentUser\My 原生证书库身份
     /// （多张匹配可用 [smime] cert_thumbprint 指定），加密使用原生 CryptoAPI。
     Send {
-        /// 收件人地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号；--reply-to 时可省略）
+        /// 收件人地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号；--reply-to 时可省略，`--to ""` 表示显式清空）
         #[arg(long = "to", value_name = "ADDR", allow_hyphen_values = true)]
-        to: Vec<String>,
+        to: Option<Vec<String>>,
 
-        /// 抄送地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号）
+        /// 抄送地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号；`--cc ""` 表示显式清空）
         #[arg(long = "cc", value_name = "ADDR", allow_hyphen_values = true)]
-        cc: Vec<String>,
+        cc: Option<Vec<String>>,
 
         /// 密送地址（可重复；整串交给共享地址解析器）；写入 MIME 的 Bcc 头供服务器路由，CLI 输出只显示数量不展示地址
         #[arg(long = "bcc", value_name = "ADDR", allow_hyphen_values = true)]
@@ -585,13 +585,13 @@ pub enum DraftAction {
     /// To/Cc/Subject/Body 均可省略；服务器允许无收件人/空主题/空正文。
     /// 不支持 --bcc（EAS Sync 不回传 Bcc）；需要密送请在 `draft send` 使用 --bcc。
     New {
-        /// 收件人地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号；省略表示无收件人）
+        /// 收件人地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号；省略表示无收件人，`--to ""` 表示显式空）
         #[arg(long = "to", value_name = "ADDR", allow_hyphen_values = true)]
-        to: Vec<String>,
+        to: Option<Vec<String>>,
 
-        /// 抄送地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号）
+        /// 抄送地址（可重复；整串交给共享地址解析器，支持逗号分隔/引号内逗号；`--cc ""` 表示显式空）
         #[arg(long = "cc", value_name = "ADDR", allow_hyphen_values = true)]
-        cc: Vec<String>,
+        cc: Option<Vec<String>>,
 
         /// 不支持：草稿不保留 Bcc（仅 `draft send --bcc` 本次发送生效）
         #[arg(
@@ -1346,8 +1346,8 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Send {
-                to: vec!["bob@example.com".to_string()],
-                cc: Vec::new(),
+                to: Some(vec!["bob@example.com".to_string()]),
+                cc: None,
                 bcc: Vec::new(),
                 subject: Some("hello".to_string()),
                 reply_to: None,
@@ -1396,11 +1396,11 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Send {
-                to: vec![
+                to: Some(vec![
                     "a@example.com,b@example.com".to_string(),
                     "c@example.com".to_string(),
-                ],
-                cc: vec!["d@example.com,e@example.com".to_string()],
+                ]),
+                cc: Some(vec!["d@example.com,e@example.com".to_string()]),
                 bcc: vec!["f@example.com".to_string()],
                 subject: Some("测试".to_string()),
                 reply_to: None,
@@ -1418,6 +1418,76 @@ mod tests {
                 pfx_pass_stdin: false,
             }
         );
+    }
+
+    #[test]
+    fn send_and_draft_new_distinguish_omitted_from_explicit_empty_to_cc() {
+        let omitted = parse(&["eas-cli", "send", "--reply-to", "1", "--body", "x"])
+            .expect("parse send omitted");
+        match omitted.command {
+            Command::Send { to, cc, .. } => {
+                assert!(to.is_none());
+                assert!(cc.is_none());
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let explicit = parse(&[
+            "eas-cli",
+            "send",
+            "--reply-to",
+            "1",
+            "--to",
+            "",
+            "--cc",
+            "",
+            "--body",
+            "x",
+        ])
+        .expect("parse send explicit empty");
+        match explicit.command {
+            Command::Send { to, cc, .. } => {
+                assert_eq!(to, Some(vec!["".to_string()]));
+                assert_eq!(cc, Some(vec!["".to_string()]));
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let draft_omitted = parse(&["eas-cli", "draft", "new", "--reply-to", "1", "--body", "x"])
+            .expect("parse draft new omitted");
+        match draft_omitted.command {
+            Command::Draft {
+                action: DraftAction::New { to, cc, .. },
+            } => {
+                assert!(to.is_none());
+                assert!(cc.is_none());
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let draft_explicit = parse(&[
+            "eas-cli",
+            "draft",
+            "new",
+            "--reply-to",
+            "1",
+            "--to",
+            "",
+            "--cc",
+            "",
+            "--body",
+            "x",
+        ])
+        .expect("parse draft new explicit empty");
+        match draft_explicit.command {
+            Command::Draft {
+                action: DraftAction::New { to, cc, .. },
+            } => {
+                assert_eq!(to, Some(vec!["".to_string()]));
+                assert_eq!(cc, Some(vec!["".to_string()]));
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 
     #[test]
@@ -1493,8 +1563,8 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Send {
-                to: vec!["bob@example.com".to_string()],
-                cc: Vec::new(),
+                to: Some(vec!["bob@example.com".to_string()]),
+                cc: None,
                 bcc: Vec::new(),
                 subject: Some("s".to_string()),
                 reply_to: None,
@@ -1917,8 +1987,8 @@ mod tests {
                 pfx_pass_stdin,
                 ..
             } => {
-                assert_eq!(to, vec!["-odd@example.com".to_string()]);
-                assert_eq!(cc, vec!["--cc@example.com".to_string()]);
+                assert_eq!(to, Some(vec!["-odd@example.com".to_string()]));
+                assert_eq!(cc, Some(vec!["--cc@example.com".to_string()]));
                 assert_eq!(bcc, vec!["--hidden@example.com".to_string()]);
                 assert_eq!(subject.as_deref(), Some("--subject text"));
                 assert_eq!(body.as_deref(), Some("---body starts with dashes"));
@@ -1979,8 +2049,8 @@ mod tests {
                         ..
                     },
             } => {
-                assert_eq!(to, vec!["-odd@example.com".to_string()]);
-                assert_eq!(cc, vec!["--cc@example.com".to_string()]);
+                assert_eq!(to, Some(vec!["-odd@example.com".to_string()]));
+                assert_eq!(cc, Some(vec!["--cc@example.com".to_string()]));
                 assert_eq!(subject.as_deref(), Some("--draft subject"));
                 assert_eq!(body.as_deref(), Some("---draft body"));
                 assert_eq!(attach, vec![PathBuf::from("-draft.txt")]);

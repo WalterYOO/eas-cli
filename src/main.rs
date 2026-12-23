@@ -1630,8 +1630,8 @@ struct DownloadOutput<'a> {
 /// `send` 子命令的参数集合（从 clap 提取，便于 `--dry-run` 等路径单测）。
 #[derive(Debug, Default)]
 struct SendInput {
-    to: Vec<String>,
-    cc: Vec<String>,
+    to: Option<Vec<String>>,
+    cc: Option<Vec<String>>,
     bcc: Vec<String>,
     subject: Option<String>,
     reply_to: Option<String>,
@@ -1972,6 +1972,7 @@ fn reply_send_request_with_transport(
         req.to_override.clone(),
         req.cc_override.clone(),
         false,
+        !req.bcc.is_empty(),
     )?;
     let quote =
         reply_service::quote_body_for_reply(req.store, command, &ctx, req.dry_run, req.no_quote)?;
@@ -2099,8 +2100,8 @@ fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<Str
             "--pfx-pass-stdin cannot be combined with --body-file - (both read stdin)".to_string(),
         ));
     }
-    let to_override = reply_service::parse_explicit_override("--to", &input.to)?;
-    let cc_override = reply_service::parse_explicit_override("--cc", &input.cc)?;
+    let to_override = reply_service::parse_explicit_override("--to", input.to.as_deref())?;
+    let cc_override = reply_service::parse_explicit_override("--cc", input.cc.as_deref())?;
     let bcc = reply_service::parse_explicit_addresses("--bcc", &input.bcc)?;
     let config = config::load(config_path)?;
     let account = config.require_account()?;
@@ -3412,8 +3413,8 @@ fn read_password_interactive() -> Result<String> {
 
 #[derive(Debug, Default)]
 struct DraftNewInput {
-    to: Vec<String>,
-    cc: Vec<String>,
+    to: Option<Vec<String>>,
+    cc: Option<Vec<String>>,
     bcc: Vec<String>,
     reply_to: Option<String>,
     all: bool,
@@ -3977,8 +3978,8 @@ fn run_draft_action(config_path: &Path, action: DraftAction, json: bool) -> Resu
 
 fn execute_draft_new(config_path: &Path, input: &DraftNewInput, json: bool) -> Result<String> {
     reject_draft_bcc("new", &input.bcc)?;
-    if input.to.is_empty()
-        && input.cc.is_empty()
+    if input.to.is_none()
+        && input.cc.is_none()
         && input.subject.is_none()
         && input.body.is_none()
         && input.body_file.is_none()
@@ -3990,8 +3991,8 @@ fn execute_draft_new(config_path: &Path, input: &DraftNewInput, json: bool) -> R
                 .to_string(),
         ));
     }
-    let to_override = reply_service::parse_explicit_override("--to", &input.to)?;
-    let cc_override = reply_service::parse_explicit_override("--cc", &input.cc)?;
+    let to_override = reply_service::parse_explicit_override("--to", input.to.as_deref())?;
+    let cc_override = reply_service::parse_explicit_override("--cc", input.cc.as_deref())?;
     let config = config::load(config_path)?;
     let account = config.require_account()?;
     let user_body = resolve_optional_body_text(input.body.as_deref(), input.body_file.as_deref())?;
@@ -4010,6 +4011,7 @@ fn execute_draft_new(config_path: &Path, input: &DraftNewInput, json: bool) -> R
             to_override,
             cc_override,
             true,
+            false,
         )?;
         let quote =
             reply_service::quote_body_for_reply(&store, &lazy, &ctx, false, input.no_quote)?;
@@ -6412,7 +6414,13 @@ mod tests {
                 dry_run,
                 ..
             } => {
-                assert_eq!(to, vec!["a@example.com,b@example.com", "c@example.com"]);
+                assert_eq!(
+                    to,
+                    Some(vec![
+                        "a@example.com,b@example.com".to_string(),
+                        "c@example.com".to_string()
+                    ])
+                );
                 assert_eq!(subject.as_deref(), Some("s"));
                 assert_eq!(body.as_deref(), Some("hi"));
                 assert!(!dry_run);
@@ -6445,8 +6453,8 @@ mod tests {
         std::fs::write(&attachment, b"attachment bytes").expect("write attachment");
 
         let input = SendInput {
-            to: vec!["bob@example.com".to_string()],
-            cc: vec!["carol@example.com".to_string()],
+            to: Some(vec!["bob@example.com".to_string()]),
+            cc: Some(vec!["carol@example.com".to_string()]),
             bcc: vec!["hidden-bcc@example.com".to_string()],
             subject: Some("eas-cli 测试".to_string()),
             body: Some("hello from rust".to_string()),
@@ -6480,8 +6488,8 @@ mod tests {
         let path = write_send_test_config("send_dry_run_json");
         let dir = path.parent().unwrap().to_path_buf();
         let input = SendInput {
-            to: vec!["bob@example.com".to_string()],
-            cc: Vec::new(),
+            to: Some(vec!["bob@example.com".to_string()]),
+            cc: None,
             bcc: vec!["hidden-bcc@example.com".to_string()],
             subject: Some("测试".to_string()),
             body: Some("body".to_string()),
@@ -6568,7 +6576,7 @@ mod tests {
         let path = write_send_test_config("send_missing_body");
         let dir = path.parent().unwrap().to_path_buf();
         let input = SendInput {
-            to: vec!["bob@example.com".to_string()],
+            to: Some(vec!["bob@example.com".to_string()]),
             subject: Some("s".to_string()),
             dry_run: true,
             ..SendInput::default()
@@ -6591,8 +6599,8 @@ mod tests {
         config::save(&cfg, &path).expect("save config");
 
         let base_input = SendInput {
-            to: vec!["bob@example.com".to_string()],
-            cc: Vec::new(),
+            to: Some(vec!["bob@example.com".to_string()]),
+            cc: None,
             bcc: vec!["hidden-bcc@example.com".to_string()],
             subject: Some("中文 S/MIME".to_string()),
             body: Some("hello".to_string()),
@@ -6678,7 +6686,7 @@ mod tests {
         let path = write_send_test_config("send_pfx_stdin_conflict");
         let dir = path.parent().unwrap().to_path_buf();
         let input = SendInput {
-            to: vec!["bob@example.com".to_string()],
+            to: Some(vec!["bob@example.com".to_string()]),
             subject: Some("s".to_string()),
             body_file: Some(PathBuf::from("-")),
             dry_run: true,
@@ -6700,7 +6708,7 @@ mod tests {
         let dir = path.parent().unwrap().to_path_buf();
         for (dry_run, sign) in [(true, false), (false, false), (true, true)] {
             let input = SendInput {
-                to: vec!["bob@example.com".to_string()],
+                to: Some(vec!["bob@example.com".to_string()]),
                 subject: Some("s".to_string()),
                 body: Some("hello".to_string()),
                 dry_run,
@@ -7384,12 +7392,12 @@ mod tests {
             } => {
                 assert_eq!(
                     to,
-                    vec![
+                    Some(vec![
                         "a@example.com,b@example.com".to_string(),
                         "c@example.com".to_string()
-                    ]
+                    ])
                 );
-                assert_eq!(cc, vec!["d@example.com".to_string()]);
+                assert_eq!(cc, Some(vec!["d@example.com".to_string()]));
                 assert!(reply_to.is_none());
                 assert!(!all);
                 assert!(!no_quote);
@@ -7561,7 +7569,7 @@ mod tests {
         let err = execute_draft_new(
             missing,
             &DraftNewInput {
-                to: vec!["to@example.com".to_string()],
+                to: Some(vec!["to@example.com".to_string()]),
                 bcc: vec![secret.to_string()],
                 ..Default::default()
             },
@@ -8436,6 +8444,54 @@ mod tests {
         }
     }
 
+    fn reply_send_set_original_addresses(
+        fixture: &mut ReplySendFixture,
+        from: Option<&str>,
+        to: &[&str],
+        cc: &[&str],
+    ) {
+        let present = crate::eas::models::PresentFields {
+            subject: false,
+            from: true,
+            to: true,
+            cc: true,
+            date_received: false,
+            read: false,
+            importance: false,
+            message_class: false,
+            body: false,
+            attachments: false,
+        };
+        fixture
+            .store
+            .upsert_message(
+                fixture.message.folder_id,
+                &NewMessage {
+                    server_id: fixture.message.server_id.clone(),
+                    subject: None,
+                    from_addr: from.map(str::to_string),
+                    to_addrs: to.iter().map(|value| value.to_string()).collect(),
+                    cc_addrs: cc.iter().map(|value| value.to_string()).collect(),
+                    received_at: None,
+                    read: false,
+                    importance: 1,
+                    message_class: None,
+                    body_text: None,
+                    body_state: "missing".to_string(),
+                    has_attachments: false,
+                    smime: None,
+                    attachments: Vec::new(),
+                    present,
+                },
+            )
+            .unwrap();
+        fixture.message = fixture
+            .store
+            .get_message(fixture.message.id)
+            .unwrap()
+            .unwrap();
+    }
+
     fn raw_header(raw: &[u8], name: &str) -> Option<String> {
         crate::mime::parse_headers(raw)
             .into_iter()
@@ -8762,6 +8818,86 @@ mod tests {
         let body = raw_body_text(raw);
         assert!(body.contains("direct reply body"), "{body}");
         assert!(!body.contains("original body line"), "{body}");
+    }
+
+    #[test]
+    fn reply_send_request_allows_bcc_only_recipients_for_reply_and_send_reply_to() {
+        let smime_config = crate::config::SmimeConfig::default();
+
+        // reply：自动推导为空（原邮件 From 自身、To/Cc 空）+ 仅 --bcc → 可发送。
+        let mut fixture = reply_send_fixture("reply_bcc_only", true);
+        reply_send_set_original_addresses(
+            &mut fixture,
+            Some("Alice <alice@example.com>"),
+            &[],
+            &[],
+        );
+        let mut req = reply_send_request_for(&fixture, &smime_config);
+        req.all = false;
+        req.no_quote = true;
+        req.user_body = Some("bcc only reply".to_string());
+        req.bcc = vec!["secret-bcc@example.com".to_string()];
+        let transport = MockReplyTransport::new();
+        let output = reply_send_request_with_transport(&req, &transport, &transport, true)
+            .expect("reply with bcc only");
+        let value: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(value["sent"], true);
+        assert_eq!(value["to"], serde_json::json!([]));
+        assert_eq!(value["cc"], serde_json::json!([]));
+        assert_eq!(value["bcc_count"], 1);
+        assert!(!output.contains("secret-bcc@example.com"));
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(raw_header(&sent[0].0, "Bcc")
+            .unwrap()
+            .contains("secret-bcc@example.com"));
+
+        // send --reply-to：自动推导为空 + 仅 --bcc → dry-run 计划成功。
+        let mut req = reply_send_request_for(&fixture, &smime_config);
+        req.all = false;
+        req.no_quote = true;
+        req.dry_run = true;
+        req.user_body = Some("bcc only dry run".to_string());
+        req.bcc = vec!["secret-bcc@example.com".to_string()];
+        let transport = MockReplyTransport::new();
+        let output = reply_send_request_with_transport(&req, &transport, &transport, true)
+            .expect("send --reply-to dry-run with bcc only");
+        let value: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(value["sent"], false);
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["to"], serde_json::json!([]));
+        assert_eq!(value["cc"], serde_json::json!([]));
+        assert_eq!(value["bcc_count"], 1);
+        assert!(transport.sent().is_empty());
+
+        // 显式 --to "" --cc "" 清空非空自动结果：有 bcc 允许；无 bcc 仍 InvalidInput（exit 1）。
+        let explicit_fixture = reply_send_fixture("send_reply_to_explicit_empty", true);
+        let mut explicit = reply_send_request_for(&explicit_fixture, &smime_config);
+        explicit.all = false;
+        explicit.no_quote = true;
+        explicit.dry_run = true;
+        explicit.user_body = Some("explicit empty to/cc".to_string());
+        explicit.to_override = Some(Vec::new());
+        explicit.cc_override = Some(Vec::new());
+        explicit.bcc = vec!["secret-bcc@example.com".to_string()];
+        let transport = MockReplyTransport::new();
+        let output = reply_send_request_with_transport(&explicit, &transport, &transport, true)
+            .expect("explicit empty to/cc with bcc");
+        let value: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(value["bcc_count"], 1);
+        assert_eq!(value["to"], serde_json::json!([]));
+        assert_eq!(value["cc"], serde_json::json!([]));
+
+        explicit.bcc.clear();
+        let err = reply_send_request_with_transport(&explicit, &transport, &transport, true)
+            .expect_err("explicit empty to/cc without bcc");
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 1);
+        let text = err.to_string();
+        assert!(
+            text.contains("message has no recipients (To/Cc/Bcc); pass --to/--cc/--bcc"),
+            "{text}"
+        );
     }
 
     #[test]
