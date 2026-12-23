@@ -53,6 +53,56 @@ struct AttachmentLoad {
     bytes: Result<Vec<u8>>,
     /// 是否实际发起了 ItemOperations Fetch（响应解码失败也算已发起）。
     fetched: bool,
+    from_local: bool,
+}
+
+/// P15 读信模式的 S/MIME 附件加载策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmimeLoadMode {
+    /// 本地 `local_path` 优先，没有可读本地文件时才联网（旧行为）。
+    LocalPreferred,
+    /// 忽略本地缓存，强制 ItemOperations Fetch（`--fetch` 绕过缓存）。
+    NetworkOnly,
+    /// 只读本地缓存，不联网（`--fetch` 失败后的旧结果回退）。
+    LocalOnly,
+}
+
+/// P15 读信模式加载的 S/MIME 附件字节（明文仅内存存活，不落库）。
+#[derive(Debug)]
+pub struct SmimeBytes {
+    pub bytes: Result<Vec<u8>>,
+    pub fetched: bool,
+    pub from_local: bool,
+}
+
+/// 签名附件顶层 CMS 结构分类（按结构而非文件名判定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedStructure {
+    /// opaque signedData / enveloped-data / 超限：正文只来自内层，绝不回退外层。
+    Authoritative,
+    /// 顶层 detached 签名：正文来自外层邮件，附件用于验签。
+    Detached,
+    /// 无法识别的签名结构：不回退作为权威正文，按外层正文 + 验签错误展示。
+    Invalid,
+}
+
+/// 根据顶层 CMS 结构分类签名附件（P15c 路由依据）。
+pub fn classify_signed_bytes(bytes: &[u8], max_payload_bytes: usize) -> SignedStructure {
+    match smime::classify_top_level_pkcs7_payload(bytes, max_payload_bytes) {
+        smime::Pkcs7PayloadKind::Opaque(_)
+        | smime::Pkcs7PayloadKind::Oversized
+        | smime::Pkcs7PayloadKind::Enveloped => SignedStructure::Authoritative,
+        smime::Pkcs7PayloadKind::Detached(_) => SignedStructure::Detached,
+        smime::Pkcs7PayloadKind::Invalid(_) => SignedStructure::Invalid,
+    }
+}
+
+/// 旧附件处理结果是否可用于 `--fetch` 失败时回退。
+///
+/// 解密/验签实际产出结果（包括签名验证失败状态）可用；仅报错且没有可用结果的
+/// `Unverified` 结果（如 Fetch/凭据/解析失败）不可用。
+pub fn smime_result_usable(result: &SmimeResult) -> bool {
+    result.error.is_none() || result.status != SmimeStatus::Unverified
 }
 
 fn attachment_identity_error(expected: &MessageIdentity, attachment_id: i64) -> Error {
@@ -87,23 +137,64 @@ fn load_attachment_bytes(
     message: &StoredMessage,
     attachment: &StoredAttachment,
 ) -> Result<AttachmentLoad> {
+    load_attachment_bytes_with_mode(
+        store,
+        expected,
+        Some(transport),
+        message,
+        attachment,
+        SmimeLoadMode::LocalPreferred,
+    )
+}
+
+fn load_attachment_bytes_with_mode(
+    store: &Store,
+    expected: &MessageIdentity,
+    transport: Option<&dyn CommandTransport>,
+    message: &StoredMessage,
+    attachment: &StoredAttachment,
+    mode: SmimeLoadMode,
+) -> Result<AttachmentLoad> {
     let (_, current) = require_attachment_exact(store, expected, attachment)?;
     if current.local_path != attachment.local_path {
         return Err(attachment_identity_error(expected, attachment.id));
     }
-    if let Some(local_path) = current.local_path.as_deref() {
-        if let Some(bytes) = attachment_local_bytes(&current) {
-            // 读取本地文件后再确认消息身份与附件的 local_path 未被并发改写/复用。
-            let (_, after) = require_attachment_exact(store, expected, attachment)?;
-            if after.local_path.as_deref() != Some(local_path) {
-                return Err(attachment_identity_error(expected, attachment.id));
+    if mode != SmimeLoadMode::NetworkOnly {
+        if let Some(local_path) = current.local_path.as_deref() {
+            if let Some(bytes) = attachment_local_bytes(&current) {
+                // 读取本地文件后再确认消息身份与附件的 local_path 未被并发改写/复用。
+                let (_, after) = require_attachment_exact(store, expected, attachment)?;
+                if after.local_path.as_deref() != Some(local_path) {
+                    return Err(attachment_identity_error(expected, attachment.id));
+                }
+                return Ok(AttachmentLoad {
+                    bytes: Ok(bytes),
+                    fetched: false,
+                    from_local: true,
+                });
             }
+        }
+        if mode == SmimeLoadMode::LocalOnly {
             return Ok(AttachmentLoad {
-                bytes: Ok(bytes),
+                bytes: Err(Error::Config(format!(
+                    "S/MIME attachment for message {} is not available locally",
+                    message.server_id
+                ))),
                 fetched: false,
+                from_local: false,
             });
         }
     }
+    let Some(transport) = transport else {
+        return Ok(AttachmentLoad {
+            bytes: Err(Error::Config(format!(
+                "network fetch is not available for S/MIME attachment of message {}",
+                message.server_id
+            ))),
+            fetched: false,
+            from_local: false,
+        });
+    };
     // 发起 Fetch 前确认精确身份与附件仍归属于该消息。
     let (_, before_fetch) = require_attachment_exact(store, expected, attachment)?;
     if before_fetch.local_path != attachment.local_path {
@@ -115,6 +206,7 @@ fn load_attachment_bytes(
             return Ok(AttachmentLoad {
                 bytes: Err(err),
                 fetched: false,
+                from_local: false,
             })
         }
     };
@@ -131,6 +223,7 @@ fn load_attachment_bytes(
                     message.server_id
                 ))),
                 fetched: true,
+                from_local: false,
             })
         }
     };
@@ -143,6 +236,38 @@ fn load_attachment_bytes(
     Ok(AttachmentLoad {
         bytes,
         fetched: true,
+        from_local: false,
+    })
+}
+
+/// P15 读信模式按显式策略加载 S/MIME 附件字节。
+///
+/// 按 `expected` 复查完整身份；本地读取前后与 Fetch 后都做身份校验。
+/// 返回的 [`SmimeBytes`] 中 `bytes` 为错误时不代表身份校验失败（身份错误仍以 `Err` 返回）。
+pub fn load_smime_attachment_bytes(
+    store: &Store,
+    expected: &MessageIdentity,
+    transport: Option<&dyn CommandTransport>,
+    message: &StoredMessage,
+    kind: SmimeKind,
+    mode: SmimeLoadMode,
+) -> Result<SmimeBytes> {
+    let Some(attachment) = smime::find_smime_attachment(message, kind) else {
+        let name = match kind {
+            SmimeKind::Encrypted => "smime.p7m",
+            SmimeKind::Signed => "smime.p7s",
+        };
+        return Err(Error::Config(format!(
+            "message {} ({}) has no {name} attachment",
+            message.id, message.server_id
+        )));
+    };
+    let load =
+        load_attachment_bytes_with_mode(store, expected, transport, message, attachment, mode)?;
+    Ok(SmimeBytes {
+        bytes: load.bytes,
+        fetched: load.fetched,
+        from_local: load.from_local,
     })
 }
 
@@ -210,7 +335,7 @@ pub fn decrypt_message(
     }
 }
 
-fn missing_attachment_outcome(
+pub fn missing_attachment_outcome(
     kind: SmimeKind,
     message: &StoredMessage,
     fetched: bool,
@@ -268,16 +393,26 @@ fn handle_encrypted(
             })
         }
     };
-    let decrypted = match smime::decrypt_p7m_bytes(&bytes, config, runner) {
+    Ok(decrypt_encrypted_bytes(&bytes, config, runner, fetched))
+}
+
+/// 使用已加载的 `smime.p7m` 字节解密并检查内层 MIME（P15 与旧路径共用）。
+pub fn decrypt_encrypted_bytes(
+    bytes: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+    fetched: bool,
+) -> SmimeOutcome {
+    let decrypted = match smime::decrypt_p7m_bytes(bytes, config, runner) {
         Ok(decrypted) => decrypted,
         Err(err) => {
-            return Ok(SmimeOutcome {
+            return SmimeOutcome {
                 result: SmimeResult::error_result(
                     SmimeKind::Encrypted,
                     format!("failed to decrypt S/MIME message: {err}"),
                 ),
                 fetched,
-            })
+            }
         }
     };
     let inspected = smime::inspect_decrypted_payload(&decrypted.bytes, config, runner);
@@ -320,7 +455,7 @@ fn handle_encrypted(
             }
         }
     };
-    Ok(SmimeOutcome {
+    SmimeOutcome {
         result: SmimeResult {
             kind: SmimeKind::Encrypted,
             status,
@@ -333,7 +468,7 @@ fn handle_encrypted(
             inner: inspected.inner,
         },
         fetched,
-    })
+    }
 }
 
 fn handle_signed(
@@ -392,12 +527,31 @@ fn handle_signed_with_limit(
             })
         }
     };
+    Ok(verify_signed_bytes(
+        message,
+        &bytes,
+        config,
+        runner,
+        fetched,
+        max_payload_bytes,
+    ))
+}
+
+/// 使用已加载的 `smime.p7s` 字节按顶层 CMS 结构验签（P15 与旧路径共用）。
+pub fn verify_signed_bytes(
+    message: &StoredMessage,
+    bytes: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+    fetched: bool,
+    max_payload_bytes: usize,
+) -> SmimeOutcome {
     let candidates = body_candidates(message.body_text.as_deref());
     let mut body_text = message.body_text.clone();
     let mut body_authoritative = false;
     let mut inner: Option<InnerMime> = None;
     let mut parse_warning: Option<String> = None;
-    let verify = match smime::classify_top_level_pkcs7_payload(&bytes, max_payload_bytes) {
+    let verify = match smime::classify_top_level_pkcs7_payload(bytes, max_payload_bytes) {
         smime::Pkcs7PayloadKind::Opaque(der) => {
             // opaque signedData 一旦识别成功，正文只来自 eContent；即使内容为空/仅附件，
             // 也不能回退到缓存的外部正文或 HTML（与文件名无关，只看 CMS 结构）。
@@ -456,7 +610,7 @@ fn handle_signed_with_limit(
         (Some(parse), None) => Some(parse),
         (None, verify_warning) => verify_warning,
     };
-    Ok(SmimeOutcome {
+    SmimeOutcome {
         result: SmimeResult {
             kind: SmimeKind::Signed,
             status,
@@ -469,7 +623,41 @@ fn handle_signed_with_limit(
             inner,
         },
         fetched,
-    })
+    }
+}
+
+/// 构造 S/MIME 错误结果（旧路径与 P15 失败展示共用）。不让错误信息包含凭据。
+pub fn smime_error_result(
+    kind: SmimeKind,
+    message: &StoredMessage,
+    config: &SmimeConfig,
+    error: impl Into<String>,
+) -> SmimeResult {
+    SmimeResult {
+        kind,
+        status: SmimeStatus::Unverified,
+        backend: if kind == SmimeKind::Signed {
+            Some(smime::verify_backend(config))
+        } else {
+            None
+        },
+        signer: None,
+        body_text: if kind == SmimeKind::Signed {
+            message.body_text.clone()
+        } else {
+            None
+        },
+        warning: None,
+        error: Some(error.into()),
+        body_authoritative: false,
+        inner: None,
+    }
+}
+
+/// 给已有结果追加 warning（`--fetch` 回退旧附件结果时使用）。
+pub fn with_result_warning(mut outcome: SmimeOutcome, warning: &str) -> SmimeOutcome {
+    outcome.result.warning = Some(append_warning(outcome.result.warning.take(), warning));
+    outcome
 }
 
 #[cfg(test)]

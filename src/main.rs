@@ -11,6 +11,7 @@ mod html_doc;
 mod html_text;
 mod keychain;
 mod mime;
+mod render;
 mod secure_fs;
 mod service;
 mod smime;
@@ -40,6 +41,7 @@ use crate::service::draft as draft_service;
 use crate::service::eml as eml_service;
 use crate::service::mutate as mutate_service;
 use crate::service::read as read_service;
+use crate::service::read_modes;
 use crate::service::reply as reply_service;
 use crate::service::send as send_service;
 use crate::service::smime as smime_service;
@@ -133,6 +135,10 @@ fn run(cli: Cli) -> Result<()> {
             folder,
             fetch,
             html,
+            agent,
+            open,
+            allow_remote,
+            print_path,
         } => run_read(
             &config_path,
             target.as_deref(),
@@ -143,6 +149,10 @@ fn run(cli: Cli) -> Result<()> {
             fetch,
             html,
             cli.json,
+            agent,
+            open,
+            allow_remote,
+            print_path,
         ),
         Command::Show {
             target,
@@ -835,6 +845,10 @@ fn run_read(
     force_fetch: bool,
     html: bool,
     json: bool,
+    agent: bool,
+    open: bool,
+    allow_remote: bool,
+    print_path: bool,
 ) -> Result<()> {
     if let Some(target) = target {
         if !latest {
@@ -853,6 +867,23 @@ fn run_read(
     let mut message = resolved.message;
     let resolve_password =
         |email: &str| keychain::resolve_password(email).map(|(_source, password)| password);
+
+    // P15 新模式：默认 human、--agent、--open（--json / --html 仍走旧兼容路径，
+    // 其中 --html --json 必须保持旧 JSON 语义）。
+    if !json && !html {
+        return run_read_p15(
+            &config,
+            account,
+            &store,
+            &smime_identity,
+            &resolve_password,
+            force_fetch,
+            agent,
+            open,
+            allow_remote,
+            print_path,
+        );
+    }
 
     let fetch_outcome = fetch_for_read_mode(
         &store,
@@ -909,6 +940,179 @@ fn run_read(
             "{}",
             format_message_detail_with_smime(&message, smime_hint, smime_result.as_ref())
         );
+    }
+    Ok(())
+}
+
+struct MainP15Services<'a> {
+    config: &'a config::AppConfig,
+    account: &'a AccountConfig,
+    resolve_credentials: &'a dyn Fn(&str) -> Result<String>,
+}
+
+impl read_modes::P15Services for MainP15Services<'_> {
+    fn fetch_outer_html(
+        &self,
+        store: &Store,
+        expected: &MessageIdentity,
+        message: &mut StoredMessage,
+        force_fetch: bool,
+    ) -> Result<read_service::FetchOutcome> {
+        match (self.resolve_credentials)(&self.account.email) {
+            Ok(password) => {
+                let transport =
+                    Transport::new(TransportConfig::from_account(self.account, &password));
+                read_service::ensure_p15_html_body(
+                    store,
+                    expected,
+                    &transport,
+                    message,
+                    force_fetch,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn load_smime_bytes(
+        &self,
+        store: &Store,
+        expected: &MessageIdentity,
+        message: &StoredMessage,
+        kind: SmimeKind,
+        mode: smime_service::SmimeLoadMode,
+    ) -> Result<smime_service::SmimeBytes> {
+        if mode == smime_service::SmimeLoadMode::LocalOnly
+            || (mode == smime_service::SmimeLoadMode::LocalPreferred
+                && smime_service::has_local_smime_attachment(message))
+        {
+            return smime_service::load_smime_attachment_bytes(
+                store,
+                expected,
+                None,
+                message,
+                kind,
+                smime_service::SmimeLoadMode::LocalPreferred,
+            );
+        }
+        match (self.resolve_credentials)(&self.account.email) {
+            Ok(password) => {
+                let transport =
+                    Transport::new(TransportConfig::from_account(self.account, &password));
+                smime_service::load_smime_attachment_bytes(
+                    store,
+                    expected,
+                    Some(&transport),
+                    message,
+                    kind,
+                    mode,
+                )
+            }
+            Err(err) => Ok(smime_service::SmimeBytes {
+                bytes: Err(err),
+                fetched: false,
+                from_local: false,
+            }),
+        }
+    }
+
+    fn decrypt_encrypted(&self, bytes: &[u8], fetched: bool) -> smime_service::SmimeOutcome {
+        smime_service::decrypt_encrypted_bytes(bytes, &self.config.smime, &SystemRunner, fetched)
+    }
+
+    fn verify_signed(
+        &self,
+        message: &StoredMessage,
+        bytes: &[u8],
+        fetched: bool,
+    ) -> smime_service::SmimeOutcome {
+        smime_service::verify_signed_bytes(
+            message,
+            bytes,
+            &self.config.smime,
+            &SystemRunner,
+            fetched,
+            crate::smime::MAX_MIME_TOTAL_BYTES,
+        )
+    }
+
+    fn smime_error_result(
+        &self,
+        kind: SmimeKind,
+        message: &StoredMessage,
+        error: &str,
+    ) -> SmimeResult {
+        smime_service::smime_error_result(kind, message, &self.config.smime, error)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_read_p15(
+    config: &config::AppConfig,
+    account: &AccountConfig,
+    store: &Store,
+    expected: &MessageIdentity,
+    resolve_credentials: &dyn Fn(&str) -> Result<String>,
+    force_fetch: bool,
+    agent: bool,
+    open: bool,
+    allow_remote: bool,
+    print_path: bool,
+) -> Result<()> {
+    let services = MainP15Services {
+        config,
+        account,
+        resolve_credentials,
+    };
+    let content = read_modes::load_p15_content(store, expected, force_fetch, &services)?;
+
+    if open {
+        let data_dir = store::schema::default_data_dir().ok_or_else(|| {
+            Error::Config("cannot determine data directory for preview".to_string())
+        })?;
+        let transport_cell = std::cell::RefCell::new(None::<Transport>);
+        let fetch_attachment = |attachment: &StoredAttachment| -> Result<Vec<u8>> {
+            let mut cached = transport_cell.borrow_mut();
+            if cached.is_none() {
+                let password = resolve_credentials(&account.email)?;
+                *cached = Some(Transport::new(TransportConfig::from_account(
+                    account, &password,
+                )));
+            }
+            attachments_service::load_draft_attachment_bytes(
+                cached.as_ref().expect("transport initialized"),
+                attachment,
+            )
+        };
+        let fetch_ref: &dyn Fn(&StoredAttachment) -> Result<Vec<u8>> = &fetch_attachment;
+        let preview = render::preview::generate_preview(&render::preview::PreviewRequest {
+            content: &content,
+            data_dir: &data_dir,
+            account_email: &account.email,
+            allow_remote,
+            fetch_attachment: Some(fetch_ref),
+            now: None,
+        })?;
+        if print_path {
+            println!("{}", preview.index_path.display());
+            return Ok(());
+        }
+        match render::preview::system_launch(&preview.index_path) {
+            Ok(()) => println!("opened: {}", preview.index_path.display()),
+            Err(err) => {
+                eprintln!("eas-cli: warning: failed to open browser: {err}");
+                println!("preview: {}", preview.index_path.display());
+            }
+        }
+        return Ok(());
+    }
+
+    if agent {
+        let output = render::agent::render_agent_json(&content)?;
+        println!("{output}");
+    } else {
+        let options = render::text::TextRenderOptions::from_env();
+        print!("{}", render::text::render_text(&content, &options));
     }
     Ok(())
 }

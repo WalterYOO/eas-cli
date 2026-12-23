@@ -2977,3 +2977,123 @@ fn send_reply_to_and_draft_new_distinguish_empty_to_cc_and_bcc_recipients() {
     assert!(!err.contains("no recipients"), "{err}");
     assert!(!err.contains("at least one field"), "{err}");
 }
+
+
+#[test]
+fn read_p15_human_agent_and_open_print_path_offline() {
+    let (tmp, config) = setup_html_mail_fixture("read-p15");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+
+    // 默认 human：完整缓存 HTML 不需要凭据/Fetch，管道输出无 ANSI，正文来自 HTML AST。
+    let human = run(&["--config", cfg, "read", "1", "--id"], home, Stdio::null());
+    let text = assert_ok(&human);
+    assert!(text.contains("Subject: HTML Only"), "{text}");
+    assert!(text.contains("Hello HTML & more"), "{text}");
+    assert!(!text.contains("<b>"), "{text}");
+    assert!(!text.contains('\x1b'), "{text}");
+    assert!(text.lines().next().unwrap().starts_with("Subject: "));
+
+    // --agent：独立脚本模式输出 schema v1 JSON；不输出旧 body_json 字段。
+    let agent = run(
+        &["--config", cfg, "read", "1", "--id", "--agent"],
+        home,
+        Stdio::null(),
+    );
+    let agent_out = assert_ok(&agent);
+    assert!(!agent_out.contains('\x1b'));
+    let value: serde_json::Value = serde_json::from_str(agent_out.trim()).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["body"]["format"], "eas-blocks-v1");
+    assert_eq!(value["id"], 1);
+    assert_eq!(value["folder"], "收件箱");
+    assert_eq!(value["subject"], "HTML Only");
+    assert_eq!(value["from"]["address"], "alice@example.com");
+    assert_eq!(value["truncated"], false);
+    assert!(value.get("body_html").is_none());
+    assert!(value["body"]["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|block| block["type"] == "paragraph" && block["text"] == "Hello HTML & more"));
+
+    // --open --print-path：不启动浏览器，stdout 仅一行绝对路径，文件与 CSP/iframe 存在。
+    let open = run(
+        &[
+            "--config",
+            cfg,
+            "read",
+            "1",
+            "--id",
+            "--open",
+            "--print-path",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let path_out = assert_ok(&open);
+    let lines: Vec<&str> = path_out.lines().collect();
+    assert_eq!(lines.len(), 1, "stdout={path_out:?}");
+    let index_path = PathBuf::from(lines[0]);
+    assert!(index_path.is_absolute(), "{path_out}");
+    assert!(index_path.ends_with("index.html"));
+    assert!(index_path.starts_with(data_dir(tmp.path()).join("preview")));
+    assert!(index_path.is_file());
+    let index = fs::read_to_string(&index_path).unwrap();
+    let body_path = index_path.with_file_name("body.html");
+    let body = fs::read_to_string(&body_path).unwrap();
+    assert!(index.contains("default-src 'none'"));
+    assert!(index.contains("frame-src file:"));
+    assert!(index.contains(
+        "<iframe id=\"mail-body\" sandbox=\"\" src=\"body.html\" title=\"邮件正文\"></iframe>"
+    ));
+    assert!(body.contains("default-src 'none'"));
+    assert!(body.contains("frame-src 'none'"));
+    assert!(body.contains("Hello <b>HTML</b> &amp; more"));
+    let marker = index_path.with_file_name(".eas-cli-preview.json");
+    let marker_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(marker_value["tool"], "eas-cli-preview");
+    assert_eq!(marker_value["message_id"], 1);
+
+    // 纯文本且无缓存 HTML：离线凭据失败但有本地正文时降级 exit 0，warning 进入内容输出，stderr 为空。
+    let plain = run(
+        &["--config", cfg, "read", "2", "--id", "--agent"],
+        home,
+        Stdio::null(),
+    );
+    let plain_out = assert_ok(&plain);
+    let plain_value: serde_json::Value = serde_json::from_str(plain_out.trim()).unwrap();
+    assert_eq!(plain_value["subject"], "Plain");
+    assert!(plain_value["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|warning| warning.as_str().unwrap().contains("credentials")));
+}
+
+#[test]
+fn read_p15_mode_combination_errors_exit_2_without_stdout() {
+    let (tmp, config) = setup_html_mail_fixture("read-p15-modes");
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+    for args in [
+        vec!["--config", cfg, "read", "1", "--agent", "--json"],
+        vec!["--config", cfg, "read", "1", "--agent", "--html"],
+        vec!["--config", cfg, "read", "1", "--agent", "--open"],
+        vec!["--config", cfg, "read", "1", "--open", "--json"],
+        vec!["--config", cfg, "read", "1", "--open", "--html"],
+        vec!["--config", cfg, "read", "1", "--allow-remote"],
+        vec!["--config", cfg, "read", "1", "--print-path"],
+        vec!["--config", cfg, "read", "1", "--html", "--agent"],
+    ] {
+        let out = run(&args, home, Stdio::null());
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "args={args:?} stdout={}",
+            stdout(&out)
+        );
+        assert!(!stderr(&out).is_empty(), "args={args:?}");
+    }
+}

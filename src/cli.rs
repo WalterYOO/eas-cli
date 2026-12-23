@@ -218,8 +218,27 @@ pub enum Command {
         fetch: bool,
 
         /// 读取并显示原始 HTML 正文（不转成文本；未缓存时 Fetch BodyPreference Type=2）
-        #[arg(long = "html")]
+        #[arg(
+            long = "html",
+            conflicts_with_all = ["agent", "open"]
+        )]
         html: bool,
+
+        /// 输出供 agent 消费的结构化 JSON（schema_version=1，body.format=eas-blocks-v1）
+        #[arg(long = "agent", conflicts_with_all = ["json", "html", "open"])]
+        agent: bool,
+
+        /// 生成并打开本地可视化预览页（净化后的原 HTML DOM）
+        #[arg(long = "open", conflicts_with_all = ["json", "html", "agent"])]
+        open: bool,
+
+        /// 与 --open 连用：允许正文加载 HTTPS 远程图片（其它远程资源仍阻止）
+        #[arg(long = "allow-remote", requires = "open", conflicts_with_all = ["agent", "json", "html"])]
+        allow_remote: bool,
+
+        /// 与 --open 连用：生成预览但不启动浏览器，stdout 仅输出 index.html 绝对路径
+        #[arg(long = "print-path", requires = "open", conflicts_with_all = ["agent", "json", "html"])]
+        print_path: bool,
     },
 
     /// 查看邮件元信息（默认按顺序序号；不输出正文、不 Fetch、不联网）
@@ -1051,6 +1070,10 @@ mod tests {
                 folder: None,
                 fetch: false,
                 html: false,
+                agent: false,
+                open: false,
+                allow_remote: false,
+                print_path: false,
             }
         );
 
@@ -1076,6 +1099,10 @@ mod tests {
                 folder: Some("垃圾邮件".to_string()),
                 fetch: true,
                 html: false,
+                agent: false,
+                open: false,
+                allow_remote: false,
+                print_path: false,
             }
         );
 
@@ -1090,6 +1117,10 @@ mod tests {
                 folder: Some("5".to_string()),
                 fetch: false,
                 html: false,
+                agent: false,
+                open: false,
+                allow_remote: false,
+                print_path: false,
             }
         );
 
@@ -1104,6 +1135,10 @@ mod tests {
                 folder: None,
                 fetch: false,
                 html: false,
+                agent: false,
+                open: false,
+                allow_remote: false,
+                print_path: false,
             }
         );
 
@@ -1118,6 +1153,10 @@ mod tests {
                 folder: None,
                 fetch: true,
                 html: true,
+                agent: false,
+                open: false,
+                allow_remote: false,
+                print_path: false,
             }
         );
 
@@ -1133,6 +1172,10 @@ mod tests {
                 folder: None,
                 fetch: false,
                 html: false,
+                agent: false,
+                open: false,
+                allow_remote: false,
+                print_path: false,
             }
         );
 
@@ -1142,6 +1185,65 @@ mod tests {
         assert!(parse(&["eas-cli", "read", "42", "--reverse"]).is_err());
         assert!(parse(&["eas-cli", "read", "42", "--id", "--reverse"]).is_err());
         assert!(parse(&["eas-cli", "read", "--reverse"]).is_err());
+    }
+
+    #[test]
+    fn read_p15_mode_compatibility_matrix() {
+        // 合法组合：--html --json 保留旧语义；agent/open 单独或 open+allow-remote/print-path。
+        assert!(parse(&["eas-cli", "--json", "read", "1", "--html"]).is_ok());
+        let cli = parse(&["eas-cli", "read", "1", "--agent"]).expect("agent");
+        match cli.command {
+            Command::Read {
+                agent,
+                open,
+                allow_remote,
+                print_path,
+                html,
+                ..
+            } => {
+                assert!(agent);
+                assert!(!open && !allow_remote && !print_path && !html);
+            }
+            _ => panic!("expected read"),
+        }
+        let cli = parse(&[
+            "eas-cli",
+            "read",
+            "1",
+            "--open",
+            "--allow-remote",
+            "--print-path",
+            "--fetch",
+        ])
+        .expect("open combo");
+        match cli.command {
+            Command::Read {
+                agent,
+                open,
+                allow_remote,
+                print_path,
+                ..
+            } => {
+                assert!(open && allow_remote && print_path && !agent);
+            }
+            _ => panic!("expected read"),
+        }
+
+        // 互斥/requires：一律 clap 用法错误（退出码 2）。
+        for args in [
+            vec!["eas-cli", "read", "1", "--agent", "--json"],
+            vec!["eas-cli", "read", "1", "--agent", "--html"],
+            vec!["eas-cli", "read", "1", "--agent", "--open"],
+            vec!["eas-cli", "read", "1", "--open", "--json"],
+            vec!["eas-cli", "read", "1", "--open", "--html"],
+            vec!["eas-cli", "read", "1", "--open", "--agent"],
+            vec!["eas-cli", "read", "1", "--allow-remote"],
+            vec!["eas-cli", "read", "1", "--print-path"],
+            vec!["eas-cli", "read", "1", "--agent", "--print-path"],
+            vec!["eas-cli", "read", "1", "--html", "--allow-remote"],
+        ] {
+            assert!(parse(&args).is_err(), "args should fail: {args:?}");
+        }
     }
 
     #[test]

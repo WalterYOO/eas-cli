@@ -74,6 +74,17 @@ pub fn needs_html_fetch(message: &StoredMessage, force_fetch: bool) -> bool {
     force_fetch || message.html_state != BODY_STATE_FULL
 }
 
+/// P15 读信模式的 HTML Fetch 判定：`--fetch` 强制，或 `body_html` 缺失/为空，
+/// 或 `html_state != full`（即使本地 `body_text` 非空也要取 HTML）。
+pub fn needs_p15_html_fetch(message: &StoredMessage, force_fetch: bool) -> bool {
+    force_fetch
+        || message.html_state != BODY_STATE_FULL
+        || message
+            .body_html
+            .as_deref()
+            .is_none_or(|html| html.is_empty())
+}
+
 fn body_text_is_empty(message: &StoredMessage) -> bool {
     message
         .body_text
@@ -576,6 +587,41 @@ pub fn ensure_html_body(
             )),
         }),
     }
+}
+
+/// P15 新模式（human/`--agent`/`--open`）的外层 HTML Fetch：只要 `body_html`
+/// 缺失/为空或 `html_state != full`（或 `--fetch`）就请求 Type=2，不受非空 `body_text`
+/// 提前返回影响。错误仍按既有语义转 warning，保留本地内容。
+pub fn ensure_p15_html_body(
+    store: &Store,
+    expected: &MessageIdentity,
+    transport: &dyn CommandTransport,
+    message: &mut StoredMessage,
+    force_fetch: bool,
+) -> Result<FetchOutcome> {
+    if !needs_p15_html_fetch(message, force_fetch) {
+        require_message_exact(store, expected)?;
+        return Ok(FetchOutcome {
+            fetched: false,
+            truncated: false,
+            warning: None,
+        });
+    }
+    // 顶层加密邮件绝不发送外层 Type=2（即使 --fetch；由 S/MIME 路由改用内层）。
+    if is_smime_encrypted(message) {
+        require_message_exact(store, expected)?;
+        return Ok(FetchOutcome {
+            fetched: false,
+            truncated: false,
+            warning: Some(format!(
+                "message {} is S/MIME encrypted; skipping HTML body fetch and keeping existing HTML state",
+                message.server_id
+            )),
+        });
+    }
+    // ensure_html_body 默认仅看 `html_state != full`；这里显式强制以覆盖
+    // `html_state == full` 但 `body_html` 缺失/为空的异常状态。
+    ensure_html_body(store, expected, transport, message, true)
 }
 
 /// 默认读信：先走纯文本 Fetch；纯文本仍缺失/为空时回退到 HTML Fetch 并转成文本写回。
