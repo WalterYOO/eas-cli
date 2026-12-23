@@ -22,7 +22,7 @@
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
 | P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 | P11 | 草稿功能（创建/编辑/发送/删除） | 🔄 P11a/P11b 已完成（2026-12-23）；P11c 待验收 | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
-| P12 | EML 导出（原始 MIME） | 🔄 P12a、P12b 已完成（2026-12-23）；P12c 待做 | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
+| P12 | EML 导出（原始 MIME） | ✅ 已完成（2026-12-23） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
 | P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | 🔄 P14a 协议确认已完成（2026-12-23）；P14b 任务书已就绪，待实现 | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，测试邮件清理无残留 |
 | P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 🔄 设计已定并经七轮 Codex 审查（2026-12-23）；15a/15b 开始实现 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
@@ -808,7 +808,10 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 - 导出前后 DB 业务表（`message`/`attachment`/`folder`/`sync_state`）行内容摘要一致；终端/日志/错误输出不含原始 MIME 头/正文、服务器响应片段或凭据。
 - 清理：`trap cleanup` 删除本次 `mktemp` 目录，并只删除本次成功登记、位于 `eml` 根目录、基线不存在、`lstat` 为普通文件且设备号/inode/大小/内容摘要未变化的新建文件（失败中断也按登记清理）；不按目录 diff 清理，不删用户已有或其它进程产生的文件；服务器侧无邮件变更。
 
-**验收记录**：待补。
+**验收记录**（2026-12-23，主控，真实环境）：
+- 样本本地数字 id：普通 `3647`、签名 `3646`、加密 `3648`、附件 `3650`；`EAS_PASSWORD` 经环境变量传入，按上节骨架执行验收脚本，独立参照由 scratch 探针 `fetch_ref.py` 生成。
+- 结果：验收脚本退出码 `0`。四类 `-o` 导出均与独立 Fetch 参照逐字节一致（217525 / 169785 / 483228 / 256773 字节）；JSON 白名单/精确类型/`body_type=4`/`truncated=false`/subject 基线/路径/`0600`/CRLF 全部通过；`openssl cms -verify -inform SMIME -noverify` 通过；加密样本为 `application/pkcs7-mime; smime-type=enveloped-data` 且外层 `pkcs7-envelopedData`；默认路径两次导出取最小可用后缀且内容与参照一致、旧文件未覆盖，根目录/账号目录 `0700`、文件 `0600`；`-o` 覆盖与失败路径 exit 1/2 断言全部通过且无残留；`message`/`attachment`/`folder`/`sync_state` 前后摘要一致；本次登记文件与临时目录已清理（空 `eml` 根/账号目录保留为 `0700`）。
+- 限制：本次在 macOS 真实环境执行；Windows DACL 分支仍由离线测试/代码审查覆盖。
 
 ---
 
