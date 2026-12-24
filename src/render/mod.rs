@@ -174,25 +174,37 @@ impl ReadContent {
         } else {
             AttachmentSource::Message
         };
-        let exact = self.attachments.iter().find(|entry| {
-            entry.source == source
-                && (!require_inline || entry.inline)
+        let index = find_cid_attachment_index(&self.attachments, source, require_inline, &want)?;
+        self.attachments.get(index)
+    }
+}
+
+/// 在附件列表中按 CID 查找索引：先做精确匹配；仅当没有精确匹配时才回退到
+/// ASCII 大小写不敏感匹配（保持附件顺序）。调用方应传入已规范化的 `cid`。
+pub(crate) fn find_cid_attachment_index(
+    attachments: &[AttachmentEntry],
+    source: AttachmentSource,
+    require_inline: bool,
+    cid: &str,
+) -> Option<usize> {
+    let in_scope =
+        |entry: &AttachmentEntry| entry.source == source && (!require_inline || entry.inline);
+    let exact = attachments.iter().position(|entry| {
+        in_scope(entry)
+            && entry
+                .content_id
+                .as_deref()
+                .is_some_and(|value| value == cid)
+    });
+    exact.or_else(|| {
+        attachments.iter().position(|entry| {
+            in_scope(entry)
                 && entry
                     .content_id
                     .as_deref()
-                    .is_some_and(|cid| cid == want.as_str())
-        });
-        exact.or_else(|| {
-            self.attachments.iter().find(|entry| {
-                entry.source == source
-                    && (!require_inline || entry.inline)
-                    && entry
-                        .content_id
-                        .as_deref()
-                        .is_some_and(|cid| cid.eq_ignore_ascii_case(&want))
-            })
+                    .is_some_and(|value| cid_matches(value, cid))
         })
-    }
+    })
 }
 
 /// 构建共享读信视图：选择正文（权威内层或外层）、收集 warnings、合并附件与内嵌图。
@@ -306,14 +318,9 @@ pub fn build_read_content(input: ReadContentInput) -> ReadContent {
         let Some(cid) = image.content_id.as_deref() else {
             continue;
         };
-        let Some(entry) = attachments.iter().find(|entry| {
-            entry.source == source
-                && entry.inline
-                && entry
-                    .content_id
-                    .as_deref()
-                    .is_some_and(|entry_cid| cid_matches(entry_cid, cid))
-        }) else {
+        let entry_index = html_doc::normalize_content_id(cid)
+            .and_then(|want| find_cid_attachment_index(&attachments, source, true, &want));
+        let Some(entry_index) = entry_index else {
             push_warning_unique(
                 &mut warnings,
                 &format!(
@@ -323,6 +330,7 @@ pub fn build_read_content(input: ReadContentInput) -> ReadContent {
             );
             continue;
         };
+        let entry = &attachments[entry_index];
         let key = (
             entry.source,
             entry.id,
@@ -662,6 +670,51 @@ mod tests {
             mime: "application/octet-stream".to_string(),
             size: 4,
             data: b"data".to_vec(),
+        }
+    }
+
+    #[test]
+    fn inline_images_prefer_exact_cid_in_both_attachment_orders() {
+        for order in [
+            [("lower.png", "cidX"), ("upper.gif", "CIDX")],
+            [("upper.gif", "CIDX"), ("lower.png", "cidX")],
+        ] {
+            for (request, expected) in [
+                ("cidX", "lower.png"),
+                ("CIDX", "upper.gif"),
+                ("Cidx", order[0].0),
+            ] {
+                let mut message = stored_message();
+                message.attachments = order
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, cid))| inline_attachment(index as i64 + 1, name, cid))
+                    .collect();
+                message.body_html = Some(format!("<p><img src=\"cid:{request}\"></p>"));
+                message.html_state = "full".to_string();
+                let content = build_read_content(ReadContentInput {
+                    message,
+                    folder_name: "Inbox".to_string(),
+                    folder_id: 7,
+                    authoritative_inner: false,
+                    smime: None,
+                    extra_warnings: Vec::new(),
+                    truncated: false,
+                });
+                assert_eq!(
+                    content.inline_images.len(),
+                    1,
+                    "order={order:?} request={request}"
+                );
+                assert_eq!(
+                    content.inline_images[0].name, expected,
+                    "order={order:?} request={request}"
+                );
+                let found = content
+                    .find_attachment_for_cid(Some(&format!("cid:{request}")), true)
+                    .unwrap_or_else(|| panic!("missing attachment for {request}"));
+                assert_eq!(found.name, expected, "order={order:?} request={request}");
+            }
         }
     }
 

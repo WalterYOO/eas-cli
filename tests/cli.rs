@@ -2978,7 +2978,6 @@ fn send_reply_to_and_draft_new_distinguish_empty_to_cc_and_bcc_recipients() {
     assert!(!err.contains("at least one field"), "{err}");
 }
 
-
 #[test]
 fn read_p15_human_agent_and_open_print_path_offline() {
     let (tmp, config) = setup_html_mail_fixture("read-p15");

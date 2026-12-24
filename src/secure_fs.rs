@@ -605,6 +605,284 @@ fn apply_private_acl_handle(
     Ok(())
 }
 
+/// Windows 原始句柄包装：保证错误路径也关闭句柄，并支持转成 `File`。
+#[cfg(windows)]
+pub(crate) struct WindowsHandle {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl WindowsHandle {
+    pub(crate) fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.handle
+    }
+
+    pub(crate) fn into_file(self) -> fs::File {
+        use std::os::windows::io::FromRawHandle;
+        let handle = self.handle;
+        std::mem::forget(self);
+        unsafe { fs::File::from_raw_handle(handle as *mut core::ffi::c_void) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_handle_info(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    path: &Path,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("failed to inspect handle for {}: {err}", path.display()),
+        ));
+    }
+    Ok(info)
+}
+
+#[cfg(windows)]
+fn reject_windows_non_disk_or_reparse(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+    path: &Path,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileType, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
+    };
+    let attributes = info.dwFileAttributes;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attributes & FILE_ATTRIBUTE_DEVICE != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "path {} is a symlink/junction/reparse point or device",
+                path.display()
+            ),
+        ));
+    }
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path {} is not a disk file or directory", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// 以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开对象（不跟随最终组件的 symlink/junction），
+/// 并在同一句柄上立即拒绝 reparse point、device 与非磁盘对象。
+#[cfg(windows)]
+pub(crate) fn open_windows_object_nofollow(
+    path: &Path,
+    desired_access: u32,
+    share_mode: u32,
+    disposition: u32,
+    backup_semantics: bool,
+) -> std::io::Result<WindowsHandle> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+    if backup_semantics {
+        flags |= FILE_FLAG_BACKUP_SEMANTICS;
+    }
+    let wide = wide_null(path);
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            share_mode,
+            ptr::null(),
+            disposition,
+            flags,
+            0,
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let handle = WindowsHandle { handle: raw };
+    let info = windows_handle_info(raw, path)?;
+    reject_windows_non_disk_or_reparse(raw, &info, path)?;
+    Ok(handle)
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_windows_directory_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    path: &Path,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    let info = windows_handle_info(handle, path)?;
+    reject_windows_non_disk_or_reparse(handle, &info, path)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path {} exists but is not a directory", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_windows_regular_file_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    path: &Path,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    let info = windows_handle_info(handle, path)?;
+    reject_windows_non_disk_or_reparse(handle, &info, path)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path {} is a directory, not a regular file", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_windows_zero_size_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    path: &Path,
+) -> std::io::Result<()> {
+    let info = windows_handle_info(handle, path)?;
+    let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
+    if size != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "preview lock file {} must be zero bytes (found {size} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct LocalAllocPtr(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for LocalAllocPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::LocalFree(self.0 as _);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn security_descriptor_dacl_sddl(
+    descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+) -> std::io::Result<Vec<u16>> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    let mut text: *mut u16 = ptr::null_mut();
+    if unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let guard = LocalAllocPtr(text as _);
+    let mut len = 0usize;
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    let result = unsafe { std::slice::from_raw_parts(text, len) }.to_vec();
+    drop(guard);
+    Ok(result)
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_windows_private_acl_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    is_dir: bool,
+    path: &Path,
+) -> std::io::Result<()> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    let expected = private_security_descriptor(is_dir)?;
+    let expected_sddl = security_descriptor_dacl_sddl(expected.0)?;
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if err != 0 {
+        return Err(std::io::Error::from_raw_os_error(err as i32));
+    }
+    let guard = LocalAllocPtr(descriptor as _);
+    let actual_sddl = security_descriptor_dacl_sddl(descriptor)?;
+    drop(guard);
+    if actual_sddl != expected_sddl {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("private DACL verification failed for {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// 在同一句柄上应用并复核仅当前用户/SYSTEM/Administrators 的受保护 DACL。
+#[cfg(windows)]
+pub(crate) fn tighten_windows_handle_permissions(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    is_dir: bool,
+    path: &Path,
+) -> std::io::Result<()> {
+    let descriptor = private_security_descriptor(is_dir)?;
+    let dacl = descriptor_dacl(&descriptor)?;
+    apply_private_acl_handle(handle, dacl)?;
+    verify_windows_private_acl_handle(handle, is_dir, path)
+}
+
+/// 锁文件句柄的完整复核：普通零字节文件 + 私有 DACL。
+#[cfg(windows)]
+pub(crate) fn validate_windows_lock_file_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    path: &Path,
+) -> std::io::Result<()> {
+    validate_windows_regular_file_handle(handle, path)?;
+    validate_windows_zero_size_handle(handle, path)?;
+    verify_windows_private_acl_handle(handle, false, path)
+}
+
 #[cfg(windows)]
 fn create_private_dir_windows(dir: &Path) -> std::io::Result<()> {
     use std::ptr;
@@ -890,7 +1168,6 @@ pub fn publish_file_noreplace(source: &Path, destination: &Path) -> std::io::Res
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
         let source_wide = wide_null(source);

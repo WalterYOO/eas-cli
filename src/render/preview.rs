@@ -9,7 +9,9 @@
 //! `<iframe id="mail-body" sandbox="" ...>` 隔离，两份文件各带严格 CSP。
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,6 +92,58 @@ pub struct PreviewResult {
     pub warnings: Vec<String>,
     #[allow(dead_code)]
     pub remote_blocked: usize,
+}
+
+fn publish_preview_dir_with<F>(
+    final_dir: &Path,
+    temp_dir: &Path,
+    old_dir: &Path,
+    final_exists: bool,
+    mut rename: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let result = (|| -> std::io::Result<()> {
+        if final_exists {
+            rename(final_dir, old_dir).map_err(|err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to move existing preview {} to backup: {err}",
+                        final_dir.display()
+                    ),
+                )
+            })?;
+        }
+        if let Err(err) = rename(temp_dir, final_dir) {
+            // 第二步失败：尝试还原旧预览；还原也失败时保留 .old-* 供启动清理。
+            let mut restore_note = String::new();
+            if final_exists {
+                match rename(old_dir, final_dir) {
+                    Ok(()) => {}
+                    Err(restore_err) => {
+                        restore_note = format!(
+                            "; failed to restore previous preview from {}: {restore_err}",
+                            old_dir.display()
+                        );
+                    }
+                }
+            }
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to publish preview directory {}: {err}{restore_note}",
+                    final_dir.display()
+                ),
+            ));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = remove_dir_tree(temp_dir);
+    }
+    result
 }
 
 /// 生成预览页（包含启动清理、持锁、临时目录构建、原子替换）。
@@ -263,38 +317,12 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
             Err(err) => return Err(err.into()),
         };
 
-        if final_exists {
-            fs::rename(&final_dir, &old_dir).map_err(|err| {
-                Error::Io(std::io::Error::new(
-                    err.kind(),
-                    format!(
-                        "failed to move existing preview {} to backup: {err}",
-                        final_dir.display()
-                    ),
-                ))
-            })?;
-        }
-        if let Err(err) = fs::rename(&temp_dir, &final_dir) {
-            // 第二步失败：尝试还原旧预览；还原也失败时保留 .old-* 供启动清理。
-            let mut restore_note = String::new();
-            if final_exists {
-                match fs::rename(&old_dir, &final_dir) {
-                    Ok(()) => {}
-                    Err(restore_err) => {
-                        restore_note = format!(
-                            "; failed to restore previous preview from {}: {restore_err}",
-                            old_dir.display()
-                        );
-                    }
-                }
-            }
-            return Err(Error::Io(std::io::Error::new(
-                err.kind(),
-                format!(
-                    "failed to publish preview directory {}: {err}{restore_note}",
-                    final_dir.display()
-                ),
-            )));
+        if let Err(err) =
+            publish_preview_dir_with(&final_dir, &temp_dir, &old_dir, final_exists, |from, to| {
+                fs::rename(from, to)
+            })
+        {
+            return Err(Error::Io(err));
         }
         if final_exists {
             if let Err(err) = remove_dir_tree(&old_dir) {
@@ -449,6 +477,10 @@ impl PreviewLock {
         loop {
             match file.try_lock() {
                 Ok(()) => {
+                    if let Err(err) = revalidate_locked_file(&file, &path) {
+                        let _ = file.unlock();
+                        return Err(err);
+                    }
                     return Ok(Self { file, path });
                 }
                 Err(_) => {
@@ -477,10 +509,42 @@ impl PreviewLock {
         let path = locks_dir.join(format!("{key}.lock"));
         let file = open_lock_file(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { file, path })),
+            Ok(()) => {
+                if let Err(err) = revalidate_locked_file(&file, &path) {
+                    let _ = file.unlock();
+                    return Err(err);
+                }
+                Ok(Some(Self { file, path }))
+            }
             Err(_) => Ok(None),
         }
     }
+}
+
+fn revalidate_locked_file(file: &File, path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        secure_fs::validate_windows_lock_file_handle(raw_file_handle(file), path)
+            .map_err(|err| map_windows_lock_error(err, path))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() != 0 {
+            return Err(Error::Config(format!(
+                "preview lock file {} changed type or size while locking",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn raw_file_handle(file: &File) -> windows_sys::Win32::Foundation::HANDLE {
+    use std::os::windows::io::AsRawHandle;
+    file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE
 }
 
 impl Drop for PreviewLock {
@@ -573,7 +637,80 @@ fn open_lock_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn map_windows_lock_error(err: std::io::Error, path: &Path) -> Error {
+    match err.kind() {
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
+            Error::Config(err.to_string())
+        }
+        _ => Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to open preview lock file {}: {err}", path.display()),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn open_lock_file(path: &Path) -> Result<File> {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
+        READ_CONTROL, WRITE_DAC,
+    };
+
+    let parent = path.parent().ok_or_else(|| {
+        Error::Config(format!(
+            "preview lock path {} has no parent directory",
+            path.display()
+        ))
+    })?;
+    // 持有整条祖先目录链（不共享 DELETE，防止校验期间被重命名/替换）。
+    let _pins = open_dir_chain_pinned_windows(parent)?;
+
+    // 已有对象先以只读、不跟随链接的方式探测，给出明确的类型/长度错误。
+    match secure_fs::open_windows_object_nofollow(
+        path,
+        FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+        true,
+    ) {
+        Ok(probe) => {
+            secure_fs::validate_windows_regular_file_handle(probe.raw(), path)
+                .map_err(|err| map_windows_lock_error(err, path))?;
+            secure_fs::validate_windows_zero_size_handle(probe.raw(), path)
+                .map_err(|err| map_windows_lock_error(err, path))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(map_windows_lock_error(err, path)),
+    }
+
+    // 打开/创建对象本身：FILE_FLAG_OPEN_REPARSE_POINT 不跟随链接；不共享 DELETE
+    // 以固定锁文件对象。所有属性、大小与 DACL 都在同一句柄上校验/收紧。
+    let handle = secure_fs::open_windows_object_nofollow(
+        path,
+        GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        OPEN_ALWAYS,
+        true,
+    )
+    .map_err(|err| map_windows_lock_error(err, path))?;
+    secure_fs::validate_windows_regular_file_handle(handle.raw(), path)
+        .map_err(|err| map_windows_lock_error(err, path))?;
+    secure_fs::validate_windows_zero_size_handle(handle.raw(), path)
+        .map_err(|err| map_windows_lock_error(err, path))?;
+    secure_fs::tighten_windows_handle_permissions(handle.raw(), false, path)
+        .map_err(|err| map_windows_lock_error(err, path))?;
+    secure_fs::validate_windows_lock_file_handle(handle.raw(), path)
+        .map_err(|err| map_windows_lock_error(err, path))?;
+    let file = handle.into_file();
+    // 打开后复查：句柄仍是普通零字节文件且 DACL 私密。
+    secure_fs::validate_windows_lock_file_handle(raw_file_handle(&file), path)
+        .map_err(|err| map_windows_lock_error(err, path))?;
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_lock_file(path: &Path) -> Result<File> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if is_link_like(&meta) {
@@ -1019,7 +1156,145 @@ fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<()> {
     ensure_private_chain(data_dir, &["preview", account_hash, ".locks"])
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn windows_path_prefixes(path: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+    let mut prefixes = Vec::new();
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => {
+                current.push(component.as_os_str());
+                continue;
+            }
+            Component::RootDir | Component::Normal(_) | Component::ParentDir => {
+                current.push(component.as_os_str());
+            }
+            Component::CurDir => continue,
+        }
+        if !current.as_os_str().is_empty() {
+            prefixes.push(current.clone());
+        }
+    }
+    prefixes
+}
+
+#[cfg(windows)]
+fn map_windows_dir_error(err: std::io::Error, path: &Path) -> Error {
+    match err.kind() {
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
+            Error::Config(err.to_string())
+        }
+        std::io::ErrorKind::NotFound => Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("preview directory {} does not exist: {err}", path.display()),
+        )),
+        _ => Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to open preview directory {} without following links: {err}",
+                path.display()
+            ),
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn open_pinned_dir_readonly_windows(path: &Path) -> Result<secure_fs::WindowsHandle> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    };
+    let handle = secure_fs::open_windows_object_nofollow(
+        path,
+        FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+        true,
+    )
+    .map_err(|err| map_windows_dir_error(err, path))?;
+    secure_fs::validate_windows_directory_handle(handle.raw(), path)
+        .map_err(|err| map_windows_dir_error(err, path))?;
+    Ok(handle)
+}
+
+/// 从盘符/UNC 根开始逐级以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开并持有全部祖先目录句柄；
+/// 不共享 DELETE，使整条目录链在校验与后续操作期间不能被重命名或替换。
+#[cfg(windows)]
+fn open_dir_chain_pinned_windows(path: &Path) -> Result<Vec<secure_fs::WindowsHandle>> {
+    let absolute = std::path::absolute(path).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to resolve preview path {}: {err}", path.display()),
+        ))
+    })?;
+    let mut handles = Vec::new();
+    for prefix in windows_path_prefixes(&absolute) {
+        handles.push(open_pinned_dir_readonly_windows(&prefix)?);
+    }
+    Ok(handles)
+}
+
+#[cfg(windows)]
+fn open_existing_private_dir_handle_windows(
+    path: &Path,
+) -> std::io::Result<secure_fs::WindowsHandle> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+        WRITE_DAC,
+    };
+    let handle = secure_fs::open_windows_object_nofollow(
+        path,
+        FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+        true,
+    )?;
+    secure_fs::validate_windows_directory_handle(handle.raw(), path)?;
+    secure_fs::tighten_windows_handle_permissions(handle.raw(), true, path)?;
+    secure_fs::validate_windows_directory_handle(handle.raw(), path)?;
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn open_or_create_private_dir_handle_windows(path: &Path) -> Result<secure_fs::WindowsHandle> {
+    loop {
+        match open_existing_private_dir_handle_windows(path) {
+            Ok(handle) => return Ok(handle),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match secure_fs::create_private_dir(path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => {
+                        return Err(Error::Io(std::io::Error::new(
+                            err.kind(),
+                            format!(
+                                "failed to create private directory {}: {err}",
+                                path.display()
+                            ),
+                        )))
+                    }
+                }
+            }
+            Err(err) => return Err(map_windows_dir_error(err, path)),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<()> {
+    if !data_dir.exists() {
+        fs::create_dir_all(data_dir)?;
+    }
+    let mut pins = open_dir_chain_pinned_windows(data_dir)?;
+    let mut current = data_dir.to_path_buf();
+    for component in ["preview", account_hash, ".locks"] {
+        current.push(component);
+        pins.push(open_or_create_private_dir_handle_windows(&current)?);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<()> {
     let preview_root = data_dir.join("preview");
     ensure_private_directory(&preview_root)?;
@@ -1046,7 +1321,20 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn ensure_private_directory(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        Error::Config(format!(
+            "preview path {} has no parent directory",
+            path.display()
+        ))
+    })?;
+    let _pins = open_dir_chain_pinned_windows(parent)?;
+    let _target = open_or_create_private_dir_handle_windows(path)?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn ensure_private_directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1150,7 +1438,34 @@ fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
+    let parent = temp_dir.parent().ok_or_else(|| {
+        Error::Config(format!(
+            "preview temp path {} has no parent directory",
+            temp_dir.display()
+        ))
+    })?;
+    let _pins = open_dir_chain_pinned_windows(parent)?;
+    secure_fs::create_private_dir(temp_dir).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to create preview temp directory {}: {err}",
+                temp_dir.display()
+            ),
+        ))
+    })?;
+    match open_existing_private_dir_handle_windows(temp_dir) {
+        Ok(_handle) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_dir(temp_dir);
+            Err(map_windows_dir_error(err, temp_dir))
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
     secure_fs::create_private_dir(temp_dir).map_err(|err| {
         Error::Io(std::io::Error::new(
@@ -1215,7 +1530,13 @@ fn validate_account_dir_chain(account_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn validate_account_dir_chain(account_dir: &Path) -> Result<()> {
+    let _pins = open_dir_chain_pinned_windows(account_dir)?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn validate_account_dir_chain(_account_dir: &Path) -> Result<()> {
     Ok(())
 }
@@ -1419,37 +1740,27 @@ impl<'a> InlineResolver<'a> {
                 found: false,
             };
         };
-        // 精确键优先：仅当没有精确 CID 附件时才回退到 ASCII 大小写不敏感的缓存/匹配，
-        // 避免仅大小写不同的两个 CID 被合并。
-        if let Some(cached) = self.cache.get(&cid) {
-            return cached.clone();
-        }
-        if self.find_exact_entry_index(&cid).is_none() {
-            if let Some(matched_index) = self.find_entry_index(&cid) {
-                let matched_cid = self.content.attachments[matched_index]
+        let entry_index = self.find_entry_index(&cid);
+        // 统一按实际命中的附件 canonical CID 缓存：大小写回退与后续精确请求共享同一结果，
+        // 避免重复读取/编码与重复计入 unique_count。
+        let cache_key = entry_index
+            .and_then(|index| {
+                self.content.attachments[index]
                     .content_id
                     .as_deref()
-                    .and_then(crate::html_doc::normalize_content_id);
-                if let Some(matched_cid) = matched_cid {
-                    if let Some(cached) = self.cache.get(&matched_cid) {
-                        return cached.clone();
-                    }
-                }
-            } else if let Some((_, cached)) = self
-                .cache
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(&cid))
-            {
-                return cached.clone();
-            }
+                    .and_then(crate::html_doc::normalize_content_id)
+            })
+            .unwrap_or_else(|| cid.clone());
+        if let Some(cached) = self.cache.get(&cache_key) {
+            return cached.clone();
         }
-        let result = self.resolve_uncached(&cid);
-        self.cache.insert(cid, result.clone());
+        let result = self.resolve_uncached(&cid, entry_index);
+        self.cache.insert(cache_key, result.clone());
         result
     }
 
-    fn resolve_uncached(&mut self, cid: &str) -> ResolvedCid {
-        let Some(entry_index) = self.find_entry_index(cid) else {
+    fn resolve_uncached(&mut self, cid: &str, entry_index: Option<usize>) -> ResolvedCid {
+        let Some(entry_index) = entry_index else {
             if self.unique_count >= MAX_INLINE_IMAGE_COUNT {
                 self.push_warning(format!(
                     "inline image limit reached ({} unique cid); not embedding cid: {cid}",
@@ -1663,31 +1974,13 @@ impl<'a> InlineResolver<'a> {
         }
     }
 
-    fn find_exact_entry_index(&self, cid: &str) -> Option<usize> {
-        let source = self.source_for_lookup();
-        self.content.attachments.iter().position(|entry| {
-            entry.source == source
-                && entry.inline
-                && entry
-                    .content_id
-                    .as_deref()
-                    .is_some_and(|value| value == cid)
-        })
-    }
-
     fn find_entry_index(&self, cid: &str) -> Option<usize> {
-        if let Some(index) = self.find_exact_entry_index(cid) {
-            return Some(index);
-        }
-        let source = self.source_for_lookup();
-        self.content.attachments.iter().position(|entry| {
-            entry.source == source
-                && entry.inline
-                && entry
-                    .content_id
-                    .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(cid))
-        })
+        crate::render::find_cid_attachment_index(
+            &self.content.attachments,
+            self.source_for_lookup(),
+            true,
+            cid,
+        )
     }
 
     fn push_warning(&mut self, warning: String) {
@@ -1823,10 +2116,26 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
     }
 
     fn collect_styles_from(&mut self, head: ElementRef) {
-        let mut stack: Vec<(ElementRef, usize)> = Vec::new();
+        let mut stack: Vec<ElementTask> = Vec::new();
         push_element_children(&mut stack, head, 0);
         let mut visited = 0usize;
-        while let Some((el, depth)) = stack.pop() {
+        while let Some(task) = stack.pop() {
+            let (el, depth) = match task {
+                ElementTask::Children { next, depth } => {
+                    let Some(node) = next else { continue };
+                    if let Some(sibling) = node.next_sibling() {
+                        stack.push(ElementTask::Children {
+                            next: Some(sibling),
+                            depth,
+                        });
+                    }
+                    let Some(child_el) = ElementRef::wrap(node) else {
+                        continue;
+                    };
+                    (child_el, depth)
+                }
+                ElementTask::Element(el, depth) => (el, depth),
+            };
             visited += 1;
             if visited > MAX_DOM_NODES {
                 self.note_traversal_limit("node budget exceeded while collecting styles");
@@ -1857,18 +2166,39 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
         let mut visited = 0usize;
         while let Some(task) = stack.pop() {
             match task {
+                WalkTask::Children { next, depth } => {
+                    let Some(node) = next else { continue };
+                    if let Some(sibling) = node.next_sibling() {
+                        stack.push(WalkTask::Children {
+                            next: Some(sibling),
+                            depth,
+                        });
+                    }
+                    match node.value() {
+                        Node::Text(_) => stack.push(WalkTask::Text(node)),
+                        Node::Element(_) => {
+                            if let Some(child_el) = ElementRef::wrap(node) {
+                                stack.push(WalkTask::Element(child_el, depth));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 WalkTask::CloseTag(tag) => {
                     out.push_str("</");
                     out.push_str(&tag);
                     out.push('>');
                 }
-                WalkTask::Text(text) => {
+                WalkTask::Text(node) => {
                     visited += 1;
                     if visited > MAX_DOM_NODES {
                         self.note_traversal_limit("node budget exceeded");
                         break;
                     }
-                    out.push_str(&text);
+                    if let Node::Text(text) = node.value() {
+                        let cleaned = crate::html_doc::sanitize_text(&text.text);
+                        out.push_str(&html_escape(&cleaned));
+                    }
                 }
                 WalkTask::Element(el, depth) => {
                     visited += 1;
@@ -2191,53 +2521,64 @@ fn is_void_tag(tag: &str) -> bool {
     matches!(tag, "br" | "hr" | "col" | "wbr")
 }
 
-enum WalkTask<'a> {
+type DomNodeRef<'a> = <ElementRef<'a> as std::ops::Deref>::Target;
+
+enum ElementTask<'a> {
     Element(ElementRef<'a>, usize),
-    Text(String),
-    CloseTag(String),
+    Children {
+        next: Option<DomNodeRef<'a>>,
+        depth: usize,
+    },
 }
 
-fn push_element_children<'a>(
-    stack: &mut Vec<(ElementRef<'a>, usize)>,
-    el: ElementRef<'a>,
-    depth: usize,
-) {
-    let mut children: Vec<ElementRef<'a>> = Vec::new();
-    for child in el.children() {
-        if let Some(child_el) = ElementRef::wrap(child) {
-            children.push(child_el);
-        }
-    }
-    for child_el in children.into_iter().rev() {
-        stack.push((child_el, depth + 1));
+enum WalkTask<'a> {
+    Element(ElementRef<'a>, usize),
+    Text(DomNodeRef<'a>),
+    CloseTag(String),
+    Children {
+        next: Option<DomNodeRef<'a>>,
+        depth: usize,
+    },
+}
+
+fn push_element_children<'a>(stack: &mut Vec<ElementTask<'a>>, el: ElementRef<'a>, depth: usize) {
+    if let Some(first) = el.first_child() {
+        stack.push(ElementTask::Children {
+            next: Some(first),
+            depth: depth + 1,
+        });
     }
 }
 
 fn push_walk_children<'a>(stack: &mut Vec<WalkTask<'a>>, el: ElementRef<'a>, depth: usize) {
-    let mut tasks: Vec<WalkTask<'a>> = Vec::new();
-    for child in el.children() {
-        match child.value() {
-            Node::Text(text) => {
-                let cleaned = crate::html_doc::sanitize_text(&text.text);
-                tasks.push(WalkTask::Text(html_escape(&cleaned)));
-            }
-            Node::Element(_) => {
-                if let Some(child_el) = ElementRef::wrap(child) {
-                    tasks.push(WalkTask::Element(child_el, depth + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    for task in tasks.into_iter().rev() {
-        stack.push(task);
+    if let Some(first) = el.first_child() {
+        stack.push(WalkTask::Children {
+            next: Some(first),
+            depth: depth + 1,
+        });
     }
 }
 
 fn find_element<'a>(root: ElementRef<'a>, tag: &str) -> Option<ElementRef<'a>> {
-    let mut stack: Vec<(ElementRef<'a>, usize)> = vec![(root, 0)];
+    let mut stack: Vec<ElementTask<'a>> = vec![ElementTask::Element(root, 0)];
     let mut visited = 0usize;
-    while let Some((el, depth)) = stack.pop() {
+    while let Some(task) = stack.pop() {
+        let (el, depth) = match task {
+            ElementTask::Children { next, depth } => {
+                let Some(node) = next else { continue };
+                if let Some(sibling) = node.next_sibling() {
+                    stack.push(ElementTask::Children {
+                        next: Some(sibling),
+                        depth,
+                    });
+                }
+                let Some(child_el) = ElementRef::wrap(node) else {
+                    continue;
+                };
+                (child_el, depth)
+            }
+            ElementTask::Element(el, depth) => (el, depth),
+        };
         visited += 1;
         if visited > MAX_DOM_NODES {
             return None;
@@ -2256,34 +2597,69 @@ fn find_element<'a>(root: ElementRef<'a>, tag: &str) -> Option<ElementRef<'a>> {
 fn collect_element_text(el: ElementRef) -> String {
     enum Task<'a> {
         Element(ElementRef<'a>, usize),
-        Text(String),
+        Text(DomNodeRef<'a>),
+        Children {
+            next: Option<DomNodeRef<'a>>,
+            depth: usize,
+        },
+    }
+    fn push_children<'a>(stack: &mut Vec<Task<'a>>, el: ElementRef<'a>, depth: usize) {
+        if let Some(first) = el.first_child() {
+            stack.push(Task::Children {
+                next: Some(first),
+                depth: depth + 1,
+            });
+        }
     }
     let mut out = String::new();
     let mut stack: Vec<Task<'_>> = Vec::new();
-    let mut initial: Vec<Task<'_>> = Vec::new();
-    for child in el.children() {
-        match child.value() {
-            Node::Text(text) => initial.push(Task::Text(text.text.to_string())),
-            Node::Element(_) => {
-                if let Some(child_el) = ElementRef::wrap(child) {
-                    initial.push(Task::Element(child_el, 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    for task in initial.into_iter().rev() {
-        stack.push(task);
-    }
+    push_children(&mut stack, el, 0);
     let mut visited = 0usize;
     while let Some(task) = stack.pop() {
         match task {
-            Task::Text(text) => {
+            Task::Children { next, depth } => {
+                let Some(node) = next else { continue };
+                if let Some(sibling) = node.next_sibling() {
+                    stack.push(Task::Children {
+                        next: Some(sibling),
+                        depth,
+                    });
+                }
+                match node.value() {
+                    Node::Text(_) => stack.push(Task::Text(node)),
+                    Node::Element(_) => {
+                        if let Some(child_el) = ElementRef::wrap(node) {
+                            stack.push(Task::Element(child_el, depth));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Task::Text(node) => {
                 visited += 1;
-                if visited > MAX_DOM_NODES || out.len() > MAX_STYLE_TEXT_BYTES {
+                if visited > MAX_DOM_NODES {
                     break;
                 }
-                out.push_str(&text);
+                if let Node::Text(text) = node.value() {
+                    let raw: &str = &text.text;
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let remaining = MAX_STYLE_TEXT_BYTES.saturating_sub(out.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    if raw.len() <= remaining {
+                        out.push_str(raw);
+                    } else {
+                        let mut end = remaining;
+                        while end > 0 && !raw.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        out.push_str(&raw[..end]);
+                        break;
+                    }
+                }
             }
             Task::Element(child_el, depth) => {
                 visited += 1;
@@ -2294,21 +2670,7 @@ fn collect_element_text(el: ElementRef) -> String {
                 if tag == "style" || is_drop_entire_tag(tag) {
                     continue;
                 }
-                let mut tasks: Vec<Task<'_>> = Vec::new();
-                for child in child_el.children() {
-                    match child.value() {
-                        Node::Text(text) => tasks.push(Task::Text(text.text.to_string())),
-                        Node::Element(_) => {
-                            if let Some(grand) = ElementRef::wrap(child) {
-                                tasks.push(Task::Element(grand, depth + 1));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                for task in tasks.into_iter().rev() {
-                    stack.push(task);
-                }
+                push_children(&mut stack, child_el, depth);
             }
         }
     }
@@ -4062,6 +4424,67 @@ mod tests {
     }
 
     #[test]
+    fn publish_second_rename_failure_restores_backup_and_cleans_temp() {
+        let root = TempDir::new("publish-rollback-ok");
+        let final_dir = root.path.join("final");
+        let temp_dir = root.path.join("temp");
+        let old_dir = root.path.join("old");
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::write(final_dir.join("index.html"), b"old").unwrap();
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("index.html"), b"new").unwrap();
+        let mut calls = 0;
+        let result = publish_preview_dir_with(&final_dir, &temp_dir, &old_dir, true, |from, to| {
+            calls += 1;
+            if calls == 2 {
+                Err(std::io::Error::other("injected second rename failure"))
+            } else {
+                fs::rename(from, to)
+            }
+        });
+        let err = result.expect_err("second rename failure must fail publish");
+        assert!(
+            err.to_string().contains("injected second rename failure"),
+            "{err}"
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(fs::read(final_dir.join("index.html")).unwrap(), b"old");
+        assert!(!old_dir.exists());
+        assert!(!temp_dir.exists());
+    }
+
+    #[test]
+    fn publish_second_rename_failure_with_failed_restore_preserves_old_dir() {
+        let root = TempDir::new("publish-rollback-fail");
+        let final_dir = root.path.join("final");
+        let temp_dir = root.path.join("temp");
+        let old_dir = root.path.join("old");
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::write(final_dir.join("index.html"), b"old").unwrap();
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("index.html"), b"new").unwrap();
+        let mut calls = 0;
+        let result = publish_preview_dir_with(&final_dir, &temp_dir, &old_dir, true, |from, to| {
+            calls += 1;
+            match calls {
+                2 => Err(std::io::Error::other("injected second rename failure")),
+                3 => Err(std::io::Error::other("injected restore failure")),
+                _ => fs::rename(from, to),
+            }
+        });
+        let err = result.expect_err("failed restore must still fail publish");
+        assert!(
+            err.to_string()
+                .contains("failed to restore previous preview"),
+            "{err}"
+        );
+        assert_eq!(calls, 3);
+        assert!(!final_dir.exists());
+        assert!(!temp_dir.exists());
+        assert_eq!(fs::read(old_dir.join("index.html")).unwrap(), b"old");
+    }
+
+    #[test]
     fn startup_cleanup_handles_tmp_old_retention_and_ignores_invalid_entries() {
         let dir = TempDir::new("cleanup");
         let content = content_with_html(Some("<p>keep</p>"), None, stored_message());
@@ -4625,6 +5048,51 @@ mod tests {
     }
 
     #[test]
+    fn single_oversized_style_text_node_is_capped_before_copying() {
+        let oversized = "x".repeat(MAX_STYLE_TEXT_BYTES + 128);
+        let html = format!(
+            "<!doctype html><html><head><style>{oversized}</style></head><body></body></html>"
+        );
+        let document = scraper::Html::parse_document(&html);
+        let style = find_element(document.root_element(), "style").expect("style element");
+        let text = collect_element_text(style);
+        assert_eq!(text.len(), MAX_STYLE_TEXT_BYTES);
+        assert!(text.bytes().all(|byte| byte == b'x'));
+
+        let multibyte = "中".repeat(MAX_STYLE_TEXT_BYTES / 3 + 10);
+        let html = format!(
+            "<!doctype html><html><head><style>{multibyte}</style></head><body></body></html>"
+        );
+        let document = scraper::Html::parse_document(&html);
+        let style = find_element(document.root_element(), "style").expect("style element");
+        let text = collect_element_text(style);
+        assert!(text.len() <= MAX_STYLE_TEXT_BYTES);
+        assert_eq!(text.len(), (MAX_STYLE_TEXT_BYTES / 3) * 3);
+        assert!(text.chars().all(|ch| ch == '中'));
+    }
+
+    #[test]
+    fn wide_node_tree_degrades_at_node_budget() {
+        let dir = TempDir::new("wide-dom");
+        let count = MAX_DOM_NODES + 100;
+        let mut html = String::with_capacity(16 + count * 14);
+        html.push_str("<html><body>");
+        for _ in 0..count {
+            html.push_str("<span>x</span>");
+        }
+        html.push_str("<p>tail-marker</p></body></html>");
+        let content = content_with_html(Some(&html), None, stored_message());
+        let preview = generate(&content, &dir.path, false, None);
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("node budget exceeded")));
+        let body = body_html(&preview);
+        assert!(!body.contains("tail-marker"));
+        assert!(body.matches("<span>").count() < count);
+    }
+
+    #[test]
     fn file_url_for_handles_unc_extended_and_local_paths() {
         assert_eq!(
             file_url_for(Path::new("/tmp/a b#c.txt")),
@@ -4645,49 +5113,108 @@ mod tests {
     }
 
     #[test]
-    fn cid_exact_match_wins_over_ascii_case_fallback() {
-        let dir = TempDir::new("cid-exact");
-        let mut message = stored_message();
-        message.attachments = vec![
-            attachment(
-                1,
-                "lower.png",
-                Some(PNG_BYTES.len() as u32),
-                true,
-                Some("cidX"),
-                None,
-            ),
-            attachment(
-                2,
-                "upper.gif",
-                Some(GIF_BYTES.len() as u32),
-                true,
-                Some("CIDX"),
-                None,
-            ),
-        ];
-        let html = r#"<p><img src="cid:cidX"><img src="cid:CIDX"><img src="cid:Cidx"></p>"#;
-        let content = content_with_html(Some(html), None, message);
+    fn cid_exact_match_wins_over_ascii_case_fallback_in_both_orders() {
         let png = base64::engine::general_purpose::STANDARD.encode(PNG_BYTES);
         let gif = base64::engine::general_purpose::STANDARD.encode(GIF_BYTES);
+        let html = r#"<p><img src="cid:cidX"><img src="cid:CIDX"><img src="cid:Cidx"></p>"#;
+        for (order, fallback_name) in [
+            (
+                [(1, "lower.png", "cidX"), (2, "upper.gif", "CIDX")],
+                "lower.png",
+            ),
+            (
+                [(2, "upper.gif", "CIDX"), (1, "lower.png", "cidX")],
+                "upper.gif",
+            ),
+        ] {
+            let dir = TempDir::new("cid-exact");
+            let mut message = stored_message();
+            message.attachments = order
+                .iter()
+                .map(|(id, name, cid)| {
+                    attachment(
+                        *id,
+                        name,
+                        Some(if *name == "lower.png" {
+                            PNG_BYTES.len() as u32
+                        } else {
+                            GIF_BYTES.len() as u32
+                        }),
+                        true,
+                        Some(cid),
+                        None,
+                    )
+                })
+                .collect();
+            let content = content_with_html(Some(html), None, message);
+            let fetched: RefCell<Vec<String>> = RefCell::new(Vec::new());
+            let fetch = |attachment: &StoredAttachment| -> Result<Vec<u8>> {
+                fetched.borrow_mut().push(attachment.file_reference.clone());
+                if attachment.file_reference == "ref-1" {
+                    Ok(PNG_BYTES.to_vec())
+                } else {
+                    Ok(GIF_BYTES.to_vec())
+                }
+            };
+            let preview = generate(&content, &dir.path, false, Some(&fetch));
+            let body = body_html(&preview);
+            assert!(body.contains(&format!("data:image/png;base64,{png}")));
+            assert!(body.contains(&format!("data:image/gif;base64,{gif}")));
+            let png_pos = body.find(&format!("data:image/png;base64,{png}")).unwrap();
+            let gif_pos = body.find(&format!("data:image/gif;base64,{gif}")).unwrap();
+            assert!(
+                png_pos < gif_pos,
+                "exact cid order must be preserved: {order:?}"
+            );
+            assert_eq!(body.matches("data:image/").count(), 3, "order={order:?}");
+            // 第三个仅大小写不同的 CID 走回退，命中附件顺序中的首个附件；
+            // 回退结果按实际匹配的 canonical CID 缓存，不会再次读取。
+            let expected_png = if fallback_name == "lower.png" { 2 } else { 1 };
+            assert_eq!(
+                body.matches("data:image/png;base64,").count(),
+                expected_png,
+                "order={order:?}"
+            );
+            assert_eq!(
+                body.matches("data:image/gif;base64,").count(),
+                3 - expected_png,
+                "order={order:?}"
+            );
+            assert_eq!(
+                *fetched.borrow(),
+                vec!["ref-1".to_string(), "ref-2".to_string()],
+                "order={order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cid_fallback_first_exact_later_reuses_canonical_cache() {
+        let dir = TempDir::new("cid-fallback-cache");
+        let mut message = stored_message();
+        message.attachments = vec![attachment(
+            1,
+            "lower.png",
+            Some(PNG_BYTES.len() as u32),
+            true,
+            Some("a"),
+            None,
+        )];
+        let html = r#"<p><img src="cid:A"><img src="cid:a"></p>"#;
+        let content = content_with_html(Some(html), None, message);
+        let fetched: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let fetch = |attachment: &StoredAttachment| -> Result<Vec<u8>> {
-            if attachment.file_reference == "ref-1" {
-                Ok(PNG_BYTES.to_vec())
-            } else {
-                Ok(GIF_BYTES.to_vec())
-            }
+            fetched.borrow_mut().push(attachment.file_reference.clone());
+            Ok(PNG_BYTES.to_vec())
         };
         let preview = generate(&content, &dir.path, false, Some(&fetch));
         let body = body_html(&preview);
-        assert!(body.contains(&format!("data:image/png;base64,{png}")));
-        assert!(body.contains(&format!("data:image/gif;base64,{gif}")));
-        let png_pos = body.find(&format!("data:image/png;base64,{png}")).unwrap();
-        let gif_pos = body.find(&format!("data:image/gif;base64,{gif}")).unwrap();
-        assert!(png_pos < gif_pos, "exact cid order must be preserved");
-        assert_eq!(body.matches("data:image/").count(), 3);
-        // 第三个仅大小写不同的 CID 走回退，命中首个附件（png）。
         assert_eq!(body.matches("data:image/png;base64,").count(), 2);
-        assert_eq!(body.matches("data:image/gif;base64,").count(), 1);
+        assert_eq!(*fetched.borrow(), vec!["ref-1".to_string()]);
+        assert!(preview
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("not found for cid")));
     }
 
     #[test]
@@ -4748,5 +5275,111 @@ mod tests {
         assert!(!index.contains("<b>S</b>"));
         assert!(!index.contains("<script>alert(1)</script>"));
         assert!(!index.contains("<iframe src=x>"));
+    }
+
+    #[cfg(windows)]
+    fn windows_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_preview_rejects_junction_chain_lock_reparse_and_nonzero_lock() {
+        let content = content_with_html(Some("<p>x</p>"), None, stored_message());
+        let account_hash = stable_hash("sender@example.com");
+        let server_hash = stable_hash("1:EXAMPLE");
+        let key = format!("101-{server_hash}");
+
+        // validate_account_dir_chain 不再 no-op：祖先目录为 junction 时直接拒绝。
+        {
+            let base = TempDir::new("win-chain-base");
+            let outside = TempDir::new("win-chain-outside");
+            let real_account = outside.path.join(&account_hash);
+            fs::create_dir_all(&real_account).unwrap();
+            windows_junction(&base.path.join("preview"), &outside.path);
+            let account_dir = base.path.join("preview").join(&account_hash);
+            let err = validate_account_dir_chain(&account_dir).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("symlink") || text.contains("reparse"),
+                "err={err}"
+            );
+        }
+
+        // preview 根目录为 junction：目录创建/校验 fail-closed，且不写入外部目录。
+        {
+            let dir = TempDir::new("win-junction-preview");
+            let outside = TempDir::new("win-junction-preview-outside");
+            windows_junction(&dir.path.join("preview"), &outside.path);
+            let err = generate_preview(&PreviewRequest {
+                content: &content,
+                data_dir: &dir.path,
+                account_email: "sender@example.com",
+                allow_remote: false,
+                fetch_attachment: None,
+                now: None,
+            })
+            .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("symlink") || text.contains("reparse"),
+                "err={err}"
+            );
+            assert!(fs::read_dir(&outside.path).unwrap().next().is_none());
+        }
+
+        // 锁路径为 junction：OPEN_REPARSE_POINT 句柄拒绝，不跟随到目标。
+        {
+            let dir = TempDir::new("win-junction-lock");
+            let outside = TempDir::new("win-junction-lock-outside");
+            let account_dir = dir.path.join("preview").join(&account_hash);
+            let locks_dir = account_dir.join(".locks");
+            fs::create_dir_all(&locks_dir).unwrap();
+            windows_junction(&locks_dir.join(format!("{key}.lock")), &outside.path);
+            let err = generate_preview(&PreviewRequest {
+                content: &content,
+                data_dir: &dir.path,
+                account_email: "sender@example.com",
+                allow_remote: false,
+                fetch_attachment: None,
+                now: None,
+            })
+            .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("symlink") || text.contains("reparse"),
+                "err={err}"
+            );
+            assert!(fs::read_dir(&outside.path).unwrap().next().is_none());
+            assert!(!account_dir.join(&key).exists());
+        }
+
+        // 非零长度锁文件：在收紧 ACL/加锁前拒绝，且不修改原内容。
+        {
+            let dir = TempDir::new("win-lock-nonzero");
+            let account_dir = dir.path.join("preview").join(&account_hash);
+            let locks_dir = account_dir.join(".locks");
+            fs::create_dir_all(&locks_dir).unwrap();
+            let lock_path = locks_dir.join(format!("{key}.lock"));
+            fs::write(&lock_path, b"x").unwrap();
+            let err = generate_preview(&PreviewRequest {
+                content: &content,
+                data_dir: &dir.path,
+                account_email: "sender@example.com",
+                allow_remote: false,
+                fetch_attachment: None,
+                now: None,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("zero bytes"), "err={err}");
+            assert_eq!(fs::read(&lock_path).unwrap(), b"x");
+            assert!(!account_dir.join(&key).exists());
+        }
     }
 }
