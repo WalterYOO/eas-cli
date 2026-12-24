@@ -828,7 +828,6 @@ pub fn publish_file_noreplace(source: &Path, destination: &Path) -> std::io::Res
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
         let source_wide = wide_null(source);
