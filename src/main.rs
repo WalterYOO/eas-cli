@@ -1909,6 +1909,9 @@ struct EmlSendOutputFields {
     from_corrected: bool,
     from_original: Option<String>,
     from_final: String,
+    /// S/MIME 不透明信封或无法可靠解析 multipart 时为 true（`attachments` 未知）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachments_unknown: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
 }
@@ -2143,10 +2146,14 @@ fn eml_send_request_with_transport(
     transport: &dyn RawMailTransport,
     json: bool,
 ) -> Result<String> {
+    let metadata = eml_import::inspect_raw_mime(&req.prepared.mime)?;
+    let attachments = metadata.attachments;
+    let attachments_unknown = metadata.attachments_unknown.then_some(true);
     let eml_fields = EmlSendOutputFields {
         from_corrected: req.prepared.from_corrected,
         from_original: req.prepared.from_original.clone(),
         from_final: req.prepared.from_final.clone(),
+        attachments_unknown,
         warning: Some(EML_SEND_SERVER_WARNING.to_string()),
     };
     let bcc_count = req.recipients.bcc.len();
@@ -2169,7 +2176,7 @@ fn eml_send_request_with_transport(
             cc: req.recipients.cc.clone(),
             bcc_count,
             subject: req.subject.to_string(),
-            attachments: Vec::new(),
+            attachments,
             mode: None,
             headers: Some(headers),
             mime_bytes: Some(req.prepared.mime.len()),
@@ -2186,7 +2193,7 @@ fn eml_send_request_with_transport(
         cc: req.recipients.cc.clone(),
         bcc_count,
         subject: req.subject.to_string(),
-        attachments: Vec::new(),
+        attachments,
         mode: None,
         headers: None,
         mime_bytes: None,
@@ -2441,6 +2448,24 @@ fn append_reply_human(out: &mut String, reply: &ReplyOutputFields, existing_warn
 
 fn format_send_output(output: &SendOutput) -> String {
     let mut out = String::new();
+    let eml_attachments_unknown = output
+        .eml
+        .as_ref()
+        .and_then(|eml| eml.attachments_unknown)
+        .unwrap_or(false);
+    let append_attachments = |out: &mut String| {
+        if eml_attachments_unknown {
+            out.push_str("Attachments: unknown\n");
+        } else if output.attachments.is_empty() {
+            out.push_str("Attachments: 0\n");
+        } else {
+            out.push_str(&format!(
+                "Attachments: {} ({})\n",
+                output.attachments.len(),
+                output.attachments.join(", ")
+            ));
+        }
+    };
     if output.dry_run {
         out.push_str("dry run: MIME built, not sent\n");
         if let Some(mode) = &output.mode {
@@ -2451,15 +2476,7 @@ fn format_send_output(output: &SendOutput) -> String {
                 out.push_str(&format!("{}: {}\n", header.name, header.value));
             }
         }
-        if output.attachments.is_empty() {
-            out.push_str("Attachments: 0\n");
-        } else {
-            out.push_str(&format!(
-                "Attachments: {} ({})\n",
-                output.attachments.len(),
-                output.attachments.join(", ")
-            ));
-        }
+        append_attachments(&mut out);
         out.push_str(&format!(
             "MIME size: {} bytes\n",
             output.mime_bytes.unwrap_or(0)
@@ -2467,6 +2484,9 @@ fn format_send_output(output: &SendOutput) -> String {
     } else {
         let total = output.to.len() + output.cc.len() + output.bcc_count;
         out.push_str(&format!("sent: 1 message (to {total} recipients)\n"));
+        if output.eml.is_some() {
+            append_attachments(&mut out);
+        }
     }
     if let Some(reply) = &output.reply {
         append_reply_human(&mut out, reply, None);
@@ -7328,6 +7348,132 @@ mod tests {
             .expect_err("mismatch rejected");
         assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
         assert!(rejected_transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn send_eml_output_enumerates_attachments_and_marks_opaque_smime_unknown() {
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let with_attachments = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: attachments\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+            "\r\n",
+            "--mix\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "secret attachment body\r\n",
+            "--mix\r\n",
+            "Content-Type: application/pdf; name=\"doc.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"doc.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "aGVsbG8=\r\n",
+            "--mix\r\n",
+            "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"notes.txt\"\r\n",
+            "\r\n",
+            "notes content\r\n",
+            "--mix--\r\n"
+        );
+        let prepared =
+            eml_import::prepare_raw_eml(with_attachments.as_bytes(), "alice@example.com", false)
+                .expect("prepare eml");
+        let recipients =
+            eml_import::parse_top_level_recipients(&prepared.mime).expect("recipients");
+        let subject = eml_import::top_level_subject(&prepared.mime).expect("subject");
+        let dry_run = EmlSendRequest {
+            account: &account,
+            prepared: &prepared,
+            recipients: &recipients,
+            subject: &subject,
+            dry_run: true,
+            no_save_sent: false,
+        };
+        let never = NeverTransport;
+        let human = eml_send_request_with_transport(&dry_run, &never, false)
+            .expect("attachments dry run human");
+        assert!(
+            human.contains("Attachments: 2 (doc.pdf, notes.txt)"),
+            "{human}"
+        );
+        assert!(!human.contains("secret attachment body"), "{human}");
+        let json = eml_send_request_with_transport(&dry_run, &never, true)
+            .expect("attachments dry run json");
+        assert!(!json.contains("secret attachment body"), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(
+            value["attachments"],
+            serde_json::json!(["doc.pdf", "notes.txt"])
+        );
+        assert!(value.get("attachments_unknown").is_none(), "{json}");
+
+        let send = EmlSendRequest {
+            dry_run: false,
+            ..EmlSendRequest {
+                account: &account,
+                prepared: &prepared,
+                recipients: &recipients,
+                subject: &subject,
+                dry_run: true,
+                no_save_sent: false,
+            }
+        };
+        let transport = MockRawEmlTransport::new();
+        let human =
+            eml_send_request_with_transport(&send, &transport, false).expect("formal human");
+        assert!(
+            human.contains("Attachments: 2 (doc.pdf, notes.txt)"),
+            "{human}"
+        );
+        let json = eml_send_request_with_transport(&send, &transport, true).expect("formal json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["sent"], true);
+        assert_eq!(
+            value["attachments"],
+            serde_json::json!(["doc.pdf", "notes.txt"])
+        );
+        assert!(value.get("attachments_unknown").is_none(), "{json}");
+        assert_eq!(transport.sent.borrow().len(), 2);
+
+        // S/MIME 不透明信封：附件无法枚举，明确 unknown 而不是伪造 0。
+        let opaque = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: opaque\r\n",
+            "Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "U1lOVEhFVElD\r\n"
+        );
+        let prepared = eml_import::prepare_raw_eml(opaque.as_bytes(), "alice@example.com", false)
+            .expect("prepare opaque");
+        let recipients =
+            eml_import::parse_top_level_recipients(&prepared.mime).expect("recipients");
+        let subject = eml_import::top_level_subject(&prepared.mime).expect("subject");
+        let dry_run = EmlSendRequest {
+            account: &account,
+            prepared: &prepared,
+            recipients: &recipients,
+            subject: &subject,
+            dry_run: true,
+            no_save_sent: false,
+        };
+        let human =
+            eml_send_request_with_transport(&dry_run, &never, false).expect("opaque dry run human");
+        assert!(human.contains("Attachments: unknown"), "{human}");
+        assert!(!human.contains("Attachments: 0"), "{human}");
+        let json =
+            eml_send_request_with_transport(&dry_run, &never, true).expect("opaque dry run json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["attachments"], serde_json::json!([]));
+        assert_eq!(value["attachments_unknown"], true);
     }
 
     #[test]

@@ -7,8 +7,11 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+use base64::Engine as _;
+
 use crate::address::parse_address_list;
 use crate::error::{Error, Result};
+use crate::html_text::html_to_text;
 use crate::mime::{validate_bare_address, MAX_HEADER_BLOCK_BYTES};
 
 /// 原始 EML 文件最大字节数（与 MIME Fetch 响应上限一致：64 MiB）。
@@ -273,6 +276,558 @@ pub fn top_level_to_cc_addresses(mime: &[u8]) -> Result<(Vec<String>, Vec<String
             .collect()
     };
     Ok((collect("to"), collect("cc")))
+}
+
+const MAX_MIME_DEPTH: usize = 32;
+
+/// 从原始 EML 可靠提取的元数据（用于 `send --eml` 输出与 `draft import` 本地投影）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RawMimeMetadata {
+    /// 顶层及嵌套 multipart 中识别出的附件名（按出现顺序）。
+    pub attachments: Vec<String>,
+    /// 遇到 S/MIME 不透明信封或无法可靠解析的 multipart 时为 true（附件列表未知）。
+    pub attachments_unknown: bool,
+    /// 可提取的正文纯文本（优先 text/plain；仅 text/html 时转为文本）。
+    pub body_text: Option<String>,
+    /// 提取出的正文是否为 HTML（仅当只有 HTML 正文时为 true）。
+    pub body_is_html: bool,
+    /// 识别到的 S/MIME 形态（`signed` / `encrypted`）。
+    pub smime: Option<String>,
+}
+
+struct RawPart<'a> {
+    headers: Vec<HeaderField>,
+    body: &'a str,
+}
+
+#[derive(Default)]
+struct ScanState {
+    attachments: Vec<String>,
+    unknown: bool,
+    text_plain: Option<String>,
+    text_html: Option<String>,
+    smime: Option<String>,
+}
+
+impl ScanState {
+    fn note_smime(&mut self, kind: &str) {
+        if self.smime.as_deref() != Some("encrypted") {
+            self.smime = Some(kind.to_string());
+        }
+    }
+}
+
+/// 解析最终 MIME 的附件枚举、正文可用文本与 S/MIME 形态（纯函数；容忍不完整/陌生结构）。
+pub fn inspect_raw_mime(mime: &[u8]) -> Result<RawMimeMetadata> {
+    let structure = parse_structure(mime)?;
+    let headers = collect_fields(&structure.lines);
+    let root = RawPart {
+        headers,
+        body: &structure.text[structure.sep + 4..],
+    };
+    let mut state = ScanState::default();
+    scan_part(&root, 0, &mut state);
+    let (body_text, body_is_html) =
+        if let Some(plain) = state.text_plain.filter(|text| !text.trim().is_empty()) {
+            (Some(plain), false)
+        } else if let Some(html) = state.text_html.filter(|text| !text.trim().is_empty()) {
+            let text = html_to_text(&html);
+            (
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(text)
+                },
+                true,
+            )
+        } else {
+            (None, false)
+        };
+    Ok(RawMimeMetadata {
+        attachments: state.attachments,
+        attachments_unknown: state.unknown,
+        body_text,
+        body_is_html,
+        smime: state.smime,
+    })
+}
+
+fn scan_part(part: &RawPart<'_>, depth: usize, state: &mut ScanState) {
+    if depth > MAX_MIME_DEPTH {
+        state.unknown = true;
+        return;
+    }
+    let content_type = header_value(&part.headers, "content-type");
+    let (media_type, ct_params) = parse_header_params(content_type.unwrap_or("text/plain"));
+    let media_type = if media_type.is_empty() {
+        "text/plain".to_string()
+    } else {
+        media_type.to_ascii_lowercase()
+    };
+
+    if media_type == "application/pkcs7-mime" || media_type == "application/x-pkcs7-mime" {
+        let smime_type = param_value(&ct_params, "smime-type")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if smime_type.contains("signed") {
+            state.note_smime("signed");
+        } else {
+            state.note_smime("encrypted");
+        }
+        state.unknown = true;
+        return;
+    }
+    if media_type == "multipart/encrypted" {
+        state.note_smime("encrypted");
+        state.unknown = true;
+        return;
+    }
+    if media_type == "multipart/signed" {
+        state.note_smime("signed");
+    }
+
+    if media_type.starts_with("multipart/") {
+        let Some(boundary) = param_value(&ct_params, "boundary") else {
+            state.unknown = true;
+            return;
+        };
+        let Some(children) = split_multipart(part.body, boundary) else {
+            state.unknown = true;
+            return;
+        };
+        for child_raw in children {
+            let child = parse_raw_part(child_raw);
+            if media_type == "multipart/signed" && is_pkcs7_signature_part(&child) {
+                continue;
+            }
+            scan_part(&child, depth + 1, state);
+        }
+        return;
+    }
+
+    let disposition_raw = header_value(&part.headers, "content-disposition");
+    let (disp_type, disp_params) = parse_header_params(disposition_raw.unwrap_or(""));
+    let disposition = (!disp_type.is_empty()).then(|| disp_type.to_ascii_lowercase());
+    let filename = param_value(&disp_params, "filename")
+        .or_else(|| param_value(&ct_params, "filename"))
+        .or_else(|| param_value(&ct_params, "name"))
+        .map(str::to_string);
+    let content_id = header_value(&part.headers, "content-id")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let is_body_type = matches!(media_type.as_str(), "text/plain" | "text/html");
+    let is_inline_without_name =
+        disposition.as_deref() == Some("inline") && (content_id.is_some() || !is_body_type);
+    let is_attachment = disposition.as_deref() == Some("attachment")
+        || filename.is_some()
+        || is_inline_without_name;
+    if is_attachment {
+        let name = filename.unwrap_or_else(|| match disposition.as_deref() {
+            Some("inline") => "(inline attachment)".to_string(),
+            _ => "(unnamed attachment)".to_string(),
+        });
+        if is_smime_attachment_name(&name) {
+            if name.to_ascii_lowercase().contains("p7m") {
+                state.note_smime("encrypted");
+            } else {
+                state.note_smime("signed");
+            }
+        }
+        state.attachments.push(name);
+        return;
+    }
+
+    let encoding = header_value(&part.headers, "content-transfer-encoding");
+    if media_type == "text/plain" && state.text_plain.is_none() {
+        let decoded = decode_transfer_body(part.body, encoding);
+        if !decoded.trim().is_empty() {
+            state.text_plain = Some(decoded);
+        }
+    } else if media_type == "text/html" && state.text_html.is_none() {
+        let decoded = decode_transfer_body(part.body, encoding);
+        if !decoded.trim().is_empty() {
+            state.text_html = Some(decoded);
+        }
+    }
+}
+
+fn parse_raw_part(raw: &str) -> RawPart<'_> {
+    if let Some(sep) = raw.find("\r\n\r\n") {
+        let header_block = &raw[..sep];
+        let lines: Vec<&str> = if header_block.is_empty() {
+            Vec::new()
+        } else {
+            header_block.split("\r\n").collect()
+        };
+        RawPart {
+            headers: collect_fields(&lines),
+            body: &raw[sep + 4..],
+        }
+    } else {
+        RawPart {
+            headers: Vec::new(),
+            body: raw,
+        }
+    }
+}
+
+fn header_value<'a>(headers: &'a [HeaderField], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.value.as_str())
+}
+
+fn is_pkcs7_signature_part(part: &RawPart<'_>) -> bool {
+    let media_type = parse_header_params(header_value(&part.headers, "content-type").unwrap_or(""))
+        .0
+        .to_ascii_lowercase();
+    matches!(
+        media_type.as_str(),
+        "application/pkcs7-signature" | "application/x-pkcs7-signature"
+    )
+}
+
+fn is_smime_attachment_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "smime.p7m"
+        || lower == "smime.p7s"
+        || lower.ends_with(".p7m")
+        || lower.ends_with(".p7s")
+}
+
+fn param_value<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn split_header_parts(value: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_quotes && ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            current.push(ch);
+            continue;
+        }
+        if ch == ';' && !in_quotes {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+fn unquote_param(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
+fn decode_param_value(raw: &str, extended: bool) -> String {
+    let unquoted = unquote_param(raw);
+    if extended {
+        decode_rfc2231(&unquoted)
+    } else {
+        decode_rfc2047(&unquoted)
+    }
+}
+
+/// 解析 `type/subtype; param=...; name*=...`（含引号/转义、RFC 2231 单段与续段、RFC 2047）。
+fn parse_header_params(value: &str) -> (String, Vec<(String, String)>) {
+    let parts = split_header_parts(value);
+    let head = parts
+        .first()
+        .map(|part| part.trim().to_string())
+        .unwrap_or_default();
+    struct Segment {
+        base: String,
+        index: Option<usize>,
+        extended: bool,
+        value: String,
+    }
+    let mut segments: Vec<Segment> = Vec::new();
+    for part in parts.iter().skip(1) {
+        let Some((raw_key, raw_value)) = part.split_once('=') else {
+            continue;
+        };
+        let raw_key = raw_key.trim().to_ascii_lowercase();
+        if raw_key.is_empty() {
+            continue;
+        }
+        let mut base = raw_key.clone();
+        let mut extended = false;
+        let mut index = None;
+        if let Some(stripped) = base.strip_suffix('*') {
+            extended = true;
+            base = stripped.to_string();
+        }
+        if let Some((prefix, suffix)) = base.rsplit_once('*') {
+            if !prefix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()) {
+                index = suffix.parse::<usize>().ok();
+                base = prefix.to_string();
+            }
+        }
+        segments.push(Segment {
+            base,
+            index,
+            extended,
+            value: raw_value.to_string(),
+        });
+    }
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut bases: Vec<String> = Vec::new();
+    for segment in &segments {
+        if !bases.contains(&segment.base) {
+            bases.push(segment.base.clone());
+        }
+    }
+    for base in bases {
+        let mut group: Vec<&Segment> = segments.iter().filter(|s| s.base == base).collect();
+        group.sort_by_key(|segment| segment.index.unwrap_or(0));
+        let any_extended = group.iter().any(|segment| segment.extended);
+        let any_continuation = group.len() > 1 || group.iter().any(|s| s.index.is_some());
+        if !any_continuation && !any_extended {
+            if let Some(segment) = group.first() {
+                params.push((base, decode_param_value(&segment.value, false)));
+            }
+            continue;
+        }
+        let mut decoded = String::new();
+        for (position, segment) in group.iter().enumerate() {
+            let raw = unquote_param(&segment.value);
+            if segment.extended {
+                if position == 0 {
+                    decoded.push_str(&decode_rfc2231(&raw));
+                } else {
+                    let bytes = percent_decode(&raw);
+                    decoded.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            } else {
+                decoded.push_str(&decode_rfc2047(&raw));
+            }
+        }
+        params.push((base, decoded));
+    }
+    (head, params)
+}
+
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                out.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
+    let charset = charset.unwrap_or("utf-8").trim();
+    if charset.eq_ignore_ascii_case("iso-8859-1") || charset.eq_ignore_ascii_case("latin1") {
+        bytes.iter().map(|byte| *byte as char).collect()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn decode_rfc2231(value: &str) -> String {
+    let (charset, encoded) = match value.find('\'') {
+        Some(first) => {
+            let rest = &value[first + 1..];
+            match rest.find('\'') {
+                Some(second) => (Some(&value[..first]), &rest[second + 1..]),
+                None => (None, value),
+            }
+        }
+        None => (None, value),
+    };
+    let bytes = percent_decode(encoded);
+    decode_charset(charset, &bytes)
+}
+
+fn decode_rfc2047(input: &str) -> String {
+    if !input.contains("=?") {
+        return input.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("=?") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let decoded = after.split_once('?').and_then(|(charset, after_charset)| {
+            after_charset
+                .split_once('?')
+                .and_then(|(encoding, after_encoding)| {
+                    let end = after_encoding.find("?=")?;
+                    let payload = &after_encoding[..end];
+                    let text = if encoding.eq_ignore_ascii_case("B") {
+                        let bytes = base64_decode_bytes(payload)?;
+                        decode_charset(Some(charset), &bytes)
+                    } else if encoding.eq_ignore_ascii_case("Q") {
+                        let bytes = qp_decode_bytes(&payload.replace('_', " "));
+                        decode_charset(Some(charset), &bytes)
+                    } else {
+                        return None;
+                    };
+                    Some((text, &after_encoding[end + 2..]))
+                })
+        });
+        if let Some((text, remaining)) = decoded {
+            out.push_str(&text);
+            rest = remaining;
+        } else {
+            out.push_str("=?");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn base64_decode_bytes(input: &str) -> Option<Vec<u8>> {
+    let cleaned: String = input.chars().filter(|ch| !ch.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .ok()
+}
+
+fn qp_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'=' {
+            if index + 2 < bytes.len() && bytes[index + 1] == b'\r' && bytes[index + 2] == b'\n' {
+                index += 3;
+                continue;
+            }
+            if index + 2 < bytes.len() {
+                if let (Some(high), Some(low)) =
+                    (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+                {
+                    out.push((high << 4) | low);
+                    index += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    out
+}
+
+fn decode_transfer_body(body: &str, encoding: Option<&str>) -> String {
+    match encoding.map(|value| value.trim().to_ascii_lowercase()) {
+        Some(encoding) if encoding == "base64" => base64_decode_bytes(body)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|| body.to_string()),
+        Some(encoding) if encoding == "quoted-printable" => {
+            String::from_utf8_lossy(&qp_decode_bytes(body)).into_owned()
+        }
+        _ => body.to_string(),
+    }
+}
+
+fn split_multipart<'a>(body: &'a str, boundary: &str) -> Option<Vec<&'a str>> {
+    if boundary.is_empty() {
+        return None;
+    }
+    let delimiter = format!("--{boundary}");
+    let mut parts = Vec::new();
+    let mut part_start: Option<usize> = None;
+    let mut pos = 0usize;
+    let mut saw_close = false;
+    while pos < body.len() {
+        let line_end = body[pos..]
+            .find("\r\n")
+            .map(|i| pos + i)
+            .unwrap_or(body.len());
+        let next_pos = if line_end < body.len() {
+            line_end + 2
+        } else {
+            body.len()
+        };
+        let line = &body[pos..line_end];
+        if let Some(rest) = line.strip_prefix(&delimiter) {
+            let is_close = rest
+                .strip_prefix("--")
+                .is_some_and(|tail| tail.trim().is_empty());
+            let is_open = rest.trim().is_empty();
+            if is_close || is_open {
+                if let Some(start) = part_start {
+                    let mut part = &body[start..pos];
+                    if let Some(stripped) = part.strip_suffix("\r\n") {
+                        part = stripped;
+                    }
+                    parts.push(part);
+                }
+                if is_close {
+                    saw_close = true;
+                    break;
+                }
+                part_start = Some(next_pos);
+                pos = next_pos;
+                continue;
+            }
+        }
+        if line_end >= body.len() {
+            break;
+        }
+        pos = next_pos;
+    }
+    saw_close.then_some(parts)
 }
 
 fn validate_account_email(account_email: &str) -> Result<()> {
@@ -933,5 +1488,127 @@ mod tests {
             assert!(err.to_string().contains("symlink"), "{err}");
             let _ = fs::remove_dir_all(target.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn inspect_raw_mime_enumerates_top_level_and_nested_attachments_and_extracts_body() {
+        let mime = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: nested\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"outer\"\r\n",
+            "\r\n",
+            "--outer\r\n",
+            "Content-Type: multipart/alternative; boundary=\"alt\"\r\n",
+            "\r\n",
+            "--alt\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n",
+            "\r\n",
+            "hello=20plain\r\n",
+            "--alt\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>hello html</p>\r\n",
+            "--alt--\r\n",
+            "--outer\r\n",
+            "Content-Type: application/pdf; name=\"report.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "aGVsbG8=\r\n",
+            "--outer\r\n",
+            "Content-Type: multipart/related; boundary=\"rel\"\r\n",
+            "\r\n",
+            "--rel\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+            "Content-ID: <logo>\r\n",
+            "\r\n",
+            "png\r\n",
+            "--rel\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename=\"=?UTF-8?B?5Lit5paHLnR4dA==?=\"\r\n",
+            "\r\n",
+            "data\r\n",
+            "--rel--\r\n",
+            "--outer\r\n",
+            "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+            "Content-Disposition: attachment; filename*=UTF-8''%E7%AC%94%E8%AE%B0.txt\r\n",
+            "\r\n",
+            "notes\r\n",
+            "--outer--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&mime).unwrap();
+        assert!(!metadata.attachments_unknown, "{metadata:?}");
+        assert_eq!(
+            metadata.attachments,
+            vec![
+                "report.pdf".to_string(),
+                "logo.png".to_string(),
+                "中文.txt".to_string(),
+                "笔记.txt".to_string(),
+            ]
+        );
+        assert_eq!(metadata.body_text.as_deref(), Some("hello plain"));
+        assert!(!metadata.body_is_html);
+        assert!(metadata.smime.is_none());
+    }
+
+    #[test]
+    fn inspect_raw_mime_extracts_html_base64_and_marks_opaque_smime_unknown() {
+        let html = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "PHA+SGVsbG8gPGI+d29ybGQ8L2I+PC9wPg==\r\n"
+        ));
+        let metadata = inspect_raw_mime(&html).unwrap();
+        assert!(metadata.body_is_html);
+        let text = metadata.body_text.expect("html text");
+        assert!(text.contains("Hello") && text.contains("world"), "{text}");
+        assert!(metadata.attachments.is_empty());
+        assert!(!metadata.attachments_unknown);
+
+        let encrypted = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "U1lOVEhFVElD\r\n"
+        ));
+        let metadata = inspect_raw_mime(&encrypted).unwrap();
+        assert_eq!(metadata.smime.as_deref(), Some("encrypted"));
+        assert!(metadata.attachments_unknown);
+        assert!(metadata.attachments.is_empty());
+        assert!(metadata.body_text.is_none());
+
+        let signed = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=\"sig\"\r\n",
+            "\r\n",
+            "--sig\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "signed body\r\n",
+            "--sig\r\n",
+            "Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n",
+            "\r\n",
+            "U1lOVEhFVElD\r\n",
+            "--sig--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&signed).unwrap();
+        assert_eq!(metadata.smime.as_deref(), Some("signed"));
+        assert!(!metadata.attachments_unknown);
+        assert!(
+            metadata.attachments.is_empty(),
+            "{:?}",
+            metadata.attachments
+        );
+        assert_eq!(metadata.body_text.as_deref(), Some("signed body"));
     }
 }

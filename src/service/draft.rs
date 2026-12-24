@@ -38,6 +38,9 @@ use crate::store::{
 pub const DRAFT_FOLDER_TYPE: u8 = 3;
 /// 草稿正文 Fetch 截断大小（DESIGN.md §4.3 草稿/HTML 读取）。
 const DRAFT_FETCH_TRUNCATION_SIZE: u32 = item_ops::DEFAULT_FETCH_TRUNCATION_SIZE;
+/// `draft import` 初始本地投影的 `body_state`：从原始 MIME 尽力提取的元数据，
+/// 不视为 `full`；`draft edit`/`draft send` 会拒绝直到 sync/读取刷新该行。
+const BODY_STATE_IMPORT_INCOMPLETE: &str = "import-incomplete";
 
 static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -109,6 +112,17 @@ pub struct PreparedDraftNew {
     in_reply_to: Option<String>,
     references: Vec<String>,
     mime: Vec<u8>,
+    /// `draft import` 的本地行投影（普通 `draft new` 为 `None`）。
+    import_projection: Option<ImportLocalProjection>,
+}
+
+/// 从原始 MIME 提取的导入本地投影（不完整，用于 `draft show`/警告/拒绝重建）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportLocalProjection {
+    body_text: Option<String>,
+    body_is_html: bool,
+    has_attachments: bool,
+    smime: Option<String>,
 }
 
 /// 已校验/读取本地替换附件后的编辑计划（尚不触碰网络与凭据）。
@@ -574,6 +588,30 @@ fn fallback_new_message(draft: &FallbackDraft<'_>) -> NewMessage {
     }
 }
 
+fn import_projection_message(
+    prepared: &PreparedDraftNew,
+    server_id: &str,
+    projection: &ImportLocalProjection,
+) -> NewMessage {
+    NewMessage {
+        server_id: server_id.to_string(),
+        subject: Some(prepared.subject.clone()),
+        from_addr: Some(prepared.from.clone()),
+        to_addrs: prepared.to.clone(),
+        cc_addrs: prepared.cc.clone(),
+        received_at: Some(store::now_utc_iso()),
+        read: true,
+        importance: 1,
+        message_class: Some("IPM.Note".to_string()),
+        body_text: projection.body_text.clone(),
+        body_state: BODY_STATE_IMPORT_INCOMPLETE.to_string(),
+        has_attachments: projection.has_attachments,
+        smime: projection.smime.clone(),
+        attachments: Vec::new(),
+        present: PresentFields::all(),
+    }
+}
+
 fn stored_or_request_attachment_infos(
     stored: Option<&StoredMessage>,
     fallback: &[MimeAttachment],
@@ -604,6 +642,19 @@ fn pending_attachment_warning(message: &StoredMessage) -> Option<String> {
     (message.has_attachments && message.attachments.is_empty()).then(|| {
         "draft attachment metadata is not available locally yet; run `eas-cli sync -f 草稿箱` before `draft send` or `draft edit`".to_string()
     })
+}
+
+fn ensure_import_projection_ready(message: &StoredMessage, operation: &str) -> Result<()> {
+    if message.body_state == BODY_STATE_IMPORT_INCOMPLETE {
+        return Err(Error::Config(format!(
+            "draft {} was imported from raw EML and its local body/metadata projection is incomplete; \
+             run `eas-cli sync -f 草稿箱` first to refresh local state, or send the original file with \
+             `eas-cli send --eml <FILE>` (`draft {operation}` rebuilds MIME and is not byte-preserving; \
+             it will not rebuild from the incomplete local projection)",
+            message.id
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_attachment_metadata_ready(message: &StoredMessage, operation: &str) -> Result<()> {
@@ -906,6 +957,7 @@ pub fn prepare_new(
         in_reply_to: params.in_reply_to.clone(),
         references: params.references.clone(),
         mime,
+        import_projection: None,
     })
 }
 
@@ -939,6 +991,15 @@ fn execute_new_inner(
         references: prepared.references.clone(),
     };
     let redact = |err: Error| redact_draft_error(err, &redaction_mail);
+    let import_projection = prepared.import_projection.as_ref();
+    let operation = if import_projection.is_some() {
+        "draft import"
+    } else {
+        "draft new"
+    };
+    let projection_html = import_projection
+        .map(|projection| projection.body_is_html)
+        .unwrap_or(prepared.html);
     let add = post_draft_add(
         store,
         transport,
@@ -953,7 +1014,7 @@ fn execute_new_inner(
         folder: prepared.folder.name.clone(),
         folder_server_id: prepared.folder.server_id.clone(),
         subject: prepared.subject.clone(),
-        body_is_html: prepared.html,
+        body_is_html: projection_html,
         attachments: attachment_infos_from_mime(&prepared.attachments),
         sync_key: Some(add.sync_key.clone()),
         warning: Some(warning),
@@ -963,7 +1024,7 @@ fn execute_new_inner(
         Ok(Some(_)) => {
             return Ok(partial_new(format!(
                 "draft {} was created on server, but the returned ServerId already exists locally; \
-                 refusing to overwrite the local draft. Do not retry `draft new` (it would create another draft). \
+                 refusing to overwrite the local draft. Do not retry `{operation}` (it would create another draft). \
                  Run `eas-cli sync -f 草稿箱` first to reconcile local state; if a local row is stale, purge it with \
                  `eas-cli draft delete {} --id --local` after confirming the remote draft.",
                 add.server_id, add.server_id
@@ -972,7 +1033,7 @@ fn execute_new_inner(
         Err(err) => {
             return Ok(partial_new(format!(
                 "draft {} was created on server, but checking local rows failed: {err}; the local row was not written. \
-                 Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to import the draft \
+                 Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to import the draft \
                  and its attachment metadata; if a stale local row needs cleanup, use `--local` recovery \
                  (`eas-cli draft delete {} --id --local`).",
                 add.server_id, add.server_id
@@ -980,24 +1041,32 @@ fn execute_new_inner(
         }
         Ok(None) => {}
     }
-    let new_message = fallback_new_message(&FallbackDraft {
-        server_id: &add.server_id,
-        from: &prepared.from,
-        to: &prepared.to,
-        cc: &prepared.cc,
-        subject: &prepared.subject,
-        body: &prepared.body,
-        html: prepared.html,
-        has_attachments: !prepared.attachments.is_empty(),
-    });
-    let body_html = prepared.html.then_some(prepared.body.as_str());
+    let new_message = if let Some(projection) = import_projection {
+        import_projection_message(prepared, &add.server_id, projection)
+    } else {
+        fallback_new_message(&FallbackDraft {
+            server_id: &add.server_id,
+            from: &prepared.from,
+            to: &prepared.to,
+            cc: &prepared.cc,
+            subject: &prepared.subject,
+            body: &prepared.body,
+            html: prepared.html,
+            has_attachments: !prepared.attachments.is_empty(),
+        })
+    };
+    let body_html = if import_projection.is_some() {
+        None
+    } else {
+        prepared.html.then_some(prepared.body.as_str())
+    };
     let references_header =
         (!prepared.references.is_empty()).then(|| prepared.references.join(" "));
     let fallback_id = match store.apply_draft_insert_with_headers(
         prepared.folder.id,
         &add.sync_key,
         &new_message,
-        prepared.html,
+        projection_html,
         body_html,
         prepared.in_reply_to.as_deref(),
         references_header.as_deref(),
@@ -1011,12 +1080,12 @@ fn execute_new_inner(
                 folder: prepared.folder.name.clone(),
                 folder_server_id: prepared.folder.server_id.clone(),
                 subject: prepared.subject.clone(),
-                body_is_html: prepared.html,
+                body_is_html: projection_html,
                 attachments: attachment_infos_from_mime(&prepared.attachments),
                 sync_key: Some(add.sync_key.clone()),
                 warning: Some(format!(
                     "draft {} was created on server, but saving it locally failed: {err}; the local row was not written. \
-                     Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to import the draft and its attachment metadata, then verify attachments before sending.",
+                     Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to import the draft and its attachment metadata, then verify attachments before sending.",
                     add.server_id
                 )),
             });
@@ -1045,7 +1114,7 @@ fn execute_new_inner(
         ) {
             Ok(()) => None,
             Err(detail) => Some(format!(
-                "draft {} was created on server (local insert id {}) but restoring its native body type (body_is_html={}) locally failed: {detail}; the local row may have a stale type marker. Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`).",
+                "draft {} was created on server (local insert id {}) but restoring its native body type (body_is_html={}) locally failed: {detail}; the local row may have a stale type marker. Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`).",
                 add.server_id, fallback_id, prepared.html, add.server_id
             )),
         }
@@ -1059,7 +1128,7 @@ fn execute_new_inner(
                 None,
                 Some(format!(
                     "draft {} was created on server and saved locally as id {}, but reading the new local row failed: {err}. \
-                     Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; \
+                     Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; \
                      if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`) after confirming the remote draft.",
                     add.server_id, fallback_id, add.server_id
                 )),
@@ -1085,7 +1154,7 @@ fn execute_new_inner(
         None => (
             Some(fallback_id),
             prepared.subject.clone(),
-            prepared.html,
+            projection_html,
             stored_or_request_attachment_infos(None, &prepared.attachments),
         ),
     };
@@ -1095,7 +1164,7 @@ fn execute_new_inner(
             Some(add.sync_key.clone()).filter(|key| !key.is_empty()),
             Some(format!(
                 "draft {} was created on server, but reading the local sync key failed: {err}; using the Add response SyncKey. \
-                 Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; \
+                 Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; \
                  if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`).",
                 add.server_id, add.server_id
             )),
@@ -1132,6 +1201,13 @@ pub fn prepare_import(
     let folder = resolve_drafts_folder(store, account_id)?;
     let subject = eml_import::top_level_subject(&prepared.mime)?;
     let (to, cc) = eml_import::top_level_to_cc_addresses(&prepared.mime)?;
+    let metadata = eml_import::inspect_raw_mime(&prepared.mime)?;
+    let projection = ImportLocalProjection {
+        body_text: metadata.body_text,
+        body_is_html: metadata.body_is_html,
+        has_attachments: !metadata.attachments.is_empty() || metadata.attachments_unknown,
+        smime: metadata.smime,
+    };
     let bytes = prepared.mime.len();
     let from_corrected = prepared.from_corrected;
     let from_original = prepared.from_original.clone();
@@ -1148,6 +1224,7 @@ pub fn prepare_import(
         in_reply_to: None,
         references: Vec::new(),
         mime: prepared.mime,
+        import_projection: Some(projection),
     };
     Ok(PreparedDraftImport {
         new,
@@ -1214,6 +1291,7 @@ pub fn prepare_edit(
     let identity = resolved.identity();
     let message = resolved.message;
     reject_smime_draft(&message, "edit")?;
+    ensure_import_projection_ready(&message, "edit")?;
     if matches!(params.attachments, DraftAttachmentEdit::Keep) {
         ensure_attachment_metadata_ready(&message, "edit")?;
     }
@@ -1345,6 +1423,7 @@ pub fn execute_edit(
             ))
         })?;
     reject_smime_draft(&refreshed, "edit")?;
+    ensure_import_projection_ready(&refreshed, "edit")?;
 
     // 仅在未提供新正文（或需要沿旧正文保留）时 Fetch 旧正文；显式替换正文时
     // 直接使用新正文与本地原生类型标记，避免旧正文截断阻塞覆盖。
@@ -1666,6 +1745,7 @@ pub fn prepare_send(
     let identity = resolved.identity();
     let message = resolved.message;
     reject_smime_draft(&message, "send")?;
+    ensure_import_projection_ready(&message, "send")?;
     ensure_attachment_metadata_ready(&message, "send")?;
     if message.to_addrs.is_empty() && message.cc_addrs.is_empty() && bcc.is_empty() {
         return Err(Error::InvalidInput(
@@ -1723,6 +1803,7 @@ pub fn execute_send(
             ))
         })?;
     reject_smime_draft(&message, "send")?;
+    ensure_import_projection_ready(&message, "send")?;
     ensure_attachment_metadata_ready(&message, "send")?;
     let content = load_draft_content(store, command_transport, plan.account_id, &message)?;
 
@@ -2948,6 +3029,51 @@ mod tests {
         assert_eq!(stored.from_addr.as_deref(), Some("alice@example.com"));
         assert_eq!(stored.to_addrs, vec!["bob@example.com".to_string()]);
         assert_eq!(stored.cc_addrs, vec!["carol@example.com".to_string()]);
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_ne!(stored.body_state, BODY_STATE_FULL);
+        assert_eq!(stored.body_text.as_deref(), Some("import body\r\n"));
+        assert!(!stored.body_is_html);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
+        assert!(!stored.has_attachments);
+        assert!(stored.attachments.is_empty());
+
+        // 未 sync 刷新的导入投影不允许 edit/send 按不完整内容重建。
+        let edit_params = plain_draft_params(Some("edited"), None);
+        let edit_err = prepare_edit(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            &edit_params,
+        )
+        .expect_err("imported incomplete projection must reject edit");
+        let edit_message = edit_err.to_string();
+        assert!(
+            edit_message.contains("imported from raw EML"),
+            "{edit_message}"
+        );
+        assert!(edit_message.contains("sync -f 草稿箱"), "{edit_message}");
+        assert!(edit_message.contains("send --eml"), "{edit_message}");
+
+        let send_err = prepare_send(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            Vec::new(),
+        )
+        .expect_err("imported incomplete projection must reject send");
+        let send_message = send_err.to_string();
+        assert!(
+            send_message.contains("imported from raw EML"),
+            "{send_message}"
+        );
+        assert!(
+            send_message.contains("not byte-preserving"),
+            "{send_message}"
+        );
     }
 
     #[test]
@@ -3028,7 +3154,261 @@ mod tests {
         assert!(!outcome.from_corrected);
         let warning = outcome.warning.expect("warning");
         assert!(warning.contains("already exists locally"), "{warning}");
+        assert!(warning.contains("Do not retry `draft import`"), "{warning}");
+        assert!(!warning.contains("draft new"), "{warning}");
         assert_eq!(transport.sync_requests().len(), 1);
+    }
+
+    #[test]
+    fn import_readback_failure_keeps_incomplete_projection_and_blocks_edit_send() {
+        let (_db, store, account_id, folder) = setup_drafts("import_readback_fail", Some("10"));
+        let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: readback\r\n\r\nimport plain body\r\n";
+        let prepared_eml =
+            eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = MockTransport::new(vec![
+            add_echo("2:imp", "10", 1),
+            MockReply::Err("readback network down".to_string()),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("partial readback is Ok");
+        assert_eq!(outcome.server_id, "2:imp");
+        let warning = outcome.warning.expect("readback warning");
+        assert!(warning.contains("sync -f 草稿箱"), "{warning}");
+        assert_eq!(transport.sync_requests().len(), 2);
+
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:imp")
+            .unwrap()
+            .expect("fallback import row");
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_eq!(stored.body_text.as_deref(), Some("import plain body\r\n"));
+        assert!(!stored.has_attachments);
+        assert!(stored.attachments.is_empty());
+
+        // edit/send 不得按空/不完整投影重建：拒绝并提示先 sync 或 send --eml。
+        let edit_params = plain_draft_params(Some("edited"), None);
+        let edit_err = prepare_edit(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            &edit_params,
+        )
+        .expect_err("edit must reject import projection");
+        assert!(edit_err.to_string().contains("send --eml"), "{edit_err}");
+        let send_err = prepare_send(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            Vec::new(),
+        )
+        .expect_err("send must reject import projection");
+        assert!(
+            send_err.to_string().contains("sync -f 草稿箱"),
+            "{send_err}"
+        );
+    }
+
+    #[test]
+    fn import_attachment_and_html_samples_populate_partial_projection() {
+        // 带附件样本：has_attachments 必须为 true（元数据不可用），提示 sync，禁止 edit/send。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("import_attach", Some("10"));
+            let raw = concat!(
+                "From: alice@example.com\r\n",
+                "To: bob@example.com\r\n",
+                "Subject: with attachment\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+                "\r\n",
+                "--mix\r\n",
+                "Content-Type: text/plain; charset=utf-8\r\n",
+                "\r\n",
+                "attachment body\r\n",
+                "--mix\r\n",
+                "Content-Type: application/pdf; name=\"doc.pdf\"\r\n",
+                "Content-Disposition: attachment; filename=\"doc.pdf\"\r\n",
+                "Content-Transfer-Encoding: base64\r\n",
+                "\r\n",
+                "aGVsbG8=\r\n",
+                "--mix--\r\n"
+            );
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+                    .expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:att", "10", 1),
+                MockReply::Ok(sync_readback_response("201", Vec::new())),
+            ]);
+            let outcome = execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let warning = outcome.warning.expect("pending attachment warning");
+            assert!(
+                warning.contains("attachment metadata is not available locally yet"),
+                "{warning}"
+            );
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:att")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert_eq!(stored.body_text.as_deref(), Some("attachment body"));
+            assert!(stored.has_attachments);
+            assert!(stored.attachments.is_empty());
+            let send_err = prepare_send(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                Vec::new(),
+            )
+            .expect_err("attachment import projection rejected");
+            assert!(
+                send_err.to_string().contains("imported from raw EML"),
+                "{send_err}"
+            );
+            let edit_err = prepare_edit(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                &DraftEditParams {
+                    to: None,
+                    cc: None,
+                    subject: None,
+                    body: None,
+                    html: None,
+                    attachments: DraftAttachmentEdit::Clear,
+                },
+            )
+            .expect_err("clear-attachment edit still rejects incomplete projection");
+            assert!(edit_err.to_string().contains("send --eml"), "{edit_err}");
+        }
+
+        // HTML 样本：正文提取为文本、body_is_html 标记但不伪造 full/HTML 缓存。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("import_html", Some("10"));
+            let raw = concat!(
+                "From: alice@example.com\r\n",
+                "To: bob@example.com\r\n",
+                "Subject: html\r\n",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "\r\n",
+                "<p>HTML only body</p>\r\n"
+            );
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+                    .expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:html", "10", 1),
+                MockReply::Ok(sync_readback_response("201", Vec::new())),
+            ]);
+            execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:html")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert!(stored.body_is_html);
+            assert_eq!(stored.html_state, BODY_STATE_MISSING);
+            assert_eq!(stored.body_html, None);
+            let body = stored.body_text.expect("html text");
+            assert!(body.contains("HTML only body"), "{body}");
+        }
+    }
+
+    #[test]
+    fn import_partial_db_warnings_reference_draft_import_operation() {
+        // (1) 本地插入失败。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("import_insert_fail", Some("10"));
+            store
+                .execute_batch_for_test(
+                    "CREATE TRIGGER fail_import_insert BEFORE INSERT ON message
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected import insert failure');
+                     END;",
+                )
+                .unwrap();
+            let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: s\r\n\r\nb\r\n";
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![add_echo("2:ins", "10", 1)]);
+            let outcome = execute_import(&store, &transport, &prepared, &default_options())
+                .expect("insert failure must be partial Ok");
+            assert_eq!(outcome.message_id, None);
+            let warning = outcome.warning.expect("warning");
+            assert!(warning.contains("saving it locally failed"), "{warning}");
+            assert!(warning.contains("Do not retry `draft import`"), "{warning}");
+            assert!(!warning.contains("draft new"), "{warning}");
+            assert_eq!(store.message_count(folder.id).unwrap(), 0);
+        }
+
+        // (2) 最终读取新行失败。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("import_read_row_fail", Some("10"));
+            let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: s\r\n\r\nb\r\n";
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:read", "10", 1),
+                MockReply::Ok(sync_readback_response("11", Vec::new())),
+            ]);
+            store.fail_get_message_by_server_id_after(1);
+            let outcome = execute_import(&store, &transport, &prepared, &default_options())
+                .expect("read failure must be partial Ok");
+            store.fail_get_message_by_server_id_after(u32::MAX);
+            let warning = outcome.warning.expect("warning");
+            assert!(
+                warning.contains("reading the new local row failed"),
+                "{warning}"
+            );
+            assert!(warning.contains("Do not retry `draft import`"), "{warning}");
+            assert!(!warning.contains("draft new"), "{warning}");
+            assert_eq!(store.message_count(folder.id).unwrap(), 1);
+        }
+
+        // (3) 最终读取 SyncKey 失败。
+        {
+            let (_db, store, account_id, _folder) =
+                setup_drafts("import_read_key_fail", Some("10"));
+            let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: s\r\n\r\nb\r\n";
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:key", "10", 1),
+                MockReply::Ok(sync_readback_response("11", Vec::new())),
+            ]);
+            store.fail_get_sync_key_after(2);
+            let outcome = execute_import(&store, &transport, &prepared, &default_options())
+                .expect("sync key failure must be partial Ok");
+            store.fail_get_sync_key_after(u32::MAX);
+            let warning = outcome.warning.expect("warning");
+            assert!(
+                warning.contains("reading the local sync key failed"),
+                "{warning}"
+            );
+            assert!(warning.contains("Do not retry `draft import`"), "{warning}");
+            assert!(!warning.contains("draft new"), "{warning}");
+        }
     }
 
     #[test]
