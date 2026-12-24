@@ -1027,14 +1027,15 @@ S/MIME（P8）
 - **`draft import <FILE> [--fix-from] [--json]`**：
   - 仅接受文件路径（不支持 `-` 标准输入）。校验/修正后把最终 MIME 原样走 P11 `Sync Add AirSyncBase:Body{Type=4, Data=<最终 MIME>}` 建服务器 Drafts 草稿，复用现有 `post_draft_add`/本地草稿行插入与部分失败 warning 语义；允许 Bcc、Date、Message-ID、S/MIME 签名/加密原始信封（服务器字节保真见 13a）。
   - `Sync Add` 非幂等：单次请求不重试；请求错误/超时返回对应错误并提示服务器结果可能未知、检查草稿箱，不自动补发。成功但本地缓存写入失败沿用 P11 warning + `server_id` 模式。
-  - human/JSON 成功输出包含本地 id、`server_id`、字节数、`from_corrected`、`from_original`（无则 null）、`from_final` 与警告；不输出正文与 Bcc 地址。输出需提示：`draft edit`/`draft send` 会按 P11 重建 MIME（非字节保真、丢 Bcc/Date/Message-ID、S/MIME 草稿被拒），检查原始存储字节用 `export`/`send --eml`。
+  - **导入草稿保护**：本地投影使用持久 sentinel `body_state=import-incomplete`；后续 Sync/read/reply/正文回填即使更新 body_text/body_html/attachments，也必须保留该 sentinel（不能因完整/部分读回而清除），以标识「导入的原始草稿」；`draft edit`/`draft send` 对 sentinel 始终拒绝（提示会重建 MIME、使用 `send --eml`/`export` 或其它客户端，sync 不会解除保护）；`draft delete`/`read`/`show`/`export` 保持可用。若本地投影缺失（如换机重新同步或已删除本地行）则按普通外部草稿处理，不在本保护范围。
+  - human/JSON 成功输出包含本地 id、`server_id`、字节数、`from_corrected`、`from_original`（无则 null）、`from_final` 与警告；不输出正文与 Bcc 地址。输出需提示：导入的原始草稿被本 CLI 的 `draft edit`/`draft send` 拒绝（会按 P11 重建 MIME、非字节保真），检查原始存储字节用 `export`，发送原文件用 `send --eml`，或使用其它客户端。
 - **`send --eml <FILE> [--fix-from] [--dry-run] [--no-save-sent]`**：
   - `--eml` 与 `--to/--cc/--bcc/--subject/--reply-to/--all/--no-quote/--body/--body-file/--html/--attach/--sign/--encrypt/--pfx/--pfx-pass-stdin` 全部冲突；`--subject`/`--body`/`--body-file` 的必填条件把 `--eml` 纳入豁免；`--fix-from` 仅 `--eml` 时允许（clap 约束）。
   - 收件人只从最终 MIME 顶层 `To`/`Cc`/`Bcc`（含所有重复/折叠头）解析；任一非法项或最终无合法收件人 → `InvalidInput` 1，不发送。不得修改/增删收件人头，不查 GAL、不做 S/MIME 重签/加密（原样透传，允许签名/加密 EML）。
   - 校验顺序：文件读取/结构/From/收件人全部在配置凭据、建 transport、联网、写本地库之前完成；`--dry-run` 零网络、零凭据、零 DB/缓存写入，只输出解析计划（含 From 校验/修正结果、收件人数量、Bcc 仅数量），不输出正文/Bcc 地址。
   - 正式发送：最终 MIME 经现有 `Transport::send_mail` 单次发出（非幂等，不重试；HTTP 200 即成功，不保证送达），`SaveInSentItems` 由 `--no-save-sent` 控制；网络错误/超时返回 4 并提示未自动重试、服务器可能已受理；HTTP 200 输出/文档提示 13a 实测服务器行为（Message-ID 改写、重复原 Message-ID 可能静默不送达、投递剥离 Bcc、DKIM 不保证有效、大邮件耗时长）。
   - 输出沿用 send 的 human/JSON 结构并仅在 `--eml` 时增加 `from_corrected`、`from_original`、`from_final`；不输出正文与 Bcc 地址（Bcc 只数量）。退出码沿用：输入/校验 1、clap 2、认证 3、网络 4、协议 5。
-- **不改动**：P11 既有 `draft new/edit/send/delete` 行为、P12 导出、现有 schema（不新增列）；合成测试样本/合成密钥/响应/日志不入库。
+- **不改动**：P11 既有 `draft new/edit/send/delete` 对普通草稿的行为（导入草稿的持久保护见上）、P12 导出、现有 schema（不新增列）；合成测试样本/合成密钥/响应/日志不入库。
 
 **13c 验收（主控；联网，合成 `.eml`，仅自发自收并清理）**：
 - 用唯一前缀与合成 `.eml`（普通/带附件，至少覆盖 From 匹配、不匹配、缺失/多个、S/MIME 签名或加密之一）验证两条命令的默认拒绝与 `--fix-from` 通过；拒绝时服务器/本地无任何副作用，修正后 raw Fetch 与「仅 From 变更」预期逐字节一致（非 From 字节、签名/加密实体保持）。
