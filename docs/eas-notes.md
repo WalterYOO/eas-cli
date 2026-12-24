@@ -208,3 +208,27 @@
 - **清理与最终校验**：所有测试草稿与测试邮件均逐封删除（草稿 `draft delete --id`、邮件 `delete --id --permanent`），每轮及收尾 sync Inbox/Drafts/Sent/Trash 后无测试前缀残留；四文件夹计数回到基线（Inbox 3343、Drafts 8、Sent 147、Trash 0）；草稿箱 8 封 server_id 与基线一致；原始 DB 未改动（mtime/大小不变）。临时 HOME/DB 副本、合成 root/leaf 密钥、样本与日志仅存本地 scratch 并在结束后清理/删除（合成密钥不入库/响应日志不提交）。
 - **当时决策（2026-12-24，spike 后）**：暂不实现 EML 导入（不立项 13b/13c；不提供 `draft import` / `send --eml`），保留 P12 只读导出。理由：草稿导入字节保真但 P11 edit/send 对纯文本/Bcc/S/MIME 不安全且大草稿超时；raw SendMail 虽透传 MIME 实体/签名/加密，但 Message-ID 改写、From/Sender 与 DKIM 风险、重复 Message-ID 疑似静默不送达、Bcc 独立性未验证、大文件耗时与 HTTP 200 无送达确认均未解决。
 - **决策更新（2026-12-24）**：用户需要导入 EML 验证实际发出信件的格式兼容性，故重启 P13，实现 13b/13c 的 `draft import` 与 `send --eml`。新增统一强制 From 校验：顶层 From 与当前登录账号不符（含缺失/多个/非法）默认明确拒绝，显式 `--fix-from` 接受建议修正时仅重写 From 并保留其余字节；已知服务器行为以 warning/文档提示，P11 对导入草稿的编辑/发送限制保持并在输出提示。详见 DESIGN.md §7.2 与 PLAN.md P13。
+
+## P13b/P13c EML 导入实现与验收（2026-12-24）
+
+**13b 离线实现**：新增 `src/eml_import.rs`（共享原始 EML 读取/校验、顶层 From 解析与 `--fix-from`、收件人提取、主题/Bcc 元数据、MIME 附件枚举、脱敏词生成），`cli.rs` 增加 `draft import <FILE> [--fix-from]` 与 `send --eml <FILE> [--fix-from] [--dry-run] [--no-save-sent]`，`service/draft.rs` 接入 `Sync Add Body.Type=4` 草稿创建与导入保护，`service/send.rs` 接入 raw `SendMail` 单次发送；`store/mod.rs`/`service/read.rs`/`service/reply.rs` 在同步/读信/回复回填中保留导入草稿持久 sentinel `body_state=import-incomplete`。经 7 轮 Codex 独立审查（blocker/should-fix/nit 均清零）后合并 `main`（merge commit `3774ef7`）；合并后离线验证：`cargo fmt --all -- --check` 通过、`cargo test --offline --locked` 989 passed、`cargo clippy --offline --locked --all-targets -- -D warnings` 无警告、`cargo build --offline --locked` 通过（仅既有 Cargo manifest `terminal_size` unused dependency 提示）。
+
+**13c 联网验收**（临时 HOME/DB 副本，配置复制、Keychains symlink；凭据仅经 `EAS_PASSWORD` 环境变量注入，不打印不落盘；只向当前账号自身发信；原 DB mtime/大小验收前后不变）：
+
+- **前缀 `EAS-P13B-LIVE-20261224-123821`**：
+  - `draft import` From 不一致/缺失：均 exit 1、stdout 空；stderr 明确给出不匹配/缺失、当前账号与 `--fix-from` 建议（`invalid input: top-level From ... does not match the current account ...; pass --fix-from ...`）。
+  - `draft import --fix-from`：成功，`from_corrected=true`、`from_original=<不匹配的合成地址>`、`from_final=<当前账号>`、689B；raw `export` 与「仅 From 改写」预期**逐字节相等**（689B）。
+  - 导入草稿持久保护：`draft edit` 与 `draft send` 均 exit 1，错误提示导入草稿不能使用 `draft edit`/`draft send`、改用 `send --eml`/`export`/其它客户端，且 `sync` 不会解除保护。
+  - From 匹配导入：成功，`from_corrected=false`，raw `export` 与输入**逐字节相等**（695B）。
+  - `send --eml --dry-run`（From 匹配）：`sent=false`、`dry_run=true`、`from_corrected=false`、附件 `["hello.txt"]`、`bcc_count=0`，无副作用。
+  - `send --eml` From 不一致：exit 1、stdout 空、stderr 含 `--fix-from` 建议；未调用 SendMail。
+  - `send --eml --fix-from` 自发自收：`sent=true`、`from_corrected=true`、`from_original`/`from_final` 正确、`bcc_count=1`、附件 `["hello.txt"]`；收件箱回读 raw MIME 1119B，`From: <当前账号>` 存在、原 `other-...` From 不存在、正文保留、附件 base64 保留、`Bcc` 头不存在；发送 stderr 空，输出不含正文/Bcc 地址。
+- **前缀 `EAS-P13B-EXTRA-20261224-124023`**：
+  - From 多个（2 个 From 头）：`draft import` 与 `send --eml --dry-run` 均 exit 1、stdout 空，stderr 报 `multiple top-level From headers (2)` 并给出检测值与 `--fix-from` 建议。
+  - 合成 `multipart/signed`（合成自签证书）From 不一致：`draft import --fix-from` 成功，raw `export` 与预期修正字节**逐字节相等**，`openssl smime -verify -inform SMIME -noverify` 验签成功（`signed body P13B`）。
+  - 初版签名样本的子部件缺少自己的 MIME 头（非规范样本）：draft 字节仍保真，但 raw SendMail 回读时服务器重组了签名实体外 preamble/换行并给无头正文补了换行，导致 `openssl smime -verify` 失败；该非规范样本不作为通过依据。
+- **前缀 `EAS-P13B-SIGNED-20261224-124110`**：
+  - 规范 `multipart/signed`（被签内容带 `Content-Type`/`Content-Transfer-Encoding` 头）From 不一致，`send --eml --fix-from` 自发自收：回读 `From` 为当前账号、无其它 From；服务器仅重排签名实体外的 preamble/换行（如去空行、LF），被签内容保持不变，`openssl smime -verify -inform SMIME -noverify` 验签成功（`signed body P13B with headers`）。
+- **Bcc/正文脱敏探针**：样本 `Bcc: HiddenBccName <own>` + 正文哨兵 `BODY_SECRET_P13B_MARKER`，`send --eml --dry-run` JSON 与 human 均 exit 0，输出不含 `HiddenBccName` 与正文哨兵；JSON `bcc_count=1`、headers 中 Bcc 为 `(1 recipients)`，human 为 `Bcc: (1 recipients)`。
+- **清理与基线**：每轮/收尾 `sync` 并删除所有测试草稿与收件邮件（草稿 `draft delete --id`、邮件 `delete --id --permanent`）；测试前缀残留为空；最终计数 Inbox 3343 / Draft 8 / Sent 147 / Trash 0（与基线一致），真实 DB mtime/大小未变。临时样本、合成密钥、脚本与结果仅存 `~/scratch/2026-12-24-p13b-live/`，验收记录后删除。
+- **仍限**：Bcc 独立性未验证（单账号无第二自有地址）；非 UTF-8 8bit MIME 不支持；不规范/无子部件头的签名 MIME 可能被服务器规范化而破坏验签（正常 S/MIME 客户端生成的规范 `multipart/signed` 验签通过）；服务器 Message-ID 改写、重复 Message-ID 静默丢弃、Bcc 投递剥离、DKIM 不保证有效、HTTP 200 无送达确认等 13a 已知行为仍按 warning/文档提示。

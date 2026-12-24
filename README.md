@@ -14,6 +14,7 @@
 - 发信：`send`（raw MIME，纯文本/HTML、附件、中文主题、`--dry-run`；`--reply-to <LOCAL_ID>` 按原邮件自动推导回复字段并写线程头）。
 - 回复：`reply <TARGET>` 直接回复并发送；`send --reply-to` / `draft new --reply-to` 按本地邮件 id 自动推导 `Re:` 主题、收件人、引用正文与 `In-Reply-To`/`References`。
 - 草稿：`draft new/edit/send/delete`（草稿箱创建、替换式编辑、发送、永久删除；固定操作草稿箱 Type=3，详见下方示例；回复草稿的线程头在 `draft edit`/`draft send` 中保留）。
+- EML 导入：`draft import <FILE> [--fix-from]` 把原始 `.eml` 作为草稿存入草稿箱（导入草稿只能用 `export`/`send --eml`/其它客户端，拒绝 `draft edit`/`draft send`）；`send --eml <FILE> [--fix-from] [--dry-run] [--no-save-sent]` 原样提交 raw MIME 发信；两条路径都强制校验顶层 From 与当前登录账号一致，不符/缺失/多个/非法默认拒绝，`--fix-from` 显式接受仅重写 From 并保留其余字节。
 - 状态变更：`mark`（已读/未读）、`move`、`delete`（默认移入已删除，`--permanent` 永久删除）。
 - S/MIME 收信：自动检测 `smime.p7m`（加密）/ `smime.p7s`（签名），`read` / `smime show` 解密/验签后展示正文与签名者摘要（macOS 登录钥匙串 / Windows `CurrentUser\My` 原生证书库，或 pfx + openssl）；不把解密明文写回数据库。
 - S/MIME 发信：`certs` 查询/缓存收件人证书（GAL ResolveRecipients），`send --sign` / `--encrypt` / `--sign --encrypt` 生成 CMS 签名/加密邮件；Windows 未配置 pfx 时签名/加密走原生 CryptoAPI；缺任一收件人有效证书时报错不发送。
@@ -149,6 +150,12 @@ eas-cli draft delete 1                             # 永久删除草稿（Delete
 # ServerId 会变化；Add 成功但删旧草稿失败时退出码仍为 0（old_draft_deleted=false + warning），不要重试 Add。
 # draft new/edit 不支持 --bcc（服务器不回传 Bcc）；--bcc 仅 draft send 本次发送生效且输出只显示数量。
 
+# EML 导入（原始 MIME 导入草稿 / 原样发信；顶层 From 必须与当前账号一致）
+eas-cli draft import /tmp/mail.eml --json
+eas-cli draft import /tmp/mail.eml --fix-from          # 显式接受建议：只重写顶层 From，其余字节不变
+eas-cli send --eml /tmp/mail.eml --dry-run --json      # 只校验/输出计划，不联网、不取凭据、不写库
+eas-cli send --eml /tmp/mail.eml --fix-from            # 原样 raw SendMail（单次不重试）
+
 # 状态变更（成功后才更新本地库；失败不改本地状态）
 eas-cli mark 1 --read
 eas-cli mark 1 --unread
@@ -225,6 +232,18 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - `--json` 仅输出本地缓存元数据：`id`, `folder_id`, `folder_server_id`, `server_id`, `subject`（缺失为 `null`）, `path`, `bytes`, `body_type`, `truncated`。stdout/stderr/错误不含原始 MIME 内容或服务器响应片段。
 - 需要联网与凭据；协议错误（如服务器回退 `Body.Type=1`、截断、长度不符）退出 5；输入/文件/DB 错误退出 1，用法错误退出 2。
 
+## EML 导入
+
+`eas-cli draft import <FILE> [--fix-from] [--json]`
+`eas-cli send --eml <FILE> [--fix-from] [--dry-run] [--no-save-sent] [--json]`
+
+- 两条命令都先校验顶层 `From`：必须是恰好一个合法地址（允许显示名，裸地址与当前配置账号大小写不敏感一致）；不符、缺失、多个或非法默认 `InvalidInput` 退出 1，stdout 为空，stderr 给出当前账号、检测到的 From 与 `--fix-from` 建议；此时不取凭据、不联网、不建草稿、不写本地库。
+- `--fix-from` 表示显式接受建议修正：仅把所有顶层 `From` 字段重写为单行 `From: <当前账号>`（已匹配时字节不变，`from_corrected=false`）；其它头（Date/Message-ID/Bcc/Sender/DKIM-Signature 等）、正文、附件、内层 MIME 与 S/MIME CMS 实体逐字节保留。绝不静默修正或交互式提示。
+- `draft import`：原始 MIME 经 `Sync Add Body.Type=4` 建草稿箱草稿（非幂等、单次不重试）；成功输出 `id`/`server_id`/`bytes`/`from_corrected`/`from_original`/`from_final`/`warning`，不输出正文与 Bcc 地址。导入草稿在本地带持久 sentinel `body_state=import-incomplete`，`sync`/读信/回复不会清除；`draft edit` 与 `draft send` 始终拒绝（会重建 MIME、非字节保真），请用 `send --eml`、`export` 或其它邮件客户端；`draft delete`/`read`/`show`/`export` 可用。
+- `send --eml`：`--eml` 与 `--to/--cc/--bcc/--subject/--reply-to/--all/--no-quote/--body/--body-file/--html/--attach/--sign/--encrypt/--pfx/--pfx-pass-stdin` 冲突；收件人只从最终 MIME 顶层 To/Cc/Bcc 解析（任一非法或为空退出 1），不修改收件人头、不重签/加密。`--dry-run` 零网络、零凭据、零 DB/缓存写入；正式发送经 raw `SendMail` 单次不重试，网络错误退出 4 并提示可能已被服务器受理。输出沿用 send 结构并增加 `from_corrected`/`from_original`/`from_final`；不输出正文与 Bcc 地址（Bcc 只给数量）。
+- 输入限制：仅普通文件、非空、≤64 MiB、UTF-8/ASCII、CRLF-only、含 `\r\n\r\n`、头块 ≤256 KiB；不支持标准输入。
+- 已知服务器行为（输出 warning）：raw SendMail 始终改写 Message-ID、缺失 Date 时补当前时间、重复原 Message-ID 可能静默不送达、投递时剥离 Bcc 头、原 DKIM 头保留但不可假定仍有效、大邮件耗时较长、HTTP 200 不保证送达；draft import 存储字节保真但不保存本地可安全重建的 MIME 语义。
+
 ## 本地数据
 
 - 数据目录：macOS/Unix `~/Library/Application Support/eas-cli`（`dirs::data_dir()/eas-cli`）；Windows `%LOCALAPPDATA%\eas-cli`（`dirs::data_local_dir()`，不用 Roaming）。
@@ -254,6 +273,7 @@ eas-cli send --to bob@example.com --subject "hi" --body "x" --sign --pfx /path/i
 - 草稿：`draft edit` 是替换式编辑（`Sync Change` 对草稿内容不生效），成功后 ServerId 改变，旧草稿被永久删除；多客户端并发编辑同一草稿为 last-write-wins。`draft new/edit` 不支持 `--bcc`（服务器 Sync 不回传 Bcc）；`--bcc` 仅 `draft send` 本次发送生效。外部 S/MIME 草稿不支持 `draft edit`/`draft send`（`draft delete` 可删）。服务器不回传草稿原生正文类型，HTML/纯文本由本地 `body_is_html` 记录或按 ItemOperations Fetch Type 1/2 内容差异判断；草稿正文被 Sync 截断时，`draft send/edit` 会按需 Fetch 全文；草稿附件始终按当前 `FileReference` Fetch（不信任本地缓存），取不到则拒绝操作。远端已成功但本地清理失败时按 warning 用 `draft delete <server_id> --id --local` 清理本地陈旧行（不联网）。
 - 数据库 schema v1→v2 自动迁移（新增 `body_html` / `html_state` 列，旧数据保留）；v2→v3 自动迁移（新增 `body_is_html` 列，旧数据保留）。回复功能 v3→v4 自动迁移（新增 `internet_message_id`/`in_reply_to`/`references_header`/`reply_to_addr` 四个可空列，旧数据保留）。
 - `export` 导出服务器存储的原始 MIME（加密信保持原始信封、不解密；签名信不重新验签），不缓存原始 MIME；默认路径不覆盖已有文件，`-o` 才原子替换。`export` 需要联网，离线不可用。
+- EML 导入：`draft import` 的草稿被本 CLI `draft edit`/`draft send` 拒绝（导入草稿保护）；需检查原始存储用 `export`，发送原文件用 `send --eml`。Bcc 独立性仍未验证（单账号无第二自有地址）；非 UTF-8/8bit 历史 MIME 拒绝；不规范（子部件无 MIME 头）的签名 MIME 经服务器可能被规范化而破坏验签，规范 S/MIME 签名实体经 raw SendMail 验签通过。
 
 ## 开发与测试
 
