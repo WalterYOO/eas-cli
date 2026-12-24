@@ -5043,7 +5043,9 @@ mod tests {
         let dir = TempDir::new("inner-cid-empty-mime");
         let mut inner = InnerMime {
             html: Some(
-                "<p><img src=\"cid:empty\" alt=\"empty\"><img src=\"cid:blank\" alt=\"blank\"></p>"
+                "<p><img src=\"cid:empty\" alt=\"empty\"><img src=\"cid:blank\" alt=\"blank\">\
+                 <img src=\"cid:spaces\" alt=\"spaces\">\
+                 <img src=\"cid:semicolon\" alt=\"semicolon\"></p>"
                     .to_string(),
             ),
             ..InnerMime::default()
@@ -5063,20 +5065,38 @@ mod tests {
                 size: PNG_BYTES.len(),
                 data: PNG_BYTES.to_vec(),
             },
+            InnerPart {
+                content_id: Some("spaces".to_string()),
+                filename: Some("spaces.png".to_string()),
+                mime: "   ".to_string(),
+                size: PNG_BYTES.len(),
+                data: PNG_BYTES.to_vec(),
+            },
+            InnerPart {
+                content_id: Some("semicolon".to_string()),
+                filename: Some("semicolon.png".to_string()),
+                mime: "; charset=utf-8".to_string(),
+                size: PNG_BYTES.len(),
+                data: PNG_BYTES.to_vec(),
+            },
         ];
         let content = inner_content(inner);
         let preview = generate(&content, &dir.path, false, None);
         let body = body_html(&preview);
         assert!(!body.contains("data:image/"), "body={body}");
-        assert!(body.contains("[内嵌图片: empty.png]"));
-        assert!(body.contains("[内嵌图片: blank.png]"));
+        for filename in ["empty.png", "blank.png", "spaces.png", "semicolon.png"] {
+            assert!(
+                body.contains(&format!("[内嵌图片: {filename}]")),
+                "missing placeholder for {filename}: body={body}"
+            );
+        }
         assert_eq!(
             preview
                 .warnings
                 .iter()
                 .filter(|warning| warning.contains("empty MIME type"))
                 .count(),
-            2,
+            4,
             "warnings={:?}",
             preview.warnings
         );

@@ -31,6 +31,12 @@ pub const BODY_STATE_MISSING: &str = "missing";
 pub const BODY_STATE_PARTIAL: &str = "partial";
 pub const BODY_STATE_FULL: &str = "full";
 
+/// 统一的“非空白 HTML”判定：与 `body_text` / `choose_body` 的 trim 判空语义一致。
+/// 仅含空白的 HTML（例如 `"   "`）视为没有可用正文。
+pub(crate) fn is_non_whitespace_html(html: &str) -> bool {
+    !html.trim().is_empty()
+}
+
 /// 当前 UTC 时间，ISO-8601 秒精度（`2026-12-22T08:00:00Z`）。
 pub fn now_utc_iso() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
@@ -636,7 +642,7 @@ impl Store {
             "UPDATE message SET body_is_html = ?1 WHERE id = ?2",
             params![if body_is_html { 1 } else { 0 }, message_id],
         )?;
-        if let Some(html) = body_html {
+        if let Some(html) = body_html.filter(|html| is_non_whitespace_html(html)) {
             tx.execute(
                 "UPDATE message SET body_html = ?1, html_state = ?2 WHERE id = ?3",
                 params![html, BODY_STATE_FULL, message_id],
@@ -760,14 +766,14 @@ impl Store {
     }
 
     /// 更新 HTML 正文与 `html_state`（不降级：已有 `full` 不会被 partial/missing 覆盖；
-    /// 空 HTML 不覆盖已有内容）。返回是否找到并更新该消息；仅匹配完整身份。
+    /// 空/仅空白 HTML 不覆盖已有内容）。返回是否找到并更新该消息；仅匹配完整身份。
     pub fn update_message_html(
         &self,
         expected: &MessageIdentity,
         body_html: &str,
         html_state: &str,
     ) -> Result<bool> {
-        if body_html.is_empty() {
+        if !is_non_whitespace_html(body_html) {
             return Ok(false);
         }
         let tx = self.conn.unchecked_transaction()?;
@@ -817,7 +823,7 @@ impl Store {
     ///
     /// 合并语义与 [`Store::update_message_html`] / [`Store::update_message_body_with_state`]
     /// 一致：`html_state='full'` 不降级；已有非空 `body_text` 时遵循 `full` 不降级。
-    /// 空 HTML 不更新任何列，返回 `false`；仅匹配完整身份。
+    /// 空/仅空白 HTML 不更新任何列，返回 `false`；仅匹配完整身份。
     pub fn update_message_html_and_body(
         &self,
         expected: &MessageIdentity,
@@ -826,7 +832,7 @@ impl Store {
         body_text: &str,
         body_state: &str,
     ) -> Result<bool> {
-        if body_html.is_empty() {
+        if !is_non_whitespace_html(body_html) {
             return Ok(false);
         }
         let tx = self.conn.unchecked_transaction()?;
@@ -2106,7 +2112,7 @@ fn normalize_received_at(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// 合并 HTML 状态：与 [`merge_body`] 语义一致——空 HTML 不覆盖；已有 full 永不降级；
+/// 合并 HTML 状态：与 [`merge_body`] 语义一致——空/仅空白 HTML 不覆盖；已有 full 永不降级；
 /// `missing` 不覆盖已有 `partial`。
 fn merge_html(
     old_html: Option<&str>,
@@ -2114,7 +2120,7 @@ fn merge_html(
     new_html: &str,
     new_state: &str,
 ) -> (Option<String>, String) {
-    if new_html.is_empty() {
+    if !is_non_whitespace_html(new_html) {
         return (old_html.map(str::to_string), old_state.to_string());
     }
     if old_state == BODY_STATE_FULL && new_state != BODY_STATE_FULL {
@@ -3927,6 +3933,92 @@ PRAGMA user_version = 2;
         assert_eq!(stored.html_state, BODY_STATE_MISSING);
         drop(store);
         drop(db);
+    }
+
+    #[test]
+    fn whitespace_html_is_not_cached_or_marked_full() {
+        let (_db, store, _aid, folder_id) = setup();
+        let id = store
+            .upsert_message(folder_id, &sample_message("ws-html-1"))
+            .unwrap();
+        let identity = identity_for(&store, id);
+        // 仅空白 HTML 即使状态为 full 也不落库。
+        assert!(!store
+            .update_message_html(&identity, "   \n\t", BODY_STATE_FULL)
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html, None);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
+
+        // 已有 partial 时，仅空白 HTML 不覆盖旧内容。
+        assert!(store
+            .update_message_html(&identity, "<p>partial kept</p>", BODY_STATE_PARTIAL)
+            .unwrap());
+        assert!(!store
+            .update_message_html(&identity, " \t\n", BODY_STATE_FULL)
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>partial kept</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_PARTIAL);
+
+        // update_message_html_and_body 同样在仅空白 HTML 时不更新任何列。
+        let id2 = store
+            .upsert_message(
+                folder_id,
+                &NewMessage {
+                    server_id: "ws-html-2".to_string(),
+                    body_text: Some("old body".to_string()),
+                    body_state: BODY_STATE_PARTIAL.to_string(),
+                    ..sample_message("ws-html-2")
+                },
+            )
+            .unwrap();
+        let identity2 = identity_for(&store, id2);
+        assert!(!store
+            .update_message_html_and_body(
+                &identity2,
+                "   ",
+                BODY_STATE_FULL,
+                "new body",
+                BODY_STATE_FULL,
+            )
+            .unwrap());
+        let stored = store.get_message(id2).unwrap().unwrap();
+        assert_eq!(stored.body_html, None);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
+        assert_eq!(stored.body_text.as_deref(), Some("old body"));
+        assert_eq!(stored.body_state, BODY_STATE_PARTIAL);
+
+        // merge_html 自身也拒绝仅空白新值，绝不把状态改为 full。
+        assert_eq!(
+            merge_html(None, BODY_STATE_MISSING, "   \n", BODY_STATE_FULL),
+            (None, BODY_STATE_MISSING.to_string())
+        );
+        assert_eq!(
+            merge_html(
+                Some("<p>keep</p>"),
+                BODY_STATE_FULL,
+                "\t ",
+                BODY_STATE_PARTIAL
+            ),
+            (Some("<p>keep</p>".to_string()), BODY_STATE_FULL.to_string())
+        );
+
+        // 草稿落库路径也不把仅空白 HTML 标成 full。
+        let draft_id = store
+            .apply_draft_insert_with_headers(
+                folder_id,
+                "sync-ws-html",
+                &sample_message("ws-html-draft"),
+                true,
+                Some("   "),
+                None,
+                None,
+            )
+            .unwrap();
+        let draft = store.get_message(draft_id).unwrap().unwrap();
+        assert_eq!(draft.body_html, None);
+        assert_eq!(draft.html_state, BODY_STATE_MISSING);
     }
 
     #[test]

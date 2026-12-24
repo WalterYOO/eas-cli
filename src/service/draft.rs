@@ -29,8 +29,8 @@ use crate::service::send as send_service;
 use crate::service::sync::{self as sync_service, SyncOptions};
 use crate::smime::{CommandRunner, SignMode};
 use crate::store::{
-    self, MessageIdentity, NewMessage, Store, StoredAttachment, StoredFolder, StoredMessage,
-    BODY_STATE_FULL, BODY_STATE_MISSING,
+    self, is_non_whitespace_html, MessageIdentity, NewMessage, Store, StoredAttachment,
+    StoredFolder, StoredMessage, BODY_STATE_FULL, BODY_STATE_MISSING,
 };
 
 /// 草稿箱 Folder Type。
@@ -722,7 +722,11 @@ fn load_draft_content(
 
     if message.body_is_html {
         if message.html_state == BODY_STATE_FULL {
-            if let Some(html) = message.body_html.as_deref().filter(|html| !html.is_empty()) {
+            if let Some(html) = message
+                .body_html
+                .as_deref()
+                .filter(|html| is_non_whitespace_html(html))
+            {
                 return Ok(DraftContent {
                     body: html.to_string(),
                     is_html: true,
@@ -735,8 +739,8 @@ fn load_draft_content(
             &message.server_id,
             item_ops::BODY_TYPE_HTML,
         )?;
-        if html.is_empty() {
-            // Data 节点存在但为空：不能把草稿当 HTML 并返回空正文。若 Type=1 有内容，
+        if !is_non_whitespace_html(&html) {
+            // Data 节点存在但为空/仅空白：不能把草稿当 HTML 并返回空正文。若 Type=1 有内容，
             // 回退为纯文本；两者都空则是无法安全判定/编辑的空正文，明确报错。
             let text = fetch_draft_body(
                 transport,

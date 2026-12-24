@@ -49,7 +49,8 @@ use crate::service::sync as sync_service;
 use crate::service::watch as watch_service;
 use crate::smime::{SignMode, SmimeKind, SmimeResult, SmimeStatus, SystemRunner};
 use crate::store::{
-    FolderStats, MessageIdentity, SearchResult, SeqMessage, Store, StoredAttachment, StoredMessage,
+    is_non_whitespace_html, FolderStats, MessageIdentity, SearchResult, SeqMessage, Store,
+    StoredAttachment, StoredMessage,
 };
 use crate::terminal::read_secret_interactive;
 #[cfg(test)]
@@ -2779,7 +2780,7 @@ fn fetch_for_read_mode(
     let html_cached = message
         .body_html
         .as_deref()
-        .is_some_and(|html| !html.is_empty());
+        .is_some_and(is_non_whitespace_html);
     let encrypted = read_service::is_smime_encrypted(message);
 
     if html {
@@ -3527,7 +3528,10 @@ fn format_html_message_detail(
         push_body_text(&mut out, result.body_text.as_deref());
         return out;
     }
-    let html = message.body_html.as_deref().filter(|html| !html.is_empty());
+    let html = message
+        .body_html
+        .as_deref()
+        .filter(|html| is_non_whitespace_html(html));
     if html.is_some() {
         push_body_text(&mut out, html);
     } else if let Some(result) = smime {
@@ -5924,6 +5928,24 @@ mod tests {
             Err(Error::Auth("no password stored".to_string()))
         })
         .expect_err("missing local body should surface auth error");
+        assert!(matches!(err, Error::Auth(_)), "got {err:?}");
+
+        // 仅空白 HTML（即使 html_state=full）不算可用本地内容：Auth 错误仍返回。
+        let mut whitespace_sample = sample_stored_message(3);
+        whitespace_sample.body_state = "missing".to_string();
+        whitespace_sample.body_text = None;
+        let whitespace = persist_stored_message(&store, whitespace_sample);
+        store
+            .execute_batch_for_test(&format!(
+                "UPDATE message SET body_html = '   ', html_state = 'full' WHERE id = {};",
+                whitespace.id
+            ))
+            .unwrap();
+        let mut whitespace = store.get_message(whitespace.id).unwrap().unwrap();
+        let err = fetch_for_read(&store, &account, &mut whitespace, false, &|_email| {
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect_err("whitespace html must not count as local content");
         assert!(matches!(err, Error::Auth(_)), "got {err:?}");
 
         // 非 Auth 错误即使本地有正文也不降级。

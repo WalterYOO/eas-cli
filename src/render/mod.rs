@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::html_doc::{self, DocAst, DocImage, DocLink};
 use crate::smime::{InnerMime, SmimeResult};
-use crate::store::{StoredAttachment, StoredMessage};
+use crate::store::{is_non_whitespace_html, StoredAttachment, StoredMessage};
 
 /// 附件来源：邮件自身 DB 附件或 S/MIME 内层 MIME part。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -366,7 +366,11 @@ fn choose_body(
 ) -> ReadBody {
     if authoritative_inner {
         if let Some(inner) = smime.and_then(|result| result.inner.as_ref()) {
-            if let Some(html) = inner.html.as_deref().filter(|html| !html.trim().is_empty()) {
+            if let Some(html) = inner
+                .html
+                .as_deref()
+                .filter(|html| is_non_whitespace_html(html))
+            {
                 return ReadBody::Html(html.to_string());
             }
             if let Some(text) = inner.text.as_deref().filter(|text| !text.trim().is_empty()) {
@@ -384,7 +388,7 @@ fn choose_body(
     if let Some(html) = message
         .body_html
         .as_deref()
-        .filter(|html| !html.trim().is_empty())
+        .filter(|html| is_non_whitespace_html(html))
     {
         return ReadBody::Html(html.to_string());
     }

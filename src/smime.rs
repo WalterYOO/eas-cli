@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::SmimeConfig;
 use crate::error::{Error, Result};
-use crate::store::{StoredAttachment, StoredMessage};
+use crate::store::{is_non_whitespace_html, StoredAttachment, StoredMessage};
 
 /// openssl 命令超时。
 pub const OPENSSL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -3089,7 +3089,7 @@ fn append_inner_warnings(inner: &mut InnerMime, warnings: impl IntoIterator<Item
 fn merge_inner_body(out: &mut InnerMime, temp: &mut InnerMime) {
     if out.html.is_none() {
         if let Some(html) = temp.html.take() {
-            if !html.is_empty() {
+            if is_non_whitespace_html(&html) {
                 out.html = Some(html);
             }
         }

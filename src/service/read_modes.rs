@@ -2,7 +2,7 @@
 //! （DESIGN.md §6.1.1 / §6.1.6）。
 //!
 //! 策略摘要：
-//! - 非 S/MIME 与顶层 detached 签名：以 HTML 为目标载体，`body_html` 缺失/为空或
+//! - 非 S/MIME 与顶层 detached 签名：以 HTML 为目标载体，`body_html` 缺失/仅空白或
 //!   `html_state != full`（或 `--fetch`）就 Fetch 外层 Type=2；错误降级 warning，
 //!   本地无可用内容时认证错误继续向上返回。
 //! - 顶层加密 / top-level opaque signedData / 内层 signed：按 CMS 结构判定为权威内层，
@@ -14,7 +14,9 @@ use crate::render::{self, ReadContent, ReadContentInput};
 use crate::service::read::{self, FetchOutcome};
 use crate::service::smime::{self as smime_service, SmimeBytes, SmimeLoadMode, SmimeOutcome};
 use crate::smime::{self, SmimeKind, SmimeResult};
-use crate::store::{MessageIdentity, Store, StoredMessage, BODY_STATE_PARTIAL};
+use crate::store::{
+    is_non_whitespace_html, MessageIdentity, Store, StoredMessage, BODY_STATE_PARTIAL,
+};
 
 /// P15 读信流程依赖的服务端口；生产实现连真实 Transport/凭据/后端，测试可离线注入。
 pub trait P15Services {
@@ -61,7 +63,7 @@ fn local_content_available(message: &StoredMessage, kind: Option<SmimeKind>) -> 
     let body_html = message
         .body_html
         .as_deref()
-        .is_some_and(|html| !html.is_empty());
+        .is_some_and(is_non_whitespace_html);
     let local_smime = kind.is_some() && smime_service::has_local_smime_attachment(message);
     body_text || body_html || local_smime
 }
@@ -115,7 +117,7 @@ fn outer_truncated(message: &StoredMessage, fetch_truncated: bool) -> bool {
     let html_available = message
         .body_html
         .as_deref()
-        .is_some_and(|html| !html.is_empty());
+        .is_some_and(is_non_whitespace_html);
     if html_available {
         message.html_state == BODY_STATE_PARTIAL
     } else {
@@ -1039,6 +1041,103 @@ mod tests {
         let content = load_p15_content(&store, &identity, false, &mock).unwrap();
         assert!(mock.fetch_calls.borrow().is_empty());
         assert_eq!(content.body_html(), Some("<p>cached HTML</p>"));
+    }
+
+    #[test]
+    fn plain_full_whitespace_html_triggers_fetch() {
+        let (_db, store, folder_id) = setup("plain-ws-fetch");
+        let (message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:ws-fetch",
+            Some("local plain"),
+            "full",
+            None,
+            None,
+            vec![],
+        );
+        store
+            .execute_batch_for_test(&format!(
+                "UPDATE message SET body_html = '   ', html_state = 'full' WHERE id = {};",
+                message.id
+            ))
+            .unwrap();
+        let mock = MockP15::new();
+        *mock.fetch.borrow_mut() = Box::new(|_, _, message, force| {
+            assert!(!force);
+            message.body_html = Some("<p>fetched fresh html</p>".to_string());
+            message.html_state = "full".to_string();
+            Ok(FetchOutcome {
+                fetched: true,
+                truncated: false,
+                warning: None,
+            })
+        });
+        let content = load_p15_content(&store, &identity, false, &mock).unwrap();
+        assert_eq!(mock.fetch_calls.borrow().as_slice(), &[false]);
+        assert_eq!(content.body_html(), Some("<p>fetched fresh html</p>"));
+        assert!(
+            content.warnings.is_empty(),
+            "warnings={:?}",
+            content.warnings
+        );
+    }
+
+    #[test]
+    fn plain_whitespace_only_html_auth_failure_returns_auth_error() {
+        for (case, html_state) in [("partial", "partial"), ("full", "full")] {
+            let (_db, store, folder_id) = setup(&format!("plain-ws-auth-{case}"));
+            let (message, identity) = create_message(
+                &store,
+                folder_id,
+                &format!("1:ws-auth-{case}"),
+                None,
+                "missing",
+                None,
+                None,
+                vec![],
+            );
+            store
+                .execute_batch_for_test(&format!(
+                    "UPDATE message SET body_html = '   ', html_state = '{html_state}' WHERE id = {};",
+                    message.id
+                ))
+                .unwrap();
+            let mock = MockP15::new();
+            *mock.fetch.borrow_mut() =
+                Box::new(|_, _, _, _| Err(Error::Auth("no credentials".to_string())));
+            let err = load_p15_content(&store, &identity, false, &mock).unwrap_err();
+            assert!(matches!(err, Error::Auth(_)), "case={case} err={err:?}");
+            assert_eq!(
+                mock.fetch_calls.borrow().as_slice(),
+                &[false],
+                "case={case}"
+            );
+        }
+    }
+
+    #[test]
+    fn outer_truncated_ignores_whitespace_html() {
+        let (_db, store, folder_id) = setup("plain-ws-trunc");
+        let (message, _identity) = create_message(
+            &store,
+            folder_id,
+            "1:ws-trunc",
+            Some("local plain"),
+            "partial",
+            None,
+            None,
+            vec![],
+        );
+        store
+            .execute_batch_for_test(&format!(
+                "UPDATE message SET body_html = '   ', html_state = 'full' WHERE id = {};",
+                message.id
+            ))
+            .unwrap();
+        let current = store.get_message(message.id).unwrap().unwrap();
+        assert!(outer_truncated(&current, false));
+        assert!(outer_truncated(&current, true));
     }
 
     #[test]
