@@ -111,7 +111,7 @@ pub struct PreparedDraftNew {
     mime: Vec<u8>,
     /// `draft import` 的本地行投影（普通 `draft new` 为 `None`）。
     import_projection: Option<ImportLocalProjection>,
-    /// 仅用于错误脱敏的顶层 Bcc 地址（`draft import`；普通 `draft new` 为空）。
+    /// 仅用于错误脱敏的顶层 Bcc 原始值/显示名/地址/非法项（`draft import`；普通 `draft new` 为空）。
     redaction_bcc: Vec<String>,
 }
 
@@ -122,6 +122,8 @@ struct ImportLocalProjection {
     body_is_html: bool,
     has_attachments: bool,
     smime: Option<String>,
+    /// 最终 MIME 的全部正文候选（原始 plain/HTML 与可读文本），仅用于错误脱敏。
+    redaction_bodies: Vec<String>,
 }
 
 /// 已校验/读取本地替换附件后的编辑计划（尚不触碰网络与凭据）。
@@ -728,8 +730,8 @@ fn attachment_infos_from_mime(attachments: &[MimeAttachment]) -> Vec<DraftAttach
         .collect()
 }
 
-fn redact_draft_error(err: Error, mail: &OutgoingMail) -> Error {
-    send_service::redact_sensitive_mail_error(err, mail)
+fn redact_draft_error(err: Error, mail: &OutgoingMail, additional_bodies: &[String]) -> Error {
+    send_service::redact_sensitive_mail_error_with_bodies(err, mail, additional_bodies)
 }
 
 // ---------------------------------------------------------------------------
@@ -996,7 +998,10 @@ fn execute_new_inner(
         in_reply_to: prepared.in_reply_to.clone(),
         references: prepared.references.clone(),
     };
-    let redact = |err: Error| redact_draft_error(err, &redaction_mail);
+    let redaction_bodies = import_projection
+        .map(|projection| projection.redaction_bodies.as_slice())
+        .unwrap_or(&[]);
+    let redact = |err: Error| redact_draft_error(err, &redaction_mail, redaction_bodies);
     let operation = if import_projection.is_some() {
         "draft import"
     } else {
@@ -1206,13 +1211,14 @@ pub fn prepare_import(
     let folder = resolve_drafts_folder(store, account_id)?;
     let subject = eml_import::top_level_subject(&prepared.mime)?;
     let (to, cc) = eml_import::top_level_to_cc_addresses(&prepared.mime)?;
-    let redaction_bcc = eml_import::top_level_bcc_addresses(&prepared.mime)?;
+    let redaction_bcc = eml_import::top_level_bcc_redaction_terms(&prepared.mime)?;
     let metadata = eml_import::inspect_raw_mime(&prepared.mime)?;
     let projection = ImportLocalProjection {
         body_text: metadata.body_text,
         body_is_html: metadata.body_is_html,
         has_attachments: !metadata.attachments.is_empty() || metadata.attachments_unknown,
         smime: metadata.smime,
+        redaction_bodies: metadata.body_candidates,
     };
     let bytes = prepared.mime.len();
     let from_corrected = prepared.from_corrected;
@@ -1297,8 +1303,8 @@ pub fn prepare_edit(
     let resolved = resolve_draft_target(store, account_id, &folder, target, by_id)?;
     let identity = resolved.identity();
     let message = resolved.message;
-    reject_smime_draft(&message, "edit")?;
     ensure_import_projection_ready(&message, "edit")?;
+    reject_smime_draft(&message, "edit")?;
     if matches!(params.attachments, DraftAttachmentEdit::Keep) {
         ensure_attachment_metadata_ready(&message, "edit")?;
     }
@@ -1429,8 +1435,8 @@ pub fn execute_edit(
                 prepared.identity.message_id
             ))
         })?;
-    reject_smime_draft(&refreshed, "edit")?;
     ensure_import_projection_ready(&refreshed, "edit")?;
+    reject_smime_draft(&refreshed, "edit")?;
 
     // 仅在未提供新正文（或需要沿旧正文保留）时 Fetch 旧正文；显式替换正文时
     // 直接使用新正文与本地原生类型标记，避免旧正文截断阻塞覆盖。
@@ -1751,8 +1757,8 @@ pub fn prepare_send(
     let resolved = resolve_draft_target(store, account_id, &folder, target, by_id)?;
     let identity = resolved.identity();
     let message = resolved.message;
-    reject_smime_draft(&message, "send")?;
     ensure_import_projection_ready(&message, "send")?;
+    reject_smime_draft(&message, "send")?;
     ensure_attachment_metadata_ready(&message, "send")?;
     if message.to_addrs.is_empty() && message.cc_addrs.is_empty() && bcc.is_empty() {
         return Err(Error::InvalidInput(
@@ -1809,8 +1815,8 @@ pub fn execute_send(
                 plan.identity.message_id
             ))
         })?;
-    reject_smime_draft(&message, "send")?;
     ensure_import_projection_ready(&message, "send")?;
+    reject_smime_draft(&message, "send")?;
     ensure_attachment_metadata_ready(&message, "send")?;
     let content = load_draft_content(store, command_transport, plan.account_id, &message)?;
 
@@ -3806,6 +3812,193 @@ mod tests {
             !warning.contains("hidden-import-bcc@example.com"),
             "{warning}"
         );
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
+    fn import_smime_draft_reports_import_protection_before_smime_rejection() {
+        let (_db, store, account_id, folder) = setup_drafts("import_smime_order", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: signed import\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=\"sig\"\r\n",
+            "\r\n",
+            "--sig\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "signed body\r\n",
+            "--sig\r\n",
+            "Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n",
+            "\r\n",
+            "c2lnbmF0dXJl\r\n",
+            "--sig--\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:smime", "10", 1),
+            MockReply::Ok(sync_readback_response("11", Vec::new())),
+        ]);
+        execute_import(&store, &transport, &prepared, &default_options()).expect("execute import");
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:smime")
+            .unwrap()
+            .expect("import row");
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_eq!(stored.smime.as_deref(), Some("signed"));
+
+        let assert_import_error = |message: &str| {
+            assert!(message.contains("imported from raw EML"), "{message}");
+            assert!(message.contains("draft edit"), "{message}");
+            assert!(message.contains("draft send"), "{message}");
+            assert!(message.contains("send --eml"), "{message}");
+            assert!(message.contains("export"), "{message}");
+            assert!(
+                message.contains("`sync` will not clear this protection"),
+                "{message}"
+            );
+            assert!(!message.contains("S/MIME signed or encrypted"), "{message}");
+        };
+
+        let edit_err = prepare_edit(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            &plain_draft_params(Some("edited"), None),
+        )
+        .expect_err("prepare edit must reject imported S/MIME draft as import");
+        assert_import_error(&edit_err.to_string());
+
+        let identity = MessageIdentity::new(account_id, &stored);
+        let prepared_edit = PreparedDraftEdit {
+            account_id,
+            folder: folder.clone(),
+            identity: identity.clone(),
+            from: "alice@example.com".to_string(),
+            to: None,
+            cc: None,
+            subject: Some("edited".to_string()),
+            body: Some("edited body".to_string()),
+            html: Some(false),
+            attachments: PreparedEditAttachments::Clear,
+        };
+        let edit_transport = MockTransport::new(vec![]);
+        let edit_exec_err =
+            execute_edit(&store, &edit_transport, &prepared_edit, &default_options())
+                .expect_err("execute edit must reject imported S/MIME draft as import");
+        assert_import_error(&edit_exec_err.to_string());
+
+        let send_err = prepare_send(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            Vec::new(),
+        )
+        .expect_err("prepare send must reject imported S/MIME draft as import");
+        assert_import_error(&send_err.to_string());
+
+        let plan = DraftSendPlan {
+            account_id,
+            folder: folder.clone(),
+            identity,
+            message: stored.clone(),
+            from: "alice@example.com".to_string(),
+            bcc: Vec::new(),
+        };
+        let send_transport = MockTransport::new(vec![]);
+        let send_exec_err = execute_send(
+            &store,
+            &send_transport,
+            &send_transport,
+            &SystemRunner,
+            &plan,
+            SignMode::Plain,
+            &SmimeConfig::default(),
+            None,
+            Utc::now(),
+            true,
+            &default_options(),
+        )
+        .expect_err("execute send must reject imported S/MIME draft as import");
+        assert_import_error(&send_exec_err.to_string());
+        assert!(send_transport.item_ops_requests().is_empty());
+        assert!(send_transport.sent_mail().is_empty());
+    }
+
+    #[test]
+    fn import_readback_error_redacts_unselected_html_body_candidate() {
+        let (_db, store, account_id, _folder) = setup_drafts("import_redact_html", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: alternate\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"alt\"\r\n",
+            "\r\n",
+            "--alt\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "visible plain body\r\n",
+            "--alt\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>HTML-ONLY-SECRET-42</p>\r\n",
+            "--alt--\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:alt", "10", 1),
+            MockReply::Err(
+                "readback echoed body HTML-ONLY-SECRET-42 and raw <p>HTML-ONLY-SECRET-42</p>"
+                    .to_string(),
+            ),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(!warning.contains("HTML-ONLY-SECRET-42"), "{warning}");
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
+    fn import_readback_error_redacts_bcc_display_name_and_invalid_item() {
+        let (_db, store, account_id, _folder) = setup_drafts("import_redact_bcc_terms", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: Secret Display <hidden-bcc@example.com>, broken-bcc-item\r\n",
+            "Subject: bcc terms\r\n",
+            "\r\n",
+            "body\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:bcc", "10", 1),
+            MockReply::Err(
+                "readback display Secret Display; address hidden-bcc@example.com; invalid broken-bcc-item"
+                    .to_string(),
+            ),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(!warning.contains("Secret Display"), "{warning}");
+        assert!(!warning.contains("hidden-bcc@example.com"), "{warning}");
+        assert!(!warning.contains("broken-bcc-item"), "{warning}");
         assert!(warning.contains("[redacted]"), "{warning}");
     }
 

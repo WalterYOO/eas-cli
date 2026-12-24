@@ -285,9 +285,49 @@ pub fn top_level_to_cc_addresses(mime: &[u8]) -> Result<(Vec<String>, Vec<String
     ))
 }
 
-/// 宽松解析顶层 Bcc（仅用于 `draft import` 错误脱敏；非法项忽略，不落本地行）。
-pub fn top_level_bcc_addresses(mime: &[u8]) -> Result<Vec<String>> {
-    top_level_loose_addresses(mime, "bcc")
+/// 提取顶层 Bcc 的全部错误脱敏源：原始展开头值、显示名、合法裸地址与非法项。
+/// 不用于结构化收件人解析（`parse_top_level_recipients` 规则不变），也不落本地行。
+pub fn top_level_bcc_redaction_terms(mime: &[u8]) -> Result<Vec<String>> {
+    let structure = parse_structure(mime)?;
+    let fields = collect_fields(&structure.lines);
+    let mut out = Vec::new();
+    for field in fields.iter().filter(|field| field.name == "bcc") {
+        let raw_value = field.value.trim();
+        if !raw_value.is_empty() {
+            out.push(raw_value.to_string());
+        }
+        for raw_item in crate::address::split_address_items(&field.value) {
+            let item = raw_item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if let Some(open) = item.find('<') {
+                let display = item[..open].trim();
+                if !display.is_empty() {
+                    out.push(display.to_string());
+                    let unquoted = unquote_param(display);
+                    if unquoted != display {
+                        out.push(unquoted.clone());
+                    }
+                    let decoded = decode_rfc2047(&unquoted);
+                    if decoded != unquoted {
+                        out.push(decoded);
+                    }
+                }
+            }
+        }
+        let parsed = parse_address_list(&field.value);
+        out.extend(parsed.addresses);
+        out.extend(parsed.invalid);
+    }
+    let mut deduped = Vec::new();
+    for term in out {
+        let trimmed = term.trim();
+        if !trimmed.is_empty() && !deduped.iter().any(|existing: &String| existing == trimmed) {
+            deduped.push(trimmed.to_string());
+        }
+    }
+    Ok(deduped)
 }
 
 const MAX_MIME_DEPTH: usize = 32;
@@ -303,6 +343,8 @@ pub struct RawMimeMetadata {
     pub body_text: Option<String>,
     /// 提取出的正文是否为 HTML（仅当只有 HTML 正文时为 true）。
     pub body_is_html: bool,
+    /// 所有正文候选（原始 text/plain、原始 HTML、可读文本），用于错误脱敏。
+    pub body_candidates: Vec<String>,
     /// 识别到的 S/MIME 形态（`signed` / `encrypted`）。
     pub smime: Option<String>,
 }
@@ -342,27 +384,45 @@ pub fn inspect_raw_mime(mime: &[u8]) -> Result<RawMimeMetadata> {
     };
     let mut state = ScanState::default();
     scan_part(&root, 0, &mut state);
-    let (body_text, body_is_html) =
-        if let Some(plain) = state.text_plain.filter(|text| !text.trim().is_empty()) {
-            (Some(plain), false)
-        } else if let Some(html) = state.text_html.filter(|text| !text.trim().is_empty()) {
-            let text = html_to_text(&html);
-            (
-                if text.trim().is_empty() {
-                    None
-                } else {
-                    Some(text)
-                },
-                true,
-            )
-        } else {
-            (None, false)
-        };
+    let text_plain = state.text_plain.filter(|text| !text.trim().is_empty());
+    let text_html = state.text_html.filter(|text| !text.trim().is_empty());
+    let mut body_candidates = Vec::new();
+    if let Some(plain) = text_plain.as_ref() {
+        body_candidates.push(plain.clone());
+    }
+    if let Some(html) = text_html.as_ref() {
+        body_candidates.push(html.clone());
+        let readable = html_to_text(html);
+        if !readable.trim().is_empty() && !body_candidates.contains(&readable) {
+            body_candidates.push(readable);
+        }
+    }
+    let (body_text, body_is_html) = if let Some(plain) = text_plain {
+        (Some(plain), false)
+    } else if let Some(html) = text_html {
+        let text = html_to_text(&html);
+        (
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            },
+            true,
+        )
+    } else {
+        (None, false)
+    };
+    if let Some(text) = body_text.as_ref() {
+        if !body_candidates.contains(text) {
+            body_candidates.push(text.clone());
+        }
+    }
     Ok(RawMimeMetadata {
         attachments: state.attachments,
         attachments_unknown: state.unknown,
         body_text,
         body_is_html,
+        body_candidates,
         smime: state.smime,
     })
 }
@@ -486,6 +546,42 @@ fn scan_part(part: &RawPart<'_>, depth: usize, state: &mut ScanState) {
     }
 }
 
+fn is_valid_header_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b':')
+}
+
+fn nested_header_block_is_valid(header_block: &str, lines: &[&str]) -> bool {
+    if header_block
+        .chars()
+        .any(|ch| (ch.is_control() && ch != '\r' && ch != '\n' && ch != '\t') || ch == '\u{7f}')
+    {
+        return false;
+    }
+    let mut seen_header = false;
+    for line in lines {
+        if line.is_empty() {
+            return false;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !seen_header {
+                return false;
+            }
+            continue;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        if !is_valid_header_field_name(name) {
+            return false;
+        }
+        seen_header = true;
+    }
+    true
+}
+
 fn parse_raw_part(raw: &str) -> RawPart<'_> {
     if let Some(sep) = raw.find("\r\n\r\n") {
         let header_block = &raw[..sep];
@@ -494,6 +590,13 @@ fn parse_raw_part(raw: &str) -> RawPart<'_> {
         } else {
             header_block.split("\r\n").collect()
         };
+        if !nested_header_block_is_valid(header_block, &lines) {
+            return RawPart {
+                headers: Vec::new(),
+                body: &raw[sep + 4..],
+                malformed: true,
+            };
+        }
         RawPart {
             headers: collect_fields(&lines),
             body: &raw[sep + 4..],
@@ -693,16 +796,31 @@ fn parse_header_params(value: &str) -> (String, Vec<(String, String)>) {
             continue;
         }
         let mut decoded = String::new();
-        for (position, segment) in group.iter().enumerate() {
-            let raw = unquote_param(&segment.value);
-            if segment.extended {
-                if position == 0 {
-                    decoded.push_str(&decode_rfc2231(&raw));
+        if any_extended {
+            // RFC 2231 扩展值/续段可能把同一个 UTF-8 字符拆到多个段：先按顺序
+            // 拼接所有段的百分号解码字节，再按首段 charset/language 统一解码一次。
+            let mut bytes = Vec::new();
+            let mut charset: Option<String> = None;
+            for (position, segment) in group.iter().enumerate() {
+                let raw = unquote_param(&segment.value);
+                if segment.extended {
+                    let encoded = if position == 0 {
+                        let (segment_charset, encoded) = split_rfc2231_value(&raw);
+                        charset = segment_charset.map(str::to_string);
+                        encoded
+                    } else {
+                        raw.as_str()
+                    };
+                    bytes.extend(percent_decode(encoded));
                 } else {
-                    let bytes = percent_decode(&raw);
-                    decoded.push_str(&String::from_utf8_lossy(&bytes));
+                    let text = decode_rfc2047(&raw);
+                    bytes.extend_from_slice(text.as_bytes());
                 }
-            } else {
+            }
+            decoded = decode_charset(charset.as_deref(), &bytes);
+        } else {
+            for segment in &group {
+                let raw = unquote_param(&segment.value);
                 decoded.push_str(&decode_rfc2047(&raw));
             }
         }
@@ -749,8 +867,8 @@ fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
     }
 }
 
-fn decode_rfc2231(value: &str) -> String {
-    let (charset, encoded) = match value.find('\'') {
+fn split_rfc2231_value(value: &str) -> (Option<&str>, &str) {
+    match value.find('\'') {
         Some(first) => {
             let rest = &value[first + 1..];
             match rest.find('\'') {
@@ -759,7 +877,11 @@ fn decode_rfc2231(value: &str) -> String {
             }
         }
         None => (None, value),
-    };
+    }
+}
+
+fn decode_rfc2231(value: &str) -> String {
+    let (charset, encoded) = split_rfc2231_value(value);
     let bytes = percent_decode(encoded);
     decode_charset(charset, &bytes)
 }
@@ -977,11 +1099,7 @@ fn parse_structure(raw: &[u8]) -> Result<ParsedRaw<'_>> {
             ));
         };
         // RFC 5322 field-name：冒号前不得有 SPACE/HTAB，也不得 trim 后再校验。
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| (0x21..=0x7e).contains(&byte) && byte != b':')
-        {
+        if !is_valid_header_field_name(name) {
             return Err(Error::InvalidInput(
                 "raw EML header block contains an invalid header name".to_string(),
             ));
@@ -1006,7 +1124,7 @@ fn collect_fields(lines: &[&str]) -> Vec<HeaderField> {
         }
         if let Some((name, value)) = line.split_once(':') {
             fields.push(HeaderField {
-                name: name.trim().to_ascii_lowercase(),
+                name: name.to_ascii_lowercase(),
                 value: value.trim().to_string(),
             });
         }
@@ -1667,6 +1785,30 @@ mod tests {
         assert_eq!(metadata.body_text.as_deref(), Some("hello plain"));
         assert!(!metadata.body_is_html);
         assert!(metadata.smime.is_none());
+        assert!(
+            metadata
+                .body_candidates
+                .iter()
+                .any(|candidate| candidate == "hello plain"),
+            "{:?}",
+            metadata.body_candidates
+        );
+        assert!(
+            metadata
+                .body_candidates
+                .iter()
+                .any(|candidate| candidate == "<p>hello html</p>"),
+            "{:?}",
+            metadata.body_candidates
+        );
+        assert!(
+            metadata
+                .body_candidates
+                .iter()
+                .any(|candidate| candidate.contains("hello html")),
+            "{:?}",
+            metadata.body_candidates
+        );
     }
 
     #[test]
@@ -1743,6 +1885,112 @@ mod tests {
         ));
         let metadata = inspect_raw_mime(&malformed_part).unwrap();
         assert!(metadata.attachments_unknown);
+
+        // 嵌套 part 头名冒号前空白：按 RFC 5322 拒绝并标记 unknown。
+        let bad_nested_name = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\n",
+            "--m\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "body\r\n",
+            "--m\r\n",
+            "Content-Type : application/pdf\r\n",
+            "Content-Disposition: attachment; filename=\"x.pdf\"\r\n",
+            "\r\n",
+            "pdf\r\n",
+            "--m--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&bad_nested_name).unwrap();
+        assert!(metadata.attachments_unknown);
+        assert!(metadata.attachments.is_empty());
+
+        // 嵌套 part 头块控制字符：标记 unknown。
+        let bad_nested_control = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\n",
+            "--m\r\n",
+            "Content-Type: application/pdf\u{07}\r\n",
+            "Content-Disposition: attachment; filename=\"y.pdf\"\r\n",
+            "\r\n",
+            "pdf\r\n",
+            "--m--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&bad_nested_control).unwrap();
+        assert!(metadata.attachments_unknown);
+        assert!(metadata.attachments.is_empty());
+    }
+
+    #[test]
+    fn rfc2231_continuation_decodes_utf8_after_joining_bytes() {
+        let mime = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\n",
+            "--m\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "body\r\n",
+            "--m\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename*0*=UTF-8''%E4%B8%AD%E6; filename*1*=%96%87.pdf\r\n",
+            "\r\n",
+            "pdf\r\n",
+            "--m--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&mime).unwrap();
+        assert!(!metadata.attachments_unknown, "{metadata:?}");
+        assert_eq!(metadata.attachments, vec!["中文.pdf".to_string()]);
+        let (_, params) = parse_header_params(
+            "application/pdf; filename*0*=UTF-8''%E4%B8%AD%E6; filename*1*=%96%87.pdf",
+        );
+        assert_eq!(param_value(&params, "filename"), Some("中文.pdf"));
+    }
+
+    #[test]
+    fn top_level_bcc_redaction_terms_keep_raw_display_and_invalid_items() {
+        let mime = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: \"Hidden, Name\" <hidden-bcc@example.com>, broken-bcc-item\r\n",
+            "Bcc: second-bcc@example.com\r\n",
+            "\r\n",
+            "body\r\n"
+        ));
+        let terms = top_level_bcc_redaction_terms(&mime).unwrap();
+        assert!(
+            terms.contains(
+                &"\"Hidden, Name\" <hidden-bcc@example.com>, broken-bcc-item".to_string()
+            ),
+            "{terms:?}"
+        );
+        assert!(terms.contains(&"\"Hidden, Name\"".to_string()), "{terms:?}");
+        assert!(terms.contains(&"Hidden, Name".to_string()), "{terms:?}");
+        assert!(
+            terms.contains(&"hidden-bcc@example.com".to_string()),
+            "{terms:?}"
+        );
+        assert!(terms.contains(&"broken-bcc-item".to_string()), "{terms:?}");
+        assert!(
+            terms.contains(&"second-bcc@example.com".to_string()),
+            "{terms:?}"
+        );
+
+        // 结构化收件人解析仍按原规则：合法显示名只输出裸地址。
+        let valid = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: \"Hidden, Name\" <hidden-bcc@example.com>\r\n",
+            "\r\n",
+            "body\r\n"
+        ));
+        let recipients = parse_top_level_recipients(&valid).unwrap();
+        assert_eq!(recipients.bcc, vec!["hidden-bcc@example.com".to_string()]);
     }
 
     #[test]
