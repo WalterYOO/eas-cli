@@ -96,6 +96,7 @@ pub struct PreviewResult {
     pub remote_blocked: usize,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn publish_preview_dir_with<F>(
     final_dir: &Path,
     temp_dir: &Path,
@@ -156,6 +157,16 @@ struct PreviewDirGuard {
 }
 
 #[cfg(windows)]
+impl PreviewDirGuard {
+    /// `ensure_preview_dirs` 依次压入祖先链、preview、account、.locks；
+    /// 倒数第二个是 account 目录句柄（整条链均不共享 DELETE，路径对象不会被替换）。
+    fn account_dir_handle(&self) -> &secure_fs::WindowsHandle {
+        debug_assert!(self.handles.len() >= 2);
+        &self.handles[self.handles.len() - 2]
+    }
+}
+
+#[cfg(windows)]
 impl std::fmt::Debug for PreviewDirGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreviewDirGuard")
@@ -167,6 +178,16 @@ impl std::fmt::Debug for PreviewDirGuard {
 #[cfg(not(windows))]
 #[derive(Debug)]
 struct PreviewDirGuard;
+
+/// Windows：持有临时目录自身句柄（带 DELETE、不共享 DELETE），覆盖构建、发布、回滚与失败清理。
+/// 非 Windows：占位（路径级保护由既有 O_NOFOLLOW 逻辑负责）。
+#[cfg(windows)]
+struct PreviewTempGuard {
+    handle: secure_fs::WindowsHandle,
+}
+
+#[cfg(not(windows))]
+struct PreviewTempGuard;
 
 /// 生成预览页（包含启动清理、持锁、临时目录构建、原子替换）。
 pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
@@ -188,7 +209,7 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
 
     let preview_root = data_dir.join("preview");
     // 持有 data_dir/preview/<account>/.locks 整条链，覆盖后续清理、构建、发布与回滚。
-    let _preview_dir_guard = ensure_preview_dirs(&data_dir, &account_hash)?;
+    let preview_dir_guard = ensure_preview_dirs(&data_dir, &account_hash)?;
     let account_dir = preview_root.join(&account_hash);
     let locks_dir = account_dir.join(".locks");
 
@@ -225,8 +246,9 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
             ),
         )));
     }
-    // 创建临时目录后返回的守卫持有其父目录链，覆盖构建、发布、回滚与失败清理。
-    let _temp_parent_guard = create_private_temp_dir(&temp_dir)?;
+    // 创建临时目录后返回的守卫持有其自身句柄（Windows 下同时固定父目录链），
+    // 覆盖构建、发布、回滚与失败清理。
+    let temp_guard = create_private_temp_dir(&temp_dir, &preview_dir_guard)?;
 
     let build_result = (|| -> Result<(usize, Vec<String>)> {
         let mut resolver = InlineResolver::new(content, request.fetch_attachment);
@@ -254,7 +276,7 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
             push_warning_unique(&mut warnings, &warning);
         }
         let body_html = build_body_document(&body_fragment, &styles, request.allow_remote);
-        secure_fs::write_private_file(&temp_dir.join("body.html"), body_html.as_bytes())?;
+        write_temp_child(&temp_guard, &temp_dir, "body.html", body_html.as_bytes())?;
 
         let mut written_attachments = Vec::new();
         for entry in &content.attachments {
@@ -271,7 +293,7 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
                 None => format!("attachment-{number}.bin"),
             };
             let data = entry.data.as_deref().unwrap_or(&[]);
-            secure_fs::write_private_file(&temp_dir.join(&stored_name), data)?;
+            write_temp_child(&temp_guard, &temp_dir, &stored_name, data)?;
             written_attachments.push(WrittenAttachment {
                 entry,
                 stored_name,
@@ -287,7 +309,7 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
             request.allow_remote,
             &final_dir,
         );
-        secure_fs::write_private_file(&temp_dir.join("index.html"), index_html.as_bytes())?;
+        write_temp_child(&temp_guard, &temp_dir, "index.html", index_html.as_bytes())?;
 
         let marker = PreviewMarker {
             version: PREVIEW_MARKER_VERSION,
@@ -301,8 +323,8 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
         };
         let marker_bytes = serde_json::to_vec_pretty(&marker)
             .map_err(|err| Error::Config(format!("failed to serialize preview marker: {err}")))?;
-        secure_fs::write_private_file(&temp_dir.join(PREVIEW_MARKER_FILE), &marker_bytes)?;
-        validate_marker_in_dir(&temp_dir, &account_hash, &key)?;
+        write_temp_child(&temp_guard, &temp_dir, PREVIEW_MARKER_FILE, &marker_bytes)?;
+        validate_temp_marker(&temp_guard, &temp_dir, &account_hash, &key)?;
 
         Ok((remote_blocked, warnings.clone()))
     })();
@@ -310,60 +332,82 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
     let (remote_blocked, mut all_warnings) = match build_result {
         Ok(result) => result,
         Err(err) => {
-            let _ = remove_dir_tree(&temp_dir);
+            let _ = remove_temp_tree(temp_guard, &temp_dir);
             return Err(err);
         }
     };
 
+    let old_name = format!(".old-{key}-{nonce}");
+    let old_dir = account_dir.join(&old_name);
+
     // 替换协议：final 存在则先 rename 到 .old-*；temp rename 为 final；失败还原。
     // 构建完成后任何错误路径统一清理临时目录，避免遗留含预览内容的 .tmp-*。
-    let publish_result: Result<()> = (|| {
-        let old_name = format!(".old-{key}-{nonce}");
-        let old_dir = account_dir.join(&old_name);
-        reject_if_link_like(&old_dir)?;
-        let final_exists = match fs::symlink_metadata(&final_dir) {
-            Ok(meta) => {
-                if is_link_like(&meta) {
-                    return Err(Error::Config(format!(
-                        "preview directory {} is a symlink/junction/reparse point; refusing to replace",
-                        final_dir.display()
-                    )));
+    #[cfg(windows)]
+    {
+        // Windows 发布消费 temp_guard，由句柄相对发布/回滚函数负责失败时的临时目录清理。
+        publish_preview_dir_windows(
+            preview_dir_guard.account_dir_handle(),
+            temp_guard,
+            &key,
+            &temp_name,
+            &old_name,
+            &temp_dir,
+            &final_dir,
+            &old_dir,
+            &account_hash,
+            &mut all_warnings,
+        )?;
+    }
+    #[cfg(not(windows))]
+    {
+        let publish_result: Result<()> = (|| {
+            reject_if_link_like(&old_dir)?;
+            let final_exists = match fs::symlink_metadata(&final_dir) {
+                Ok(meta) => {
+                    if is_link_like(&meta) {
+                        return Err(Error::Config(format!(
+                            "preview directory {} is a symlink/junction/reparse point; refusing to replace",
+                            final_dir.display()
+                        )));
+                    }
+                    if !meta.is_dir() {
+                        return Err(Error::Config(format!(
+                            "preview path {} exists but is not a directory",
+                            final_dir.display()
+                        )));
+                    }
+                    true
                 }
-                if !meta.is_dir() {
-                    return Err(Error::Config(format!(
-                        "preview path {} exists but is not a directory",
-                        final_dir.display()
-                    )));
-                }
-                true
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err.into()),
-        };
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err.into()),
+            };
 
-        if let Err(err) =
-            publish_preview_dir_with(&final_dir, &temp_dir, &old_dir, final_exists, |from, to| {
-                fs::rename(from, to)
-            })
-        {
-            return Err(Error::Io(err));
-        }
-        if final_exists {
-            if let Err(err) = remove_dir_tree(&old_dir) {
-                push_warning_unique_to(
-                    &mut all_warnings,
-                    &format!(
-                        "failed to remove preview backup {}: {err}",
-                        old_dir.display()
-                    ),
-                );
+            if let Err(err) = publish_preview_dir_with(
+                &final_dir,
+                &temp_dir,
+                &old_dir,
+                final_exists,
+                |from, to| fs::rename(from, to),
+            ) {
+                return Err(Error::Io(err));
             }
+            if final_exists {
+                if let Err(err) = remove_dir_tree(&old_dir) {
+                    push_warning_unique_to(
+                        &mut all_warnings,
+                        &format!(
+                            "failed to remove preview backup {}: {err}",
+                            old_dir.display()
+                        ),
+                    );
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = publish_result {
+            let _ = remove_temp_tree(temp_guard, &temp_dir);
+            return Err(err);
         }
-        Ok(())
-    })();
-    if let Err(err) = publish_result {
-        let _ = remove_dir_tree(&temp_dir);
-        return Err(err);
     }
 
     Ok(PreviewResult {
@@ -871,6 +915,7 @@ pub fn cleanup_previews(
     cleanup_previews_at(account_dir, account_hash, now)
 }
 
+#[cfg(not(windows))]
 fn cleanup_previews_at(
     account_dir: &Path,
     account_hash: &str,
@@ -1019,6 +1064,521 @@ fn cleanup_previews_at(
     Ok(warnings)
 }
 
+#[cfg(windows)]
+fn map_windows_preview_dir_error(err: std::io::Error, path: &Path) -> Error {
+    let message = err.to_string();
+    if message.contains("reparse point") {
+        Error::Config(format!(
+            "preview directory {} is a symlink/junction/reparse point; refusing to replace",
+            path.display()
+        ))
+    } else if message.contains("not a directory") {
+        Error::Config(format!(
+            "preview path {} exists but is not a directory",
+            path.display()
+        ))
+    } else {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to validate preview directory {}: {err}",
+                path.display()
+            ),
+        ))
+    }
+}
+
+/// 句柄相对发布：全程持有 account 目录句柄与临时目录句柄（临时 handle 带 DELETE
+/// 且不共享 DELETE，直到发布/回滚结束才释放），所有打开、校验、rename、删除均以
+/// 已固定句柄相对执行，不解析裸路径，因此不存在 reparse/junction 交换窗口。
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn publish_preview_dir_windows(
+    account_handle: &secure_fs::WindowsHandle,
+    temp_guard: PreviewTempGuard,
+    final_name: &str,
+    temp_name: &str,
+    old_name: &str,
+    temp_dir: &Path,
+    final_dir: &Path,
+    old_dir: &Path,
+    account_hash: &str,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::io;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
+    };
+
+    let temp_raw = temp_guard.handle.raw();
+    let prevalidate = (|| -> Result<(u32, u64)> {
+        secure_fs::validate_windows_directory_handle(temp_raw, temp_dir).map_err(|err| {
+            Error::Io(io::Error::new(
+                err.kind(),
+                format!(
+                    "preview temp directory {} is not a safe directory: {err}",
+                    temp_dir.display()
+                ),
+            ))
+        })?;
+        validate_marker_in_handle(temp_raw, temp_dir, account_hash, final_name)?;
+        secure_fs::windows_handle_identity(temp_raw, temp_dir).map_err(|err| {
+            Error::Io(io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to inspect preview temp directory {}: {err}",
+                    temp_dir.display()
+                ),
+            ))
+        })
+    })();
+    let temp_identity = match prevalidate {
+        Ok(identity) => identity,
+        Err(err) => {
+            let _ = remove_temp_tree(temp_guard, temp_dir);
+            return Err(err);
+        }
+    };
+
+    let final_access = DELETE
+        | FILE_LIST_DIRECTORY
+        | FILE_TRAVERSE
+        | FILE_READ_ATTRIBUTES
+        | READ_CONTROL
+        | SYNCHRONIZE;
+    let final_handle = match secure_fs::open_windows_relative_nofollow(
+        account_handle.raw(),
+        OsStr::new(final_name),
+        final_dir,
+        final_access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        secure_fs::WindowsRelativeKind::Any,
+    ) {
+        Ok(handle) => Some(handle),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            let _ = remove_temp_tree(temp_guard, temp_dir);
+            return Err(Error::Io(io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to open existing preview directory {}: {err}",
+                    final_dir.display()
+                ),
+            )));
+        }
+    };
+
+    let mut old_handle = None;
+    if let Some(handle) = final_handle {
+        if let Err(err) = secure_fs::validate_windows_directory_handle(handle.raw(), final_dir) {
+            drop(handle);
+            let _ = remove_temp_tree(temp_guard, temp_dir);
+            return Err(map_windows_preview_dir_error(err, final_dir));
+        }
+        let old_identity = match secure_fs::windows_handle_identity(handle.raw(), final_dir) {
+            Ok(identity) => identity,
+            Err(err) => {
+                drop(handle);
+                let _ = remove_temp_tree(temp_guard, temp_dir);
+                return Err(Error::Io(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to inspect existing preview directory {}: {err}",
+                        final_dir.display()
+                    ),
+                )));
+            }
+        };
+        if let Err(err) = secure_fs::rename_windows_handle_relative(
+            handle.raw(),
+            account_handle.raw(),
+            OsStr::new(old_name),
+            old_dir,
+        ) {
+            drop(handle);
+            let _ = remove_temp_tree(temp_guard, temp_dir);
+            return Err(Error::Io(io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to move existing preview {} to backup: {err}",
+                    final_dir.display()
+                ),
+            )));
+        }
+        // rename 后立即在同一句柄上复核目录类型与对象身份（volume serial + file index）。
+        let recheck = (|| -> io::Result<()> {
+            let identity = secure_fs::windows_handle_identity(handle.raw(), old_dir)?;
+            if identity != old_identity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "directory identity changed during backup rename",
+                ));
+            }
+            secure_fs::validate_windows_directory_handle(handle.raw(), old_dir)
+        })();
+        if let Err(err) = recheck {
+            let mut restore_note = String::new();
+            if let Err(restore_err) = secure_fs::rename_windows_handle_relative(
+                handle.raw(),
+                account_handle.raw(),
+                OsStr::new(final_name),
+                final_dir,
+            ) {
+                restore_note = format!(
+                    "; failed to restore previous preview from {}: {restore_err}",
+                    old_dir.display()
+                );
+            }
+            drop(handle);
+            let _ = remove_temp_tree(temp_guard, temp_dir);
+            return Err(Error::Io(io::Error::new(
+                err.kind(),
+                format!(
+                    "preview backup {} validation failed: {err}{restore_note}",
+                    old_dir.display()
+                ),
+            )));
+        }
+        old_handle = Some(handle);
+    }
+
+    if let Err(err) = secure_fs::rename_windows_handle_relative(
+        temp_raw,
+        account_handle.raw(),
+        OsStr::new(final_name),
+        final_dir,
+    ) {
+        let mut restore_note = String::new();
+        if let Some(old) = old_handle.take() {
+            if let Err(restore_err) = secure_fs::rename_windows_handle_relative(
+                old.raw(),
+                account_handle.raw(),
+                OsStr::new(final_name),
+                final_dir,
+            ) {
+                restore_note = format!(
+                    "; failed to restore previous preview from {}: {restore_err}",
+                    old_dir.display()
+                );
+            }
+            drop(old);
+        }
+        let _ = remove_temp_tree(temp_guard, temp_dir);
+        return Err(Error::Io(io::Error::new(
+            err.kind(),
+            format!(
+                "failed to publish preview directory {}: {err}{restore_note}",
+                final_dir.display()
+            ),
+        )));
+    }
+
+    // 此时 temp 句柄随 rename 指向 final；rename 后复核目录类型、对象身份与 marker。
+    let postvalidate = (|| -> Result<()> {
+        let identity = secure_fs::windows_handle_identity(temp_raw, final_dir).map_err(|err| {
+            Error::Io(io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to inspect published preview directory {}: {err}",
+                    final_dir.display()
+                ),
+            ))
+        })?;
+        if identity != temp_identity {
+            return Err(Error::Config(format!(
+                "published preview directory {} identity changed during rename",
+                final_dir.display()
+            )));
+        }
+        secure_fs::validate_windows_directory_handle(temp_raw, final_dir).map_err(|err| {
+            Error::Io(io::Error::new(
+                err.kind(),
+                format!(
+                    "published preview directory {} is not a safe directory: {err}",
+                    final_dir.display()
+                ),
+            ))
+        })?;
+        validate_marker_in_handle(temp_raw, final_dir, account_hash, final_name)
+    })();
+    if let Err(err) = postvalidate {
+        match secure_fs::rename_windows_handle_relative(
+            temp_raw,
+            account_handle.raw(),
+            OsStr::new(temp_name),
+            temp_dir,
+        ) {
+            Ok(()) => {
+                // 已退回 .tmp-*，恢复旧预览并正常清理临时目录。
+                let mut restore_note = String::new();
+                if let Some(old) = old_handle.take() {
+                    if let Err(restore_err) = secure_fs::rename_windows_handle_relative(
+                        old.raw(),
+                        account_handle.raw(),
+                        OsStr::new(final_name),
+                        final_dir,
+                    ) {
+                        restore_note = format!(
+                            "; failed to restore previous preview from {}: {restore_err}",
+                            old_dir.display()
+                        );
+                    }
+                    drop(old);
+                }
+                let _ = remove_temp_tree(temp_guard, temp_dir);
+                return Err(Error::Config(format!(
+                    "preview publish validation failed for {}: {err}{restore_note}",
+                    final_dir.display()
+                )));
+            }
+            Err(rollback_err) => {
+                // 无法退回 .tmp-* 时不通过 temp 句柄删除（它当前指向 final），保留对象并
+                // 关闭句柄；旧备份句柄也仅关闭，留给后续启动清理恢复/删除。
+                drop(temp_guard);
+                if let Some(old) = old_handle.take() {
+                    drop(old);
+                }
+                return Err(Error::Io(io::Error::new(
+                    rollback_err.kind(),
+                    format!(
+                        "failed to publish preview directory {}: validation failed ({err}) and rollback rename to {} failed: {rollback_err}",
+                        final_dir.display(),
+                        temp_dir.display()
+                    ),
+                )));
+            }
+        }
+    }
+
+    if let Some(old) = old_handle.take() {
+        if let Err(err) = secure_fs::delete_windows_tree_handle(old.raw(), old_dir) {
+            push_warning_unique_to(
+                warnings,
+                &format!(
+                    "failed to remove preview backup {}: {err}",
+                    old_dir.display()
+                ),
+            );
+        }
+        // 关闭句柄触发删除（若已成功标记）。
+        drop(old);
+    }
+    // temp 句柄随 temp->final rename 指向 final，仅关闭、不标记删除。
+    drop(temp_guard);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_relative_preview_dir_for_cleanup(
+    account_handle: &secure_fs::WindowsHandle,
+    name: &str,
+    path: &Path,
+    delete_access: bool,
+) -> Option<secure_fs::WindowsHandle> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
+    };
+
+    let mut desired =
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+    if delete_access {
+        desired |= DELETE;
+    }
+    let handle = secure_fs::open_windows_relative_nofollow(
+        account_handle.raw(),
+        std::ffi::OsStr::new(name),
+        path,
+        desired,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        secure_fs::WindowsRelativeKind::Directory,
+    )
+    .ok()?;
+    secure_fs::validate_windows_directory_handle(handle.raw(), path).ok()?;
+    Some(handle)
+}
+
+#[cfg(windows)]
+fn cleanup_previews_at(
+    account_dir: &Path,
+    account_hash: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<String>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    };
+
+    let mut warnings = Vec::new();
+    let absolute_account = std::path::absolute(account_dir).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to resolve preview account directory {}: {err}",
+                account_dir.display()
+            ),
+        ))
+    })?;
+    let locks_dir = absolute_account.join(".locks");
+    // 固定 account_dir 及祖先链（不共享 DELETE），后续相对打开/枚举/删除不会经过可替换路径。
+    let _account_chain_guard = match open_dir_chain_pinned_windows(&absolute_account) {
+        Ok(guard) => guard,
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => return Ok(warnings),
+        Err(err) => return Err(err),
+    };
+    let account_handle = match open_existing_private_dir_handle_windows(&absolute_account) {
+        Ok(handle) => handle,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(warnings),
+        Err(err) => return Err(map_windows_dir_error(err, &absolute_account)),
+    };
+    let _locks_dir_guard = ensure_private_directory(&locks_dir)?;
+    let raw_names =
+        secure_fs::list_windows_directory_names(account_handle.raw(), &absolute_account).map_err(
+            |err| {
+                Error::Io(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to enumerate preview account directory {}: {err}",
+                        absolute_account.display()
+                    ),
+                ))
+            },
+        )?;
+    let mut names: Vec<String> = raw_names
+        .into_iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    for name in names {
+        if name == ".locks" || name == "." || name == ".." {
+            continue;
+        }
+        let path = absolute_account.join(&name);
+        if let Some(key) = parse_tmp_name(&name) {
+            let Some(_lock) = PreviewLock::try_acquire(&locks_dir, &key)? else {
+                continue;
+            };
+            let Some(handle) =
+                open_relative_preview_dir_for_cleanup(&account_handle, &name, &path, true)
+            else {
+                continue;
+            };
+            if parse_tmp_name(&name).as_deref() != Some(key.as_str()) {
+                continue;
+            }
+            if let Err(err) = secure_fs::delete_windows_tree_handle(handle.raw(), &path) {
+                push_warning_unique_to(
+                    &mut warnings,
+                    &format!(
+                        "failed to remove leftover preview temp {}: {err}",
+                        path.display()
+                    ),
+                );
+            }
+            drop(handle);
+            continue;
+        }
+        if let Some(key) = parse_old_name(&name) {
+            let Some(_lock) = PreviewLock::try_acquire(&locks_dir, &key)? else {
+                continue;
+            };
+            let Some(handle) =
+                open_relative_preview_dir_for_cleanup(&account_handle, &name, &path, true)
+            else {
+                continue;
+            };
+            if parse_old_name(&name).as_deref() != Some(key.as_str()) {
+                continue;
+            }
+            if !marker_matches_key_handle(handle.raw(), &path, account_hash, &key) {
+                continue;
+            }
+            let final_name = key.as_str();
+            let final_path = absolute_account.join(final_name);
+            let final_exists = match secure_fs::open_windows_relative_nofollow(
+                account_handle.raw(),
+                std::ffi::OsStr::new(final_name),
+                &final_path,
+                FILE_READ_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                secure_fs::WindowsRelativeKind::Any,
+            ) {
+                Ok(_) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => continue,
+            };
+            if !final_exists {
+                if let Err(err) = secure_fs::rename_windows_handle_relative(
+                    handle.raw(),
+                    account_handle.raw(),
+                    std::ffi::OsStr::new(final_name),
+                    &final_path,
+                ) {
+                    push_warning_unique_to(
+                        &mut warnings,
+                        &format!("failed to restore preview backup {}: {err}", path.display()),
+                    );
+                }
+            } else if let Err(err) = secure_fs::delete_windows_tree_handle(handle.raw(), &path) {
+                push_warning_unique_to(
+                    &mut warnings,
+                    &format!("failed to remove preview backup {}: {err}", path.display()),
+                );
+            }
+            drop(handle);
+            continue;
+        }
+        if let Some((message_id, _hash)) = parse_final_key(&name) {
+            let Some(initial) =
+                open_relative_preview_dir_for_cleanup(&account_handle, &name, &path, false)
+            else {
+                continue;
+            };
+            let marker = read_valid_marker_from_handle(
+                initial.raw(),
+                &path,
+                account_hash,
+                &name,
+                message_id,
+            );
+            drop(initial);
+            let Some(marker) = marker else {
+                continue;
+            };
+            let Ok(created) = chrono::DateTime::parse_from_rfc3339(&marker.created_at) else {
+                continue;
+            };
+            let age = now.signed_duration_since(created.with_timezone(&chrono::Utc));
+            if age < chrono::Duration::days(PREVIEW_RETENTION_DAYS as i64) {
+                continue;
+            }
+            let Some(_lock) = PreviewLock::try_acquire(&locks_dir, &name)? else {
+                continue;
+            };
+            let Some(handle) =
+                open_relative_preview_dir_for_cleanup(&account_handle, &name, &path, true)
+            else {
+                continue;
+            };
+            if read_valid_marker_from_handle(handle.raw(), &path, account_hash, &name, message_id)
+                .is_none()
+            {
+                continue;
+            }
+            if let Err(err) = secure_fs::delete_windows_tree_handle(handle.raw(), &path) {
+                push_warning_unique_to(
+                    &mut warnings,
+                    &format!("failed to remove expired preview {}: {err}", path.display()),
+                );
+            }
+            drop(handle);
+        }
+    }
+    Ok(warnings)
+}
+
+#[cfg(not(windows))]
 fn marker_matches_key(dir: &Path, account_hash: &str, key: &str) -> bool {
     let Some((message_id, _hash)) = parse_final_key(key) else {
         return false;
@@ -1026,8 +1586,11 @@ fn marker_matches_key(dir: &Path, account_hash: &str, key: &str) -> bool {
     read_valid_marker(dir, account_hash, key, message_id).is_some()
 }
 
-fn read_valid_marker(
-    dir: &Path,
+#[cfg(windows)]
+const MAX_PREVIEW_MARKER_BYTES: usize = 64 * 1024;
+
+fn parse_valid_marker(
+    bytes: &[u8],
     account_hash: &str,
     key: &str,
     expected_message_id: i64,
@@ -1036,13 +1599,7 @@ fn read_valid_marker(
     if message_id != expected_message_id {
         return None;
     }
-    let marker_path = dir.join(PREVIEW_MARKER_FILE);
-    let meta = fs::symlink_metadata(&marker_path).ok()?;
-    if is_link_like(&meta) || !meta.is_file() {
-        return None;
-    }
-    let bytes = fs::read(&marker_path).ok()?;
-    let marker: PreviewMarker = serde_json::from_slice(&bytes).ok()?;
+    let marker: PreviewMarker = serde_json::from_slice(bytes).ok()?;
     if marker.version != PREVIEW_MARKER_VERSION
         || marker.tool != PREVIEW_TOOL
         || marker.account_hash != account_hash
@@ -1057,6 +1614,55 @@ fn read_valid_marker(
     Some(marker)
 }
 
+#[cfg(not(windows))]
+fn read_valid_marker(
+    dir: &Path,
+    account_hash: &str,
+    key: &str,
+    expected_message_id: i64,
+) -> Option<PreviewMarker> {
+    let marker_path = dir.join(PREVIEW_MARKER_FILE);
+    let meta = fs::symlink_metadata(&marker_path).ok()?;
+    if is_link_like(&meta) || !meta.is_file() {
+        return None;
+    }
+    let bytes = fs::read(&marker_path).ok()?;
+    parse_valid_marker(&bytes, account_hash, key, expected_message_id)
+}
+
+#[cfg(windows)]
+fn read_valid_marker_from_handle(
+    dir_handle: windows_sys::Win32::Foundation::HANDLE,
+    dir_display: &Path,
+    account_hash: &str,
+    key: &str,
+    expected_message_id: i64,
+) -> Option<PreviewMarker> {
+    let marker_display = dir_display.join(PREVIEW_MARKER_FILE);
+    let bytes = secure_fs::read_windows_relative_regular_file(
+        dir_handle,
+        std::ffi::OsStr::new(PREVIEW_MARKER_FILE),
+        &marker_display,
+        MAX_PREVIEW_MARKER_BYTES,
+    )
+    .ok()?;
+    parse_valid_marker(&bytes, account_hash, key, expected_message_id)
+}
+
+#[cfg(windows)]
+fn marker_matches_key_handle(
+    dir_handle: windows_sys::Win32::Foundation::HANDLE,
+    dir_display: &Path,
+    account_hash: &str,
+    key: &str,
+) -> bool {
+    let Some((message_id, _hash)) = parse_final_key(key) else {
+        return false;
+    };
+    read_valid_marker_from_handle(dir_handle, dir_display, account_hash, key, message_id).is_some()
+}
+
+#[cfg(not(windows))]
 fn validate_marker_in_dir(dir: &Path, account_hash: &str, key: &str) -> Result<()> {
     let Some((message_id, _)) = parse_final_key(key) else {
         return Err(Error::Config(format!("invalid preview key {key}")));
@@ -1068,6 +1674,85 @@ fn validate_marker_in_dir(dir: &Path, account_hash: &str, key: &str) -> Result<(
         )));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn validate_marker_in_handle(
+    dir_handle: windows_sys::Win32::Foundation::HANDLE,
+    dir_display: &Path,
+    account_hash: &str,
+    key: &str,
+) -> Result<()> {
+    let Some((message_id, _)) = parse_final_key(key) else {
+        return Err(Error::Config(format!("invalid preview key {key}")));
+    };
+    if read_valid_marker_from_handle(dir_handle, dir_display, account_hash, key, message_id)
+        .is_none()
+    {
+        return Err(Error::Config(format!(
+            "preview marker in {} is missing or does not match directory",
+            dir_display.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn validate_temp_marker(
+    temp_guard: &PreviewTempGuard,
+    temp_dir: &Path,
+    account_hash: &str,
+    key: &str,
+) -> Result<()> {
+    validate_marker_in_handle(temp_guard.handle.raw(), temp_dir, account_hash, key)
+}
+
+#[cfg(not(windows))]
+fn validate_temp_marker(
+    _temp_guard: &PreviewTempGuard,
+    temp_dir: &Path,
+    account_hash: &str,
+    key: &str,
+) -> Result<()> {
+    validate_marker_in_dir(temp_dir, account_hash, key)
+}
+
+#[cfg(windows)]
+fn write_temp_child(
+    temp_guard: &PreviewTempGuard,
+    temp_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    secure_fs::write_private_file_relative_windows(
+        temp_guard.handle.raw(),
+        std::ffi::OsStr::new(name),
+        &temp_dir.join(name),
+        bytes,
+    )
+}
+
+#[cfg(not(windows))]
+fn write_temp_child(
+    _temp_guard: &PreviewTempGuard,
+    temp_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    secure_fs::write_private_file(&temp_dir.join(name), bytes)
+}
+
+#[cfg(windows)]
+fn remove_temp_tree(temp_guard: PreviewTempGuard, temp_dir: &Path) -> std::io::Result<()> {
+    let result = secure_fs::delete_windows_tree_handle(temp_guard.handle.raw(), temp_dir);
+    // 关闭根目录句柄以完成删除标记（FileDispositionInfo/Ex）。
+    drop(temp_guard);
+    result
+}
+
+#[cfg(not(windows))]
+fn remove_temp_tree(_temp_guard: PreviewTempGuard, temp_dir: &Path) -> std::io::Result<()> {
+    remove_dir_tree(temp_dir)
 }
 
 #[cfg(unix)]
@@ -1319,12 +2004,22 @@ fn open_existing_private_dir_handle_windows(
     path: &Path,
 ) -> std::io::Result<secure_fs::WindowsHandle> {
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+        FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
         WRITE_DAC,
     };
+    // account 句柄同时作为后续句柄相对打开/创建/枚举的根，需带目录列表与新建子项权限；
+    // 共享模式不含 DELETE，使目录在校验与发布期间不能被替换。
     let handle = secure_fs::open_windows_object_nofollow(
         path,
-        FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+        FILE_LIST_DIRECTORY
+            | FILE_ADD_FILE
+            | FILE_ADD_SUBDIRECTORY
+            | FILE_TRAVERSE
+            | FILE_READ_ATTRIBUTES
+            | READ_CONTROL
+            | WRITE_DAC
+            | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         OPEN_EXISTING,
         true,
@@ -1464,7 +2159,10 @@ fn ensure_private_directory(path: &Path) -> Result<PreviewDirGuard> {
 }
 
 #[cfg(unix)]
-fn create_private_temp_dir(temp_dir: &Path) -> Result<PreviewDirGuard> {
+fn create_private_temp_dir(
+    temp_dir: &Path,
+    _account_guard: &PreviewDirGuard,
+) -> Result<PreviewTempGuard> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -1526,20 +2224,28 @@ fn create_private_temp_dir(temp_dir: &Path) -> Result<PreviewDirGuard> {
         let _ = fs::remove_dir(temp_dir);
         return Err(err);
     }
-    Ok(PreviewDirGuard)
+    Ok(PreviewTempGuard)
 }
 
 #[cfg(windows)]
-fn create_private_temp_dir(temp_dir: &Path) -> Result<PreviewDirGuard> {
-    let parent = temp_dir.parent().ok_or_else(|| {
+fn create_private_temp_dir(
+    temp_dir: &Path,
+    account_guard: &PreviewDirGuard,
+) -> Result<PreviewTempGuard> {
+    let name = temp_dir.file_name().ok_or_else(|| {
         Error::Config(format!(
-            "preview temp path {} has no parent directory",
+            "preview temp path {} has no file name",
             temp_dir.display()
         ))
     })?;
-    // 只持有父目录链，不持有 temp_dir 自身句柄，保证后续可 rename/发布/清理 temp。
-    let parent_guard = open_dir_chain_pinned_windows(parent)?;
-    secure_fs::create_private_dir(temp_dir).map_err(|err| {
+    // 以已固定的 account 目录句柄为根相对创建 temp，返回的句柄带 DELETE 且不共享
+    // DELETE，全程持有以阻止 temp 被替换；上层 preview_dir_guard 同时固定祖先链。
+    let handle = secure_fs::create_windows_private_relative_dir(
+        account_guard.account_dir_handle().raw(),
+        name,
+        temp_dir,
+    )
+    .map_err(|err| {
         Error::Io(std::io::Error::new(
             err.kind(),
             format!(
@@ -1548,21 +2254,14 @@ fn create_private_temp_dir(temp_dir: &Path) -> Result<PreviewDirGuard> {
             ),
         ))
     })?;
-    match open_existing_private_dir_handle_windows(temp_dir) {
-        Ok(handle) => {
-            // 收紧并复核私有 ACL 后立即释放子目录句柄，避免阻塞后续原子 rename。
-            drop(handle);
-            Ok(parent_guard)
-        }
-        Err(err) => {
-            let _ = fs::remove_dir(temp_dir);
-            Err(map_windows_dir_error(err, temp_dir))
-        }
-    }
+    Ok(PreviewTempGuard { handle })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn create_private_temp_dir(temp_dir: &Path) -> Result<PreviewDirGuard> {
+fn create_private_temp_dir(
+    temp_dir: &Path,
+    _account_guard: &PreviewDirGuard,
+) -> Result<PreviewTempGuard> {
     secure_fs::create_private_dir(temp_dir).map_err(|err| {
         Error::Io(std::io::Error::new(
             err.kind(),
@@ -1572,7 +2271,7 @@ fn create_private_temp_dir(temp_dir: &Path) -> Result<PreviewDirGuard> {
             ),
         ))
     })?;
-    Ok(PreviewDirGuard)
+    Ok(PreviewTempGuard)
 }
 
 #[cfg(unix)]
@@ -1628,6 +2327,7 @@ fn validate_account_dir_chain(account_dir: &Path) -> Result<PreviewDirGuard> {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn validate_account_dir_chain(account_dir: &Path) -> Result<PreviewDirGuard> {
     open_dir_chain_pinned_windows(account_dir)
 }
@@ -1662,6 +2362,7 @@ fn is_link_like(meta: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(not(windows))]
 fn remove_dir_tree(path: &Path) -> std::io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -1696,6 +2397,77 @@ fn remove_dir_tree(path: &Path) -> std::io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+/// Windows 清理入口：固定父目录链后相对打开候选目录（不跟随 reparse），
+/// 通过目录句柄枚举并标记子树删除；不做“路径复查后再递归路径删除”。
+#[cfg(windows)]
+#[allow(dead_code)]
+fn remove_dir_tree(path: &Path) -> std::io::Result<()> {
+    use std::io;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
+    };
+
+    let absolute = std::path::absolute(path)?;
+    let parent = absolute.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {} has no parent directory", path.display()),
+        )
+    })?;
+    let name = absolute.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {} has no file name", path.display()),
+        )
+    })?;
+    let parent_guard = match open_dir_chain_pinned_windows(parent) {
+        Ok(guard) => guard,
+        Err(Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(Error::Io(err)) => return Err(err),
+        Err(Error::Config(message)) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message))
+        }
+        Err(err) => return Err(io::Error::other(err.to_string())),
+    };
+    let parent_handle = parent_guard.handles.last().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {} has no pinned parent handle", path.display()),
+        )
+    })?;
+    let handle = match secure_fs::open_windows_relative_nofollow(
+        parent_handle.raw(),
+        name,
+        &absolute,
+        DELETE
+            | FILE_LIST_DIRECTORY
+            | FILE_TRAVERSE
+            | FILE_READ_ATTRIBUTES
+            | READ_CONTROL
+            | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        secure_fs::WindowsRelativeKind::Any,
+    ) {
+        Ok(handle) => handle,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = secure_fs::validate_windows_directory_handle(handle.raw(), &absolute) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to traverse link-like path {}: {err}",
+                absolute.display()
+            ),
+        ));
+    }
+    secure_fs::delete_windows_tree_handle(handle.raw(), &absolute)?;
+    // 关闭根目录句柄以完成删除标记（FileDispositionInfo/Ex）。
+    drop(handle);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4509,6 +5281,15 @@ mod tests {
         )));
         assert!(!body.contains("frame-src file:"));
         assert!(!index.contains("mail-body\" sandbox=\"allow"));
+        // body 内链接点击只能在 sandbox iframe 内尝试导航；外壳 CSP 的 frame-src file:
+        // 只允许同源本地预览文件，阻止 iframe 被导航到 https 等远程页面（顶层外壳不离开）。
+        assert!(SHELL_CSP
+            .split(';')
+            .any(|directive| directive.trim() == "frame-src file:"));
+        assert!(!SHELL_CSP.contains("frame-src *"));
+        assert!(!SHELL_CSP.contains("frame-src https:"));
+        assert!(IFRAME_TAG.contains("sandbox=\"\""));
+        assert!(!IFRAME_TAG.to_ascii_lowercase().contains("sandbox=\"allow"));
 
         let entries: Vec<String> = fs::read_dir(&account_dir)
             .unwrap()

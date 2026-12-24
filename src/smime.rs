@@ -1525,19 +1525,125 @@ enum RawPkcs7Kind<'a> {
     Oversized,
 }
 
-fn classify_raw_pkcs7(bytes: &[u8], max_bytes: usize) -> Option<RawPkcs7Kind<'_>> {
-    let kind = cms_content_info_kind(bytes)?;
-    if bytes.len() > max_bytes {
-        return Some(RawPkcs7Kind::Oversized);
-    }
-    Some(match kind {
-        CmsContentKind::EnvelopedData => RawPkcs7Kind::Enveloped,
-        CmsContentKind::SignedData => match signed_data_embedding(bytes) {
-            Some(true) => RawPkcs7Kind::Opaque(bytes),
-            Some(false) => RawPkcs7Kind::Detached,
-            None => return None,
-        },
+/// 内层/解密后原始载荷的显式三态分类：合法 CMS、已识别但畸形/不支持的 CMS、
+/// 普通非 CMS 内容。顶层已用 `Pkcs7PayloadKind::Invalid` 做同类 fail-closed 判定；
+/// 内层不能把前两者混为 `None` 后降级成正文或附件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RawPkcs7Classification<'a> {
+    Valid(RawPkcs7Kind<'a>),
+    Invalid(String),
+    NotCms,
+}
+
+/// 仅用于区分以 `0x30` 开头的二进制/畸形 DER 与正常文本（例如 ASCII `'0'` 开头正文）。
+fn pkcs7_bytes_look_like_plain_text(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        text.chars()
+            .all(|ch| !ch.is_control() || matches!(ch, '\r' | '\n' | '\t'))
     })
+}
+
+/// 兼容以 ASCII `'0'` 开头、其后紧跟完整合法 PKCS#7 DER 的纯文本（既有行为要求
+/// 整体按文本展示）；真正的 DER 顶层 SEQUENCE 不会带这个额外前缀字节。
+fn is_ascii_zero_prefixed_pkcs7(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&b'0')
+        && bytes.len() > 1
+        && bytes[1] == 0x30
+        && matches!(
+            classify_raw_pkcs7(&bytes[1..], usize::MAX),
+            RawPkcs7Classification::Valid(_)
+        )
+}
+
+fn classify_raw_pkcs7(bytes: &[u8], max_bytes: usize) -> RawPkcs7Classification<'_> {
+    // PKCS#7 ContentInfo 顶层必须是 DER SEQUENCE（0x30）。
+    if bytes.first() != Some(&0x30) {
+        return RawPkcs7Classification::NotCms;
+    }
+    let top = match ber_tlv(bytes, 0, 0) {
+        Some(top) => top,
+        None => {
+            if pkcs7_bytes_look_like_plain_text(bytes) || is_ascii_zero_prefixed_pkcs7(bytes) {
+                return RawPkcs7Classification::NotCms;
+            }
+            return RawPkcs7Classification::Invalid(
+                "PKCS#7 ContentInfo is malformed DER (truncated or invalid TLV)".to_string(),
+            );
+        }
+    };
+    if top.tag != 0x30 || top.next != bytes.len() {
+        if pkcs7_bytes_look_like_plain_text(bytes) || is_ascii_zero_prefixed_pkcs7(bytes) {
+            return RawPkcs7Classification::NotCms;
+        }
+        return RawPkcs7Classification::Invalid(
+            "PKCS#7 ContentInfo is malformed DER (trailing or incomplete data)".to_string(),
+        );
+    }
+    let children = match der_child_tlvs(top.value, 0, 1) {
+        Some(children) => children,
+        None => {
+            if pkcs7_bytes_look_like_plain_text(bytes) {
+                return RawPkcs7Classification::NotCms;
+            }
+            return RawPkcs7Classification::Invalid(
+                "PKCS#7 ContentInfo contains malformed DER children".to_string(),
+            );
+        }
+    };
+    let Some((first_tag, oid)) = children.first().copied() else {
+        return RawPkcs7Classification::NotCms;
+    };
+    if first_tag != 0x06 {
+        // 普通非 CMS DER（例如证书或其他 ASN.1 结构）保持非 CMS 语义。
+        return RawPkcs7Classification::NotCms;
+    }
+    let shape_ok = children.len() == 2 && children[1].0 == 0xa0 && !children[1].1.is_empty();
+    if oid == &DER_SIGNED_DATA_OID[2..] {
+        if !shape_ok {
+            return RawPkcs7Classification::Invalid(
+                "PKCS#7 SignedData ContentInfo is malformed".to_string(),
+            );
+        }
+        return match signed_data_embedding(bytes) {
+            Some(true) => {
+                if bytes.len() > max_bytes {
+                    RawPkcs7Classification::Valid(RawPkcs7Kind::Oversized)
+                } else {
+                    RawPkcs7Classification::Valid(RawPkcs7Kind::Opaque(bytes))
+                }
+            }
+            Some(false) => {
+                if bytes.len() > max_bytes {
+                    RawPkcs7Classification::Valid(RawPkcs7Kind::Oversized)
+                } else {
+                    RawPkcs7Classification::Valid(RawPkcs7Kind::Detached)
+                }
+            }
+            None => RawPkcs7Classification::Invalid(
+                "signature data is not a structurally valid PKCS#7 SignedData".to_string(),
+            ),
+        };
+    }
+    if oid == &DER_ENVELOPED_DATA_OID[2..] {
+        if !shape_ok {
+            return RawPkcs7Classification::Invalid(
+                "PKCS#7 EnvelopedData ContentInfo is malformed".to_string(),
+            );
+        }
+        if bytes.len() > max_bytes {
+            return RawPkcs7Classification::Valid(RawPkcs7Kind::Oversized);
+        }
+        return RawPkcs7Classification::Valid(RawPkcs7Kind::Enveloped);
+    }
+    // PKCS#7 OID 前缀 1.2.840.113549.1.7.*，或其余呈现 ContentInfo 形状
+    // （OID + 非空 [0] EXPLICIT）的输入，均视为已识别但不支持的 CMS 结构。
+    const PKCS7_OID_PREFIX: [u8; 8] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07];
+    if oid.starts_with(&PKCS7_OID_PREFIX) || shape_ok {
+        return RawPkcs7Classification::Invalid(
+            "PKCS#7 ContentInfo uses an unsupported/unknown content type OID".to_string(),
+        );
+    }
+    RawPkcs7Classification::NotCms
 }
 
 fn classify_normalized_der(der: Vec<u8>) -> Pkcs7PayloadKind {
@@ -3619,6 +3725,7 @@ impl<'a> InnerMimeParser<'a> {
             }
         };
         if decrypted.bytes.is_empty() {
+            push_inner_warning(out, "decrypted encrypted MIME content is empty".to_string());
             return Ok(());
         }
         if let Err(message) = self.parse_bytes_as_mime(&decrypted.bytes, depth + 1, out) {
@@ -3655,15 +3762,27 @@ impl<'a> InnerMimeParser<'a> {
             return match decoded {
                 Ok(None) => Ok(()),
                 Ok(Some(der)) => {
-                    let kind = cms_content_info_kind(&der);
-                    match kind {
-                        Some(CmsContentKind::SignedData) => {
-                            self.process_opaque_signed_der(&der, depth, out)
+                    let remaining = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
+                    match classify_raw_pkcs7(&der, remaining) {
+                        RawPkcs7Classification::Valid(RawPkcs7Kind::Oversized) => {
+                            self.note_byte_limit(out);
+                            Ok(())
                         }
-                        Some(CmsContentKind::EnvelopedData) => {
+                        RawPkcs7Classification::Valid(RawPkcs7Kind::Enveloped) => {
                             self.process_enveloped_der(&der, depth, out)
                         }
-                        None => {
+                        RawPkcs7Classification::Valid(RawPkcs7Kind::Opaque(_))
+                        | RawPkcs7Classification::Valid(RawPkcs7Kind::Detached) => {
+                            self.process_opaque_signed_der(&der, depth, out)
+                        }
+                        RawPkcs7Classification::Invalid(reason) => {
+                            push_inner_warning(
+                                out,
+                                format!("invalid nested S/MIME PKCS#7 content: {reason}"),
+                            );
+                            Ok(())
+                        }
+                        RawPkcs7Classification::NotCms => {
                             let label = if smime_type.is_empty() {
                                 "unknown".to_string()
                             } else {
@@ -3672,7 +3791,7 @@ impl<'a> InnerMimeParser<'a> {
                             push_inner_warning(
                                 out,
                                 format!(
-                                    "unsupported nested S/MIME content type: smime-type={label}"
+                                    "invalid nested S/MIME PKCS#7 content: smime-type={label} payload is not a PKCS#7 ContentInfo"
                                 ),
                             );
                             Ok(())
@@ -3680,6 +3799,7 @@ impl<'a> InnerMimeParser<'a> {
                     }
                 }
                 Err(message) => {
+                    // 声明为 PKCS#7 但解码/规范化失败时绝不能降级成附件或正文。
                     if smime_type == "enveloped-data" {
                         push_inner_warning(
                             out,
@@ -3692,7 +3812,7 @@ impl<'a> InnerMimeParser<'a> {
                             out,
                             format!("invalid signed-data MIME content: {message}"),
                         );
-                        return self.process_leaf(entity, &mime, &params, out, LeafMode::Auto);
+                        return Ok(());
                     }
                     let label = if smime_type.is_empty() {
                         "unknown".to_string()
@@ -3701,7 +3821,9 @@ impl<'a> InnerMimeParser<'a> {
                     };
                     push_inner_warning(
                         out,
-                        format!("unsupported nested S/MIME content type: smime-type={label}"),
+                        format!(
+                            "invalid nested S/MIME content: unsupported smime-type={label} ({message})"
+                        ),
                     );
                     Ok(())
                 }
@@ -4253,15 +4375,22 @@ impl<'a> InnerMimeParser<'a> {
         }
         let remaining = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
         match classify_raw_pkcs7(bytes, remaining) {
-            Some(RawPkcs7Kind::Oversized) => {
+            RawPkcs7Classification::Valid(RawPkcs7Kind::Oversized) => {
                 self.note_byte_limit(out);
                 return Ok(());
             }
-            Some(RawPkcs7Kind::Enveloped) => return self.process_enveloped_der(bytes, depth, out),
-            Some(RawPkcs7Kind::Opaque(_)) | Some(RawPkcs7Kind::Detached) => {
+            RawPkcs7Classification::Valid(RawPkcs7Kind::Enveloped) => {
+                return self.process_enveloped_der(bytes, depth, out)
+            }
+            RawPkcs7Classification::Valid(RawPkcs7Kind::Opaque(_))
+            | RawPkcs7Classification::Valid(RawPkcs7Kind::Detached) => {
                 return self.process_opaque_signed_der(bytes, depth, out)
             }
-            None => {}
+            RawPkcs7Classification::Invalid(reason) => {
+                push_inner_warning(out, format!("invalid S/MIME PKCS#7 content: {reason}"));
+                return Ok(());
+            }
+            RawPkcs7Classification::NotCms => {}
         }
         if !looks_like_mime(bytes) {
             return self.process_raw_text_bytes(bytes, out);
@@ -4285,15 +4414,22 @@ impl<'a> InnerMimeParser<'a> {
         }
         let remaining = self.limits.max_total_bytes.saturating_sub(self.total_bytes);
         match classify_raw_pkcs7(bytes, remaining) {
-            Some(RawPkcs7Kind::Oversized) => {
+            RawPkcs7Classification::Valid(RawPkcs7Kind::Oversized) => {
                 self.note_byte_limit(out);
                 return Ok(());
             }
-            Some(RawPkcs7Kind::Enveloped) => return self.process_enveloped_der(bytes, depth, out),
-            Some(RawPkcs7Kind::Opaque(_)) | Some(RawPkcs7Kind::Detached) => {
+            RawPkcs7Classification::Valid(RawPkcs7Kind::Enveloped) => {
+                return self.process_enveloped_der(bytes, depth, out)
+            }
+            RawPkcs7Classification::Valid(RawPkcs7Kind::Opaque(_))
+            | RawPkcs7Classification::Valid(RawPkcs7Kind::Detached) => {
                 return self.process_opaque_signed_der(bytes, depth, out)
             }
-            None => {}
+            RawPkcs7Classification::Invalid(reason) => {
+                push_inner_warning(out, format!("invalid S/MIME PKCS#7 content: {reason}"));
+                return Ok(());
+            }
+            RawPkcs7Classification::NotCms => {}
         }
         if !looks_like_mime(bytes) {
             return self.process_raw_text_bytes(bytes, out);
@@ -4374,7 +4510,7 @@ fn inspect_enveloped_payload(
     let mut parser = InnerMimeParser::new(config, runner, limits);
     let mut inner = InnerMime::default();
     let parsed = if decrypted.bytes.is_empty() {
-        Ok(())
+        Err("decrypted S/MIME payload is empty".to_string())
     } else {
         parser.parse_bytes_as_mime(&decrypted.bytes, 0, &mut inner)
     };
@@ -4442,38 +4578,50 @@ fn inspect_decrypted_payload_with_limits(
         };
     }
 
-    if let Some(kind) = classify_raw_pkcs7(decrypted, limits.max_total_bytes) {
-        match kind {
-            RawPkcs7Kind::Oversized => return oversized_inspected_payload(limits),
-            RawPkcs7Kind::Enveloped => {
-                return inspect_enveloped_payload(decrypted, config, runner, limits)
-            }
-            RawPkcs7Kind::Opaque(_) | RawPkcs7Kind::Detached => {
-                let opaque = verify_opaque_signed_data(decrypted, config, runner);
-                let mut parser = InnerMimeParser::new(config, runner, limits);
-                let mut inner = InnerMime::default();
-                let parsed = match &opaque.content {
-                    Some(content) => parser.parse_bytes_as_mime(content, 0, &mut inner),
-                    None => Ok(()),
-                };
-                finalize_inner(&mut inner);
-                let (body_text, warning) = match parsed {
-                    Ok(()) => (parser.derive_body_text(&mut inner), None),
-                    Err(message) => (
-                        None,
-                        Some(format!("failed to parse signed MIME content: {message}")),
-                    ),
-                };
-                return InspectedPayload {
-                    body_text,
-                    body_authoritative: true,
-                    verify: Some(opaque.outcome),
-                    warning,
-                    error: None,
-                    inner: Some(inner),
-                };
+    match classify_raw_pkcs7(decrypted, limits.max_total_bytes) {
+        RawPkcs7Classification::Valid(RawPkcs7Kind::Oversized) => {
+            return oversized_inspected_payload(limits)
+        }
+        RawPkcs7Classification::Valid(RawPkcs7Kind::Enveloped) => {
+            return inspect_enveloped_payload(decrypted, config, runner, limits)
+        }
+        RawPkcs7Classification::Valid(RawPkcs7Kind::Opaque(_))
+        | RawPkcs7Classification::Valid(RawPkcs7Kind::Detached) => {
+            let opaque = verify_opaque_signed_data(decrypted, config, runner);
+            let mut parser = InnerMimeParser::new(config, runner, limits);
+            let mut inner = InnerMime::default();
+            let parsed = match &opaque.content {
+                Some(content) => parser.parse_bytes_as_mime(content, 0, &mut inner),
+                None => Ok(()),
+            };
+            finalize_inner(&mut inner);
+            let (body_text, warning) = match parsed {
+                Ok(()) => (parser.derive_body_text(&mut inner), None),
+                Err(message) => (
+                    None,
+                    Some(format!("failed to parse signed MIME content: {message}")),
+                ),
+            };
+            return InspectedPayload {
+                body_text,
+                body_authoritative: true,
+                verify: Some(opaque.outcome),
+                warning,
+                error: None,
+                inner: Some(inner),
+            };
+        }
+        RawPkcs7Classification::Invalid(reason) => {
+            return InspectedPayload {
+                body_text: None,
+                body_authoritative: true,
+                verify: None,
+                warning: None,
+                error: Some(format!("invalid decrypted S/MIME PKCS#7 content: {reason}")),
+                inner: Some(InnerMime::default()),
             }
         }
+        RawPkcs7Classification::NotCms => {}
     }
 
     if !looks_like_mime(decrypted) {
@@ -4568,56 +4716,65 @@ fn inspect_decrypted_payload_with_limits(
             Err(message) => Err(message),
         };
         return match decoded {
-            Ok(der) => {
-                let kind = cms_content_info_kind(&der);
-                match kind {
-                    Some(CmsContentKind::SignedData) => {
-                        let opaque = verify_opaque_signed_data(&der, config, runner);
-                        let mut parser = InnerMimeParser::new(config, runner, limits);
-                        let mut inner = InnerMime::default();
-                        let parsed = match &opaque.content {
-                            Some(content) => parser.parse_bytes_as_mime(content, 0, &mut inner),
-                            None => Ok(()),
-                        };
-                        finalize_inner(&mut inner);
-                        let (body_text, warning) = match parsed {
-                            Ok(()) => (parser.derive_body_text(&mut inner), None),
-                            Err(message) => (
-                                None,
-                                Some(format!("failed to parse signed MIME content: {message}")),
-                            ),
-                        };
-                        InspectedPayload {
-                            body_text,
-                            body_authoritative: true,
-                            verify: Some(opaque.outcome),
-                            warning,
-                            error: None,
-                            inner: Some(inner),
-                        }
-                    }
-                    Some(CmsContentKind::EnvelopedData) => {
-                        inspect_enveloped_payload(&der, config, runner, limits)
-                    }
-                    None => {
-                        let label = if smime_type.is_empty() {
-                            "unknown".to_string()
-                        } else {
-                            smime_type
-                        };
-                        InspectedPayload {
-                            body_text: None,
-                            body_authoritative: true,
-                            verify: None,
-                            warning: None,
-                            error: Some(format!(
-                                "unsupported nested S/MIME content type: smime-type={label}"
-                            )),
-                            inner: Some(InnerMime::default()),
-                        }
+            Ok(der) => match classify_raw_pkcs7(&der, limits.max_total_bytes) {
+                RawPkcs7Classification::Valid(RawPkcs7Kind::Oversized) => {
+                    oversized_inspected_payload(limits)
+                }
+                RawPkcs7Classification::Valid(RawPkcs7Kind::Enveloped) => {
+                    inspect_enveloped_payload(&der, config, runner, limits)
+                }
+                RawPkcs7Classification::Valid(RawPkcs7Kind::Opaque(_))
+                | RawPkcs7Classification::Valid(RawPkcs7Kind::Detached) => {
+                    let opaque = verify_opaque_signed_data(&der, config, runner);
+                    let mut parser = InnerMimeParser::new(config, runner, limits);
+                    let mut inner = InnerMime::default();
+                    let parsed = match &opaque.content {
+                        Some(content) => parser.parse_bytes_as_mime(content, 0, &mut inner),
+                        None => Ok(()),
+                    };
+                    finalize_inner(&mut inner);
+                    let (body_text, warning) = match parsed {
+                        Ok(()) => (parser.derive_body_text(&mut inner), None),
+                        Err(message) => (
+                            None,
+                            Some(format!("failed to parse signed MIME content: {message}")),
+                        ),
+                    };
+                    InspectedPayload {
+                        body_text,
+                        body_authoritative: true,
+                        verify: Some(opaque.outcome),
+                        warning,
+                        error: None,
+                        inner: Some(inner),
                     }
                 }
-            }
+                RawPkcs7Classification::Invalid(reason) => InspectedPayload {
+                    body_text: None,
+                    body_authoritative: true,
+                    verify: None,
+                    warning: None,
+                    error: Some(format!("invalid nested S/MIME content: {reason}")),
+                    inner: Some(InnerMime::default()),
+                },
+                RawPkcs7Classification::NotCms => {
+                    let label = if smime_type.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        smime_type
+                    };
+                    InspectedPayload {
+                        body_text: None,
+                        body_authoritative: true,
+                        verify: None,
+                        warning: None,
+                        error: Some(format!(
+                            "invalid nested S/MIME PKCS#7 content: smime-type={label} payload is not a PKCS#7 ContentInfo"
+                        )),
+                        inner: Some(InnerMime::default()),
+                    }
+                }
+            },
             Err(message) => {
                 if smime_type.is_empty() || smime_type == "signed-data" {
                     InspectedPayload {
@@ -9036,6 +9193,201 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
                 "case={name} kind={kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn inner_and_decrypted_pkcs7_malformed_and_unknown_oid_fail_closed() {
+        let malformed_signed_data: Vec<u8> = vec![
+            0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x03, 0x02, 0x01, 0x00,
+        ];
+        let wrong_inner_tags: Vec<u8> = vec![
+            0x30, 0x17, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x0a, 0x30, 0x08, 0x02, 0x01, 0x01, 0x31, 0x00, 0x30, 0x00, 0x30, 0x00,
+        ];
+        let unknown_oid: Vec<u8> = vec![
+            0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ];
+        let malformed_cases: Vec<(&str, Vec<u8>)> = vec![
+            ("truncated-tlv", vec![0x30, 0x82, 0x01, 0x00, 0x06]),
+            (
+                "older-minimal-signed-data-without-signer-infos",
+                malformed_signed_data,
+            ),
+            ("signed-data-wrong-inner-tags", wrong_inner_tags),
+            ("unknown-content-info-oid", unknown_oid),
+        ];
+
+        for (name, bytes) in &malformed_cases {
+            let runner = no_command_runner();
+            let inspected = inspect_decrypted_payload_with_limits(
+                bytes,
+                &SmimeConfig::default(),
+                &runner,
+                InnerMimeLimits::default(),
+            );
+            assert!(
+                runner.calls().is_empty(),
+                "case={name} calls={:?}",
+                runner.calls()
+            );
+            assert!(inspected.error.is_some(), "case={name} error missing");
+            assert!(inspected.body_text.is_none(), "case={name}");
+            assert!(inspected.verify.is_none(), "case={name}");
+            let inner = inspected.inner.expect("inner");
+            assert!(inner.html.is_none(), "case={name}");
+            assert!(inner.text.is_none(), "case={name}");
+            assert!(inner.attachments.is_empty(), "case={name}");
+            assert!(inner.inline_parts.is_empty(), "case={name}");
+        }
+
+        // 裸 DER 进入内层解析同样只产生 warning，不降级为正文。
+        let runner = no_command_runner();
+        let inner = parse_inner_mime_content_with_limits(
+            &malformed_cases[1].1,
+            &SmimeConfig::default(),
+            &runner,
+            InnerMimeLimits::default(),
+        )
+        .expect("malformed nested DER is reported as warning");
+        assert!(runner.calls().is_empty(), "calls={:?}", runner.calls());
+        assert!(inner.html.is_none());
+        assert!(inner.text.is_none());
+        assert!(inner.attachments.is_empty());
+        assert!(inner.inline_parts.is_empty());
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("invalid S/MIME PKCS#7 content")));
+
+        // 嵌套 application/pkcs7-mime 声明 signed-data 但载荷畸形/未知 OID/解码失败时，
+        // 只能产生 warning，绝不能降级为附件或正文。
+        let nested_cases: Vec<(&str, String, &str)> = vec![
+            (
+                "malformed-signed-data",
+                base64::engine::general_purpose::STANDARD.encode(&malformed_cases[1].1),
+                "invalid nested S/MIME PKCS#7 content",
+            ),
+            (
+                "wrong-inner-tags",
+                base64::engine::general_purpose::STANDARD.encode(&malformed_cases[2].1),
+                "invalid nested S/MIME PKCS#7 content",
+            ),
+            (
+                "unknown-oid",
+                base64::engine::general_purpose::STANDARD.encode(&malformed_cases[3].1),
+                "invalid nested S/MIME PKCS#7 content",
+            ),
+            (
+                "invalid-base64",
+                "!!!!".to_string(),
+                "invalid signed-data MIME content",
+            ),
+            (
+                "non-cms-payload",
+                base64::engine::general_purpose::STANDARD.encode(b"not a CMS payload"),
+                "invalid signed-data MIME content",
+            ),
+        ];
+        for (name, body, expected_warning) in nested_cases {
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\n\
+Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{body}\r\n\
+--m--\r\n"
+            );
+            let runner = no_command_runner();
+            let inspected =
+                inspect_decrypted_payload(raw.as_bytes(), &SmimeConfig::default(), &runner);
+            assert!(
+                runner.calls().is_empty(),
+                "case={name} calls={:?}",
+                runner.calls()
+            );
+            assert!(
+                inspected.error.is_none(),
+                "case={name} error={:?}",
+                inspected.error
+            );
+            assert!(inspected.body_text.is_none(), "case={name}");
+            assert!(inspected.verify.is_none(), "case={name}");
+            let inner = inspected.inner.expect("inner");
+            assert!(inner.html.is_none(), "case={name}");
+            assert!(inner.text.is_none(), "case={name}");
+            assert!(inner.attachments.is_empty(), "case={name}");
+            assert!(inner.inline_parts.is_empty(), "case={name}");
+            assert!(
+                inner
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(expected_warning)),
+                "case={name} warnings={:?}",
+                inner.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn empty_decrypted_payload_is_reported_not_silent() {
+        let inspected =
+            inspect_decrypted_payload(b"", &SmimeConfig::default(), &no_command_runner());
+        assert!(inspected.body_text.is_none());
+        assert!(
+            inspected
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("empty")),
+            "error={:?}",
+            inspected.error
+        );
+
+        let env_name = "EAS_TEST_PFX_PW_EMPTY_ENVELOPE_ENV";
+        let (config, dir) = pfx_mock_config("empty-envelope", env_name);
+        let runner = pfx_decrypt_runner(Vec::new(), false);
+        let inspected =
+            inspect_decrypted_payload(&enveloped_data_content_info_der(), &config, &runner);
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert!(inspected.body_text.is_none());
+        assert!(
+            inspected
+                .warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("empty")),
+            "warning={:?}",
+            inspected.warning
+        );
+        let inner = inspected.inner.expect("inner");
+        assert!(inner.html.is_none());
+        assert!(inner.text.is_none());
+        assert!(inner.attachments.is_empty());
+
+        let der_b64 =
+            base64::engine::general_purpose::STANDARD.encode(enveloped_data_content_info_der());
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\n\
+Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{der_b64}\r\n\
+--m--\r\n"
+        );
+        let inspected = inspect_decrypted_payload(raw.as_bytes(), &config, &runner);
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert!(inspected.body_text.is_none());
+        let inner = inspected.inner.expect("inner");
+        assert!(inner.html.is_none());
+        assert!(inner.text.is_none());
+        assert!(inner.attachments.is_empty());
+        assert!(inner.inline_parts.is_empty());
+        assert!(inner
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("decrypted encrypted MIME content is empty")));
+
+        let _ = fs::remove_dir_all(&dir);
+        std::env::remove_var(env_name);
     }
 
     #[test]

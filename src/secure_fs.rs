@@ -1024,6 +1024,664 @@ fn write_private_file_windows(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// 句柄相对操作时只允许单个文件名组件，拒绝路径分隔符、NUL、`.`/`..` 与 ADS。
+#[cfg(windows)]
+fn windows_relative_name(name: &std::ffi::OsStr, display: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let units: Vec<u16> = name.encode_wide().collect();
+    if units.is_empty()
+        || units.len() > 255
+        || units.iter().any(|unit| {
+            *unit == 0 || *unit == b'/' as u16 || *unit == b'\\' as u16 || *unit == b':' as u16
+        })
+        || units == [b'.' as u16]
+        || units == [b'.' as u16, b'.' as u16]
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid relative child name for {}", display.display()),
+        ));
+    }
+    Ok(units)
+}
+
+#[cfg(windows)]
+fn ntstatus_to_io_error(status: i32) -> std::io::Error {
+    let code = unsafe { windows_sys::Win32::Foundation::RtlNtStatusToDosError(status) };
+    std::io::Error::from_raw_os_error(code as i32)
+}
+
+/// 以 `OBJECT_ATTRIBUTES.RootDirectory` 打开/创建单层相对子对象。
+///
+/// 相对根句柄由调用方全程持有且不共享 DELETE；最终组件总是带
+/// `FILE_OPEN_REPARSE_POINT`，调用方必须随后在同一句柄上校验类型/reparse 标志。
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn nt_create_relative(
+    parent: windows_sys::Win32::Foundation::HANDLE,
+    name: &std::ffi::OsStr,
+    display: &Path,
+    desired_access: u32,
+    share_mode: u32,
+    disposition: u32,
+    create_options: u32,
+    file_attributes: u32,
+    security_descriptor: *const core::ffi::c_void,
+) -> std::io::Result<WindowsHandle> {
+    use std::ptr;
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::NtCreateFile;
+    use windows_sys::Win32::Foundation::UNICODE_STRING;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut name_units = windows_relative_name(name, display)?;
+    let name_bytes = name_units.len() * 2;
+    let unicode = UNICODE_STRING {
+        Length: name_bytes as u16,
+        MaximumLength: name_bytes as u16,
+        Buffer: name_units.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent,
+        ObjectName: &unicode,
+        Attributes: 0,
+        SecurityDescriptor: security_descriptor,
+        SecurityQualityOfService: ptr::null(),
+    };
+    let mut io_status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut raw = 0;
+    let status = unsafe {
+        NtCreateFile(
+            &mut raw,
+            desired_access,
+            &attributes,
+            &mut io_status,
+            ptr::null(),
+            file_attributes,
+            share_mode,
+            disposition,
+            create_options,
+            ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        let err = ntstatus_to_io_error(status);
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("failed to open relative child {}: {err}", display.display()),
+        ));
+    }
+    if raw == 0 || raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::other(format!(
+            "relative open of {} returned an invalid handle",
+            display.display()
+        )));
+    }
+    Ok(WindowsHandle { handle: raw })
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsRelativeKind {
+    Any,
+    File,
+    Directory,
+}
+
+/// 从已固定父目录句柄相对打开对象，最终组件不跟随 reparse point。
+#[cfg(windows)]
+pub(crate) fn open_windows_relative_nofollow(
+    parent: windows_sys::Win32::Foundation::HANDLE,
+    name: &std::ffi::OsStr,
+    display: &Path,
+    desired_access: u32,
+    share_mode: u32,
+    kind: WindowsRelativeKind,
+) -> std::io::Result<WindowsHandle> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+
+    let mut options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    match kind {
+        WindowsRelativeKind::Any => {}
+        WindowsRelativeKind::File => options |= FILE_NON_DIRECTORY_FILE,
+        WindowsRelativeKind::Directory => options |= FILE_DIRECTORY_FILE,
+    }
+    nt_create_relative(
+        parent,
+        name,
+        display,
+        desired_access,
+        share_mode,
+        FILE_OPEN,
+        options,
+        0,
+        std::ptr::null(),
+    )
+}
+
+/// 相对已固定父目录句柄创建私有子目录并返回其句柄。
+///
+/// 返回的句柄带 DELETE 权限且共享模式不含 DELETE，作为临时目录句柄全程持有：
+/// 既可用于后续句柄相对写入/rename，也阻止其他句柄替换或重命名该目录。
+#[cfg(windows)]
+pub(crate) fn create_windows_private_relative_dir(
+    parent: windows_sys::Win32::Foundation::HANDLE,
+    name: &std::ffi::OsStr,
+    display: &Path,
+) -> std::io::Result<WindowsHandle> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+    };
+
+    let descriptor = private_security_descriptor(true)?;
+    let desired_access = DELETE
+        | FILE_LIST_DIRECTORY
+        | FILE_ADD_FILE
+        | FILE_ADD_SUBDIRECTORY
+        | FILE_TRAVERSE
+        | FILE_READ_ATTRIBUTES
+        | READ_CONTROL
+        | WRITE_DAC
+        | SYNCHRONIZE;
+    let handle = nt_create_relative(
+        parent,
+        name,
+        display,
+        desired_access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_CREATE,
+        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        FILE_ATTRIBUTE_DIRECTORY,
+        descriptor.0,
+    )?;
+    let result = (|| -> std::io::Result<()> {
+        validate_windows_directory_handle(handle.raw(), display)?;
+        tighten_windows_handle_permissions(handle.raw(), true, display)?;
+        validate_windows_directory_handle(handle.raw(), display)
+    })();
+    if let Err(err) = result {
+        let _ = mark_windows_handle_delete(handle.raw(), display);
+        return Err(err);
+    }
+    Ok(handle)
+}
+
+/// 通过已固定父目录句柄新建私有文件，校验非 reparse/普通文件并在同一句柄写入。
+#[cfg(windows)]
+pub(crate) fn write_private_file_relative_windows(
+    parent: windows_sys::Win32::Foundation::HANDLE,
+    name: &std::ffi::OsStr,
+    display: &Path,
+    bytes: &[u8],
+) -> Result<()> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_NORMAL, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+    };
+
+    let descriptor = private_security_descriptor(false).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to create temp file {}: {err}", display.display()),
+        ))
+    })?;
+    let dacl = descriptor_dacl(&descriptor).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to create temp file {}: {err}", display.display()),
+        ))
+    })?;
+    let handle = nt_create_relative(
+        parent,
+        name,
+        display,
+        GENERIC_WRITE | READ_CONTROL | WRITE_DAC | DELETE | SYNCHRONIZE,
+        0,
+        FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        FILE_ATTRIBUTE_NORMAL,
+        descriptor.0,
+    )
+    .map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to create temp file {}: {err}", display.display()),
+        ))
+    })?;
+    let raw_handle = handle.raw();
+    let mut file = handle.into_file();
+    if let Err(err) = validate_windows_regular_file_handle(raw_handle, display) {
+        let _ = mark_windows_handle_delete(raw_handle, display);
+        drop(file);
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to verify temp file {}: {err}", display.display()),
+        )));
+    }
+    if let Err(err) = apply_private_acl_handle(raw_handle, dacl) {
+        let _ = mark_windows_handle_delete(raw_handle, display);
+        drop(file);
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to set private ACL on {}: {err}", display.display()),
+        )));
+    }
+    if let Err(err) = verify_windows_private_acl_handle(raw_handle, false, display) {
+        let _ = mark_windows_handle_delete(raw_handle, display);
+        drop(file);
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to verify private ACL on {}: {err}",
+                display.display()
+            ),
+        )));
+    }
+    if let Err(err) = file.write_all(bytes) {
+        let _ = mark_windows_handle_delete(raw_handle, display);
+        drop(file);
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to write temp file {}: {err}", display.display()),
+        )));
+    }
+    if let Err(err) = file.flush() {
+        let _ = mark_windows_handle_delete(raw_handle, display);
+        drop(file);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// 通过已固定父目录句柄读取普通子文件（拒绝 reparse/目录/设备，并限制最大字节数）。
+#[cfg(windows)]
+pub(crate) fn read_windows_relative_regular_file(
+    parent: windows_sys::Win32::Foundation::HANDLE,
+    name: &std::ffi::OsStr,
+    display: &Path,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+        SYNCHRONIZE,
+    };
+
+    let handle = open_windows_relative_nofollow(
+        parent,
+        name,
+        display,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        WindowsRelativeKind::File,
+    )?;
+    validate_windows_regular_file_handle(handle.raw(), display)?;
+    let info = windows_handle_info(handle.raw(), display)?;
+    let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
+    if size > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "relative file {} exceeds {} bytes",
+                display.display(),
+                max_bytes
+            ),
+        ));
+    }
+    let mut file = handle.into_file();
+    let mut bytes = Vec::with_capacity(size as usize);
+    (&mut file)
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "relative file {} grew beyond {} bytes while reading",
+                display.display(),
+                max_bytes
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// 枚举目录句柄下的直接子项名称（`FileIdBothDirectoryInfo`），不通过路径解析。
+#[cfg(windows)]
+fn enumerate_windows_directory_names(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    display: &Path,
+) -> std::io::Result<Vec<std::ffi::OsString>> {
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdBothDirectoryInfo, GetFileInformationByHandleEx, FILE_ID_BOTH_DIR_INFO,
+    };
+
+    // 8 字节对齐，足够容纳单次返回的多个 FILE_ID_BOTH_DIR_INFO。
+    let mut buffer = vec![0u64; 8192];
+    let byte_len = buffer.len() * std::mem::size_of::<u64>();
+    let mut names = Vec::new();
+    let name_offset = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+    loop {
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdBothDirectoryInfo,
+                buffer.as_mut_ptr().cast(),
+                byte_len as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                break;
+            }
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!("failed to enumerate directory {}: {err}", display.display()),
+            ));
+        }
+        let base = buffer.as_ptr() as *const u8;
+        let mut offset = 0usize;
+        loop {
+            if offset
+                .checked_add(name_offset)
+                .is_none_or(|end| end > byte_len)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "directory enumeration returned a truncated entry for {}",
+                        display.display()
+                    ),
+                ));
+            }
+            let info = unsafe { &*(base.add(offset) as *const FILE_ID_BOTH_DIR_INFO) };
+            let name_bytes = info.FileNameLength as usize;
+            if !name_bytes.is_multiple_of(2)
+                || offset
+                    .checked_add(name_offset)
+                    .and_then(|start| start.checked_add(name_bytes))
+                    .is_none_or(|end| end > byte_len)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "directory enumeration returned an invalid name length for {}",
+                        display.display()
+                    ),
+                ));
+            }
+            let units = unsafe {
+                std::slice::from_raw_parts(
+                    base.add(offset + name_offset) as *const u16,
+                    name_bytes / 2,
+                )
+            };
+            let name = OsString::from_wide(units);
+            if !name.is_empty() && name != OsStr::new(".") && name != OsStr::new("..") {
+                names.push(name);
+            }
+            let next = info.NextEntryOffset as usize;
+            if next == 0 {
+                break;
+            }
+            if !next.is_multiple_of(8)
+                || offset
+                    .checked_add(next)
+                    .is_none_or(|next_offset| next_offset >= byte_len)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "directory enumeration returned an invalid next offset for {}",
+                        display.display()
+                    ),
+                ));
+            }
+            offset += next;
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(windows)]
+pub(crate) fn list_windows_directory_names(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    display: &Path,
+) -> std::io::Result<Vec<std::ffi::OsString>> {
+    enumerate_windows_directory_names(handle, display)
+}
+
+/// 标记句柄对象在关闭时删除；优先 POSIX 语义，旧系统回退经典 FileDispositionInfo。
+#[cfg(windows)]
+fn mark_windows_handle_delete(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    display: &Path,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    };
+
+    let info_ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfoEx,
+            (&info_ex as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let ex_err = std::io::Error::last_os_error();
+    if matches!(
+        ex_err.raw_os_error(),
+        Some(code)
+            if code == ERROR_INVALID_PARAMETER as i32
+                || code == ERROR_NOT_SUPPORTED as i32
+                || code == ERROR_INVALID_FUNCTION as i32
+    ) {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                (&info as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("failed to mark {} for deletion: {err}", display.display()),
+        ));
+    }
+    Err(std::io::Error::new(
+        ex_err.kind(),
+        format!(
+            "failed to mark {} for deletion: {ex_err}",
+            display.display()
+        ),
+    ))
+}
+
+#[cfg(windows)]
+fn reject_windows_non_disk(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    path: &Path,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path {} is not a disk file or directory", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+const MAX_WINDOWS_DELETE_DEPTH: usize = 128;
+
+/// 递归标记目录句柄下全部子项删除；不跟随 reparse point（链接本身按句柄删除）。
+#[cfg(windows)]
+fn delete_windows_directory_children(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    display: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL,
+        SYNCHRONIZE,
+    };
+
+    if depth > MAX_WINDOWS_DELETE_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "directory tree {} exceeds cleanup depth limit {}",
+                display.display(),
+                MAX_WINDOWS_DELETE_DEPTH
+            ),
+        ));
+    }
+    for name in enumerate_windows_directory_names(handle, display)? {
+        let child_display = display.join(&name);
+        let child = match open_windows_relative_nofollow(
+            handle,
+            &name,
+            &child_display,
+            DELETE
+                | FILE_LIST_DIRECTORY
+                | FILE_TRAVERSE
+                | FILE_READ_ATTRIBUTES
+                | READ_CONTROL
+                | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            WindowsRelativeKind::Any,
+        ) {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let info = windows_handle_info(child.raw(), &child_display)?;
+        reject_windows_non_disk(child.raw(), &child_display)?;
+        let attributes = info.dwFileAttributes;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        {
+            delete_windows_directory_children(child.raw(), &child_display, depth + 1)?;
+        }
+        // reparse point 只标记链接对象本身，绝不递归进入其目标。
+        mark_windows_handle_delete(child.raw(), &child_display)?;
+        drop(child);
+    }
+    Ok(())
+}
+
+/// 通过已打开目录句柄删除整棵子树；调用方关闭句柄后根目录随之删除。
+///
+/// 全程只使用句柄枚举与相对打开，不按路径复查后再删除，因此不存在 reparse/junction
+/// 交换窗口；根句柄必须已校验为非 reparse 的真实目录。
+#[cfg(windows)]
+pub(crate) fn delete_windows_tree_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    display: &Path,
+) -> std::io::Result<()> {
+    validate_windows_directory_handle(handle, display)?;
+    delete_windows_directory_children(handle, display, 0)?;
+    mark_windows_handle_delete(handle, display)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_handle_identity(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    display: &Path,
+) -> std::io::Result<(u32, u64)> {
+    let info = windows_handle_info(handle, display)?;
+    Ok((
+        info.dwVolumeSerialNumber,
+        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+    ))
+}
+
+/// 用 `SetFileInformationByHandle(FileRenameInfo)` 把已打开对象相对固定根目录重命名。
+///
+/// 仅以 `new_name` 作为相对目标名，`ReplaceIfExists = false`；不解析源或目标的裸路径。
+#[cfg(windows)]
+pub(crate) fn rename_windows_handle_relative(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    root_directory: windows_sys::Win32::Foundation::HANDLE,
+    new_name: &std::ffi::OsStr,
+    display: &Path,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+    };
+
+    let units = windows_relative_name(new_name, display)?;
+    let name_bytes = units.len() * 2;
+    let filename_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    // 末尾多留一个 WCHAR 的零终止空间；FileNameLength 不计入终止符。
+    let total_bytes = filename_offset + name_bytes + 2;
+    let mut buffer = vec![0u64; total_bytes.div_ceil(std::mem::size_of::<u64>())];
+    let info = buffer.as_mut_ptr() as *mut FILE_RENAME_INFO;
+    unsafe {
+        // Vec<u64> 初始为零，ReplaceIfExists（union 首字段）保持 false。
+        (*info).RootDirectory = root_directory;
+        (*info).FileNameLength = name_bytes as u32;
+        let target = (buffer.as_mut_ptr() as *mut u8).add(filename_offset) as *mut u16;
+        std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
+    }
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileRenameInfo,
+            buffer.as_ptr().cast(),
+            total_bytes as u32,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            err.kind(),
+            format!("failed to rename handle to {}: {err}", display.display()),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn apply_private_acl(path: &Path) -> std::io::Result<()> {
     use std::ptr;
