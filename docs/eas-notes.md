@@ -249,3 +249,22 @@
   - `send --eml` From 不符：exit 1、stdout 空、stderr 含建议；`send --eml --fix-from` 自发自收：`sent=true`、`from_corrected=true`、`bcc_count=1`、附件 `["hello.txt"]`，输出不含 Bcc 显示名/正文；收件箱回读 raw MIME 1106B：From 为当前账号、无其它 From、正文保留、附件 base64 保留、无 `Bcc` 头、无 `HiddenBccName`。
   - 清理：测试草稿/收件邮件逐封永久删除，sync 后前缀残留为空；计数恢复 Inbox 186 / Draft 8 / Sent 12 / Trash 0；真实 Windows DB/配置 mtime/大小未变；临时脚本、样本、结果目录与构建日志已删除。未使用交互式桌面会话。
 - **结论**：P13 在 Windows 上的功能与 P13 测试通过；整仓全量测试/clippy 的失败项属于既有 P15 Windows 兼容问题，需在 P15 Windows 验收/修复中处理，不属于 P13 代码路径。
+
+## P15 Windows 兼容验收（2026-12-24）
+
+目的：在 4090-1wt（Windows 11 Pro，Rust 1.98.1 MSVC，离线 vendor）上验证 P15 读信双模式与 `--open` 预览的 Windows 兼容性（当前 main `609d9fa`）。SSH 非交互会话无法访问 Credential Manager（Windows 1312），在线交互验证由用户在桌面会话执行；测试期间未把真实邮件内容或凭据写入仓库。
+
+- **离线门禁**：当前 main `609d9fa` 源码经 tar 传输到 4090-1wt，使用本机离线 vendor 构建。Strawberry OpenSSL 的编译期 `OPENSSLDIR` 损坏，测试时设置 `OPENSSL_CONF=NUL`（环境绕过，非代码缺陷）。`cargo fmt --all -- --check`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked`、`cargo build --release --offline --locked`、`cargo test --offline --locked`（单元 925 + CLI 28）全部通过；`eas-cli.exe --version`、`read --help` 正常。
+- **修复的 Windows 兼容问题**（`609d9fa`）：
+  - Windows 读取受保护 DACL 返回 `D:PAI(...)` 而期望 `D:P(...)`，导致预览目录 25 项失败；新增 `normalize_private_dacl_sddl` 规范化 `AI` 继承标志（仍要求 `P` 保护标志），并补 Windows 单测。
+  - 私有临时文件句柄缺 `FILE_READ_ATTRIBUTES` 导致 `GetFileInformationByHandle` 拒绝访问；创建句柄补该访问权限。
+  - 启动清理复核最终目录是否存在时，`open_windows_relative_nofollow` 带 `FILE_SYNCHRONOUS_IO_NONALERT` 但缺 `SYNCHRONIZE`，返回 `ERROR_INVALID_PARAMETER`；打开/查询访问补 `SYNCHRONIZE`。
+  - Win32 `SetFileInformationByHandle(FileRenameInfo)` 拒绝非空 `RootDirectory`（`os error 87`）；相对根句柄重命名改用原生 `NtSetInformationFile(FileRenameInformation)`。
+  - `detached_fetch_reverifies_with_real_verify_signed_bytes_using_html_candidate` 在 Windows 上因未配置 pfx 走原生证书库分支绕过注入的 openssl 命令而失败；测试内设置 `pfx_path` 强制走可注入命令路径（仅测试改动）。
+- **真机离线/降级验证**（SSH 非交互，release exe）：
+  - `read 6` 默认 human、`read 6 --agent`、`read 14 --agent`（S/MIME signed）均 exit 0；无凭据时 signed 输出 `status=unverified` 与 warning，JSON schema 字段完整。
+  - `read 6 --open --print-path` 输出单行 `index.html` 绝对路径、exit 0；预览目录生成 `index.html`/`body.html`/`.eas-cli-preview.json`，marker 的 `account_hash`/`message_id`/`server_id_hash` 与目录一致；`icacls` 验证目录仅当前用户/SYSTEM/Administrators 且带 `(OI)(CI)` 继承、文件无继承；重复生成后无 `.tmp`/`.old` 残留。
+  - `read 6 --open` 经 `ShellExecuteW` 成功拉起 Chrome 并输出 `opened: <index.html>`（SSH 会话中进程随后关闭）；HTML 缺失/凭据解析失败走降级路径 warning + exit 0。
+- **交互桌面会话（用户执行）**：`read 6 --open`、`read 6 --open --allow-remote`、`read 6 --agent`、`read 14 --agent`、`read 6 --open --print-path` 完成。主控复核消息 6 预览产物：`body.html` 245173 B（在线 HTML 已 Fetch）、1 张 `data:image/` 内嵌图、0 个 `<script>`/`<iframe>`、CSP 仍存在；`index.html` 含 `sandbox=""` 的 `mail-body` iframe；预览目录 3 个文件、marker 一致、无 `.tmp`/`.old`。
+- **限制**：Windows 本机 `CurrentUser\My` 证书库为空，S/MIME 加密邮件未在本机解密验收（由离线测试与 P10 原生证书库验收覆盖）；在线 S/MIME signed 验签输出未单独落盘。临时测试目录、预览目录与浏览器进程待清理。
+- **结论**：P15 的 Windows 离线门禁、预览目录 ACL/marker/清理、`--print-path`、`ShellExecuteW` 启动与交互桌面在线预览均通过；Windows 兼容修复已提交 `609d9fa`。
