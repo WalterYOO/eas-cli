@@ -64,7 +64,8 @@ fn local_content_available(message: &StoredMessage, kind: Option<SmimeKind>) -> 
         .body_html
         .as_deref()
         .is_some_and(is_non_whitespace_html);
-    let local_smime = kind.is_some() && smime_service::has_local_smime_attachment(message);
+    let local_smime =
+        kind.is_some_and(|kind| smime_service::has_local_smime_candidate(message, kind));
     body_text || body_html || local_smime
 }
 
@@ -216,11 +217,67 @@ pub fn load_p15_content(
                     let initial_fetched = loaded.fetched;
                     let initial_from_local = loaded.from_local;
                     match loaded.bytes {
-                        Ok(bytes) => {
-                            let payload_kind = smime::classify_top_level_pkcs7_payload(
+                        Ok(mut bytes) => {
+                            let mut fetched = initial_fetched;
+                            let mut from_local = initial_from_local;
+                            let mut payload_kind = smime::classify_top_level_pkcs7_payload(
                                 &bytes,
                                 smime::MAX_MIME_TOTAL_BYTES,
                             );
+                            // --fetch 且本地缓存分类为 Invalid：先绕过本地缓存重取并重新分类；
+                            // 只有重取失败或重取后仍无效才进入 fail-closed。非 --fetch 保持原行为。
+                            let initial_invalid = if force_fetch && from_local {
+                                match &payload_kind {
+                                    smime::Pkcs7PayloadKind::Invalid(message) => {
+                                        Some(message.clone())
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(initial_message) = initial_invalid {
+                                match load_smime_or_degrade(
+                                    services,
+                                    store,
+                                    expected,
+                                    &current,
+                                    hint_kind,
+                                    SmimeLoadMode::NetworkOnly,
+                                )? {
+                                    LoadSmimeStep::Degraded(outcome) => {
+                                        let detail = format!(
+                                            "{initial_message}; failed to refetch S/MIME attachment for message {}: {}",
+                                            current.server_id,
+                                            outcome.result.error.as_deref().unwrap_or(
+                                                "failed to resolve credentials or fetch attachment"
+                                            )
+                                        );
+                                        payload_kind = smime::Pkcs7PayloadKind::Invalid(detail);
+                                    }
+                                    LoadSmimeStep::Loaded(refetched) => {
+                                        fetched = refetched.fetched;
+                                        from_local = refetched.from_local;
+                                        match refetched.bytes {
+                                            Ok(new_bytes) => {
+                                                bytes = new_bytes;
+                                                payload_kind =
+                                                    smime::classify_top_level_pkcs7_payload(
+                                                        &bytes,
+                                                        smime::MAX_MIME_TOTAL_BYTES,
+                                                    );
+                                            }
+                                            Err(err) => {
+                                                payload_kind =
+                                                    smime::Pkcs7PayloadKind::Invalid(format!(
+                                                        "{initial_message}; failed to refetch S/MIME attachment for message {}: {err}",
+                                                        current.server_id
+                                                    ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             match payload_kind {
                                 smime::Pkcs7PayloadKind::Enveloped => {
                                     authoritative_inner = true;
@@ -231,8 +288,8 @@ pub fn load_p15_content(
                                         &current,
                                         hint_kind,
                                         &bytes,
-                                        initial_fetched,
-                                        initial_from_local,
+                                        fetched,
+                                        from_local,
                                         force_fetch,
                                     )?;
                                     smime_result = Some(outcome.result);
@@ -247,8 +304,8 @@ pub fn load_p15_content(
                                         &current,
                                         hint_kind,
                                         &bytes,
-                                        initial_fetched,
-                                        initial_from_local,
+                                        fetched,
+                                        from_local,
                                         force_fetch,
                                     )?;
                                     smime_result = Some(outcome.result);
@@ -261,7 +318,7 @@ pub fn load_p15_content(
                                         &mut current,
                                         hint_kind,
                                         &bytes,
-                                        initial_fetched,
+                                        fetched,
                                         force_fetch,
                                         &mut warnings,
                                         &mut truncated,
@@ -1344,6 +1401,311 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
                     content.warnings
                 );
             }
+        }
+    }
+
+    #[test]
+    fn force_fetch_refetches_corrupt_local_smime_and_processes_valid_server_payload() {
+        let corrupt = b"\x30\x82\x01\x00fake-der".to_vec();
+
+        // 加密提示：本地 LocalOnly 损坏 → NetworkOnly 重取到有效 enveloped → 直接解密。
+        let (_db, store, folder_id) = setup("corrupt-local-encrypted-refetch");
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:corrupt-enc",
+            Some("outer plain"),
+            "full",
+            Some(("<p>outer html</p>", "full")),
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "1:corrupt-enc:1", Some(10))],
+        );
+        let mock = MockP15::new();
+        let valid_enc = enveloped_der();
+        let local_corrupt = corrupt.clone();
+        let network_valid = valid_enc.clone();
+        *mock.load.borrow_mut() = Box::new(move |kind, mode| {
+            assert_eq!(kind, SmimeKind::Encrypted);
+            match mode {
+                SmimeLoadMode::LocalOnly => Ok(SmimeBytes {
+                    bytes: Ok(local_corrupt.clone()),
+                    fetched: false,
+                    from_local: true,
+                }),
+                SmimeLoadMode::NetworkOnly => Ok(SmimeBytes {
+                    bytes: Ok(network_valid.clone()),
+                    fetched: true,
+                    from_local: false,
+                }),
+                other => panic!("unexpected load mode {other:?}"),
+            }
+        });
+        *mock.decrypt.borrow_mut() = Box::new(move |bytes, fetched| {
+            assert_eq!(bytes, valid_enc.as_slice());
+            assert!(fetched);
+            inner_html_outcome(
+                SmimeKind::Encrypted,
+                SmimeStatus::Decrypted,
+                "<p>valid server inner</p>",
+                true,
+            )
+        });
+        *mock.fetch.borrow_mut() =
+            Box::new(|_, _, _, _| panic!("authoritative encrypted must not fetch outer Type=2"));
+        let content = load_p15_content(&store, &identity, true, &mock).unwrap();
+        assert!(mock.fetch_calls.borrow().is_empty());
+        assert_eq!(
+            mock.load_calls.borrow().as_slice(),
+            &[
+                (SmimeKind::Encrypted, SmimeLoadMode::LocalOnly),
+                (SmimeKind::Encrypted, SmimeLoadMode::NetworkOnly)
+            ]
+        );
+        assert!(content.authoritative_inner);
+        assert_eq!(content.body_html(), Some("<p>valid server inner</p>"));
+        assert!(content.smime.as_ref().unwrap().error.as_deref().is_none());
+
+        // 签名提示：本地 LocalPreferred 损坏 → NetworkOnly 重取到有效 opaque → 验签。
+        let (_db, store, folder_id) = setup("corrupt-local-signed-refetch");
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:corrupt-signed",
+            Some("outer plain"),
+            "full",
+            Some(("<p>outer html</p>", "full")),
+            Some("signed"),
+            vec![attachment("smime.p7s", "1:corrupt-signed:1", Some(10))],
+        );
+        let mock = MockP15::new();
+        let valid_signed = opaque_signed_der();
+        let local_corrupt = corrupt.clone();
+        let network_valid = valid_signed.clone();
+        *mock.load.borrow_mut() = Box::new(move |kind, mode| {
+            assert_eq!(kind, SmimeKind::Signed);
+            match mode {
+                SmimeLoadMode::LocalPreferred => Ok(SmimeBytes {
+                    bytes: Ok(local_corrupt.clone()),
+                    fetched: false,
+                    from_local: true,
+                }),
+                SmimeLoadMode::NetworkOnly => Ok(SmimeBytes {
+                    bytes: Ok(network_valid.clone()),
+                    fetched: true,
+                    from_local: false,
+                }),
+                other => panic!("unexpected load mode {other:?}"),
+            }
+        });
+        *mock.verify.borrow_mut() = Box::new(move |_, bytes, fetched| {
+            assert_eq!(bytes, valid_signed.as_slice());
+            assert!(fetched);
+            inner_html_outcome(
+                SmimeKind::Signed,
+                SmimeStatus::Verified,
+                "<p>valid server opaque</p>",
+                true,
+            )
+        });
+        *mock.fetch.borrow_mut() =
+            Box::new(|_, _, _, _| panic!("authoritative signed must not fetch outer Type=2"));
+        let content = load_p15_content(&store, &identity, true, &mock).unwrap();
+        assert!(mock.fetch_calls.borrow().is_empty());
+        assert_eq!(
+            mock.load_calls.borrow().as_slice(),
+            &[
+                (SmimeKind::Signed, SmimeLoadMode::LocalPreferred),
+                (SmimeKind::Signed, SmimeLoadMode::NetworkOnly)
+            ]
+        );
+        assert!(content.authoritative_inner);
+        assert_eq!(content.body_html(), Some("<p>valid server opaque</p>"));
+        assert!(content.smime.as_ref().unwrap().error.as_deref().is_none());
+    }
+
+    #[test]
+    fn force_fetch_refetch_failure_or_still_invalid_fails_closed_without_outer() {
+        let corrupt = b"\x30\x82\x01\x00fake-der".to_vec();
+
+        // 重取失败：fail-closed，不展示本地损坏结果或外层正文。
+        let (_db, store, folder_id) = setup("corrupt-refetch-fail");
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:refetch-fail",
+            Some("outer plain"),
+            "full",
+            Some(("<p>outer html</p>", "full")),
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "1:refetch-fail:1", Some(10))],
+        );
+        let mock = MockP15::new();
+        let local_corrupt = corrupt.clone();
+        *mock.load.borrow_mut() = Box::new(move |_, mode| match mode {
+            SmimeLoadMode::LocalOnly => Ok(SmimeBytes {
+                bytes: Ok(local_corrupt.clone()),
+                fetched: false,
+                from_local: true,
+            }),
+            SmimeLoadMode::NetworkOnly => Ok(SmimeBytes {
+                bytes: Err(Error::Protocol("fetch failed".to_string())),
+                fetched: true,
+                from_local: false,
+            }),
+            other => panic!("unexpected load mode {other:?}"),
+        });
+        *mock.fetch.borrow_mut() = Box::new(|_, _, _, _| {
+            panic!("refetch failure must remain fail-closed without outer Type=2")
+        });
+        let content = load_p15_content(&store, &identity, true, &mock).unwrap();
+        assert!(mock.fetch_calls.borrow().is_empty());
+        assert_eq!(
+            mock.load_calls.borrow().as_slice(),
+            &[
+                (SmimeKind::Encrypted, SmimeLoadMode::LocalOnly),
+                (SmimeKind::Encrypted, SmimeLoadMode::NetworkOnly)
+            ]
+        );
+        assert!(content.authoritative_inner);
+        assert_eq!(content.body_html(), None);
+        assert_eq!(content.body_text(), None);
+        let error = content
+            .smime
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("");
+        assert!(error.contains("failed to refetch"), "error={error}");
+
+        // 重取后仍无效：同样 fail-closed，不降级为外层正文或验签。
+        let (_db, store, folder_id) = setup("corrupt-refetch-invalid");
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:refetch-invalid",
+            Some("outer plain"),
+            "full",
+            Some(("<p>outer html</p>", "full")),
+            Some("signed"),
+            vec![attachment("smime.p7s", "1:refetch-invalid:1", Some(10))],
+        );
+        let mock = MockP15::new();
+        let local_corrupt = corrupt.clone();
+        let network_corrupt = corrupt.clone();
+        *mock.load.borrow_mut() = Box::new(move |_, mode| match mode {
+            SmimeLoadMode::LocalPreferred => Ok(SmimeBytes {
+                bytes: Ok(local_corrupt.clone()),
+                fetched: false,
+                from_local: true,
+            }),
+            SmimeLoadMode::NetworkOnly => Ok(SmimeBytes {
+                bytes: Ok(network_corrupt.clone()),
+                fetched: true,
+                from_local: false,
+            }),
+            other => panic!("unexpected load mode {other:?}"),
+        });
+        *mock.fetch.borrow_mut() = Box::new(|_, _, _, _| {
+            panic!("still-invalid refetch must remain fail-closed without outer Type=2")
+        });
+        *mock.verify.borrow_mut() =
+            Box::new(|_, _, _| panic!("still-invalid refetch must not verify"));
+        let content = load_p15_content(&store, &identity, true, &mock).unwrap();
+        assert!(mock.fetch_calls.borrow().is_empty());
+        assert_eq!(
+            mock.load_calls.borrow().as_slice(),
+            &[
+                (SmimeKind::Signed, SmimeLoadMode::LocalPreferred),
+                (SmimeKind::Signed, SmimeLoadMode::NetworkOnly)
+            ]
+        );
+        assert!(content.authoritative_inner);
+        assert_eq!(content.body_html(), None);
+        assert_eq!(content.body_text(), None);
+        let error = content
+            .smime
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("");
+        assert!(
+            error.contains("invalid S/MIME signed attachment structure"),
+            "error={error}"
+        );
+    }
+
+    #[test]
+    fn detached_p7m_hint_encrypted_missing_or_whitespace_html_fetches_type2() {
+        for (case, whitespace_html) in [("missing", None), ("whitespace", Some("   "))] {
+            let (_db, store, folder_id) = setup(&format!("detached-hint-enc-{case}"));
+            let (message, identity) = create_message(
+                &store,
+                folder_id,
+                &format!("1:detached-{case}"),
+                Some("outer plain"),
+                "full",
+                None,
+                Some("encrypted"),
+                vec![attachment("smime.p7m", "1:detached:1", Some(20))],
+            );
+            if let Some(whitespace) = whitespace_html {
+                store
+                    .execute_batch_for_test(&format!(
+                        "UPDATE message SET body_html = '{}', html_state = 'full' WHERE id = {};",
+                        whitespace, message.id
+                    ))
+                    .unwrap();
+            } else {
+                assert_eq!(message.html_state, "missing");
+            }
+            let mock = MockP15::new();
+            *mock.load.borrow_mut() = Box::new(|kind, _| {
+                assert_eq!(kind, SmimeKind::Encrypted);
+                Ok(SmimeBytes {
+                    bytes: Ok(detached_der()),
+                    fetched: false,
+                    from_local: true,
+                })
+            });
+            *mock.fetch.borrow_mut() = Box::new(move |_, _, message, force| {
+                assert!(!force);
+                message.body_html = Some("<p>fresh detached HTML</p>".to_string());
+                message.html_state = "full".to_string();
+                Ok(FetchOutcome {
+                    fetched: true,
+                    truncated: false,
+                    warning: None,
+                })
+            });
+            *mock.verify.borrow_mut() = Box::new(|message, bytes, fetched| {
+                assert_eq!(bytes, detached_der());
+                assert!(!fetched);
+                assert_eq!(
+                    message.body_html.as_deref(),
+                    Some("<p>fresh detached HTML</p>")
+                );
+                let mut outcome = inner_html_outcome(
+                    SmimeKind::Signed,
+                    SmimeStatus::Verified,
+                    "<p>fresh detached HTML</p>",
+                    false,
+                );
+                outcome.fetched = fetched;
+                outcome
+            });
+            let content = load_p15_content(&store, &identity, false, &mock).unwrap();
+            assert_eq!(
+                mock.fetch_calls.borrow().as_slice(),
+                &[false],
+                "case={case}"
+            );
+            assert_eq!(
+                content.body_html(),
+                Some("<p>fresh detached HTML</p>"),
+                "case={case}"
+            );
         }
     }
 

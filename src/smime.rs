@@ -4208,7 +4208,12 @@ impl<'a> InnerMimeParser<'a> {
                         break;
                     }
                 };
-                if bytes.is_empty() {
+                let blank_html = child_mime == "text/html"
+                    && !is_non_whitespace_html(&decode_charset(
+                        &bytes,
+                        param_value(&child_params, "charset"),
+                    ));
+                if bytes.is_empty() || blank_html {
                     processed += 1;
                     continue;
                 }
@@ -7487,6 +7492,70 @@ Plain body\r\n\
         assert_eq!(inner.html, None);
         assert_eq!(inner.text.as_deref(), Some("Plain body"));
         assert!(inner.attachments.is_empty());
+        assert!(
+            inner
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("only plain text")),
+            "warnings={:?}",
+            inner.warnings
+        );
+        assert!(
+            !inner
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("multiple body parts")),
+            "warnings={:?}",
+            inner.warnings
+        );
+    }
+
+    #[test]
+    fn inner_mime_mixed_whitespace_html_after_body_is_ignored() {
+        // 有效 HTML 在前、空白 HTML 在后：后者应静默忽略，不算附件也不报多正文。
+        let raw = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Real body</p>\r\n\
+--m\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+   \r\n\t\r\n\
+--m--\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        let inner = inspected.inner.expect("inner html");
+        assert_eq!(inner.html.as_deref(), Some("<p>Real body</p>"));
+        assert_eq!(inner.text, None);
+        assert!(inner.attachments.is_empty());
+        assert!(inner.inline_parts.is_empty());
+        assert!(
+            !inner
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("multiple body parts")),
+            "warnings={:?}",
+            inner.warnings
+        );
+
+        // 有效纯文本在前、空白 HTML 在后：同样忽略，只保留 only plain text warning。
+        let raw = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Plain body\r\n\
+--m\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+   \r\n\t\r\n\
+--m--\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert_eq!(inspected.body_text.as_deref(), Some("Plain body"));
+        let inner = inspected.inner.expect("inner text");
+        assert_eq!(inner.html, None);
+        assert_eq!(inner.text.as_deref(), Some("Plain body"));
+        assert!(inner.attachments.is_empty());
+        assert!(inner.inline_parts.is_empty());
         assert!(
             inner
                 .warnings

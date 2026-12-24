@@ -36,6 +36,15 @@ pub fn has_local_smime_attachment(message: &StoredMessage) -> bool {
     })
 }
 
+/// 按 [`find_smime_candidate`] 的 kind 优先规则判断实际选中的候选附件是否可离线读取。
+///
+/// 例如同时存在本地 `.p7s` 与未缓存 `.p7m` 时，`SmimeKind::Encrypted` 的候选是 `.p7m`，
+/// 此处返回 `false`，调用方必须解析凭据并提供 Transport 以便联网 Fetch。
+pub fn has_local_smime_candidate(message: &StoredMessage, kind: SmimeKind) -> bool {
+    find_smime_candidate(message, kind)
+        .is_some_and(|attachment| attachment_local_bytes(attachment).is_some())
+}
+
 fn is_smime_candidate_name(attachment: &StoredAttachment) -> bool {
     [
         attachment.display_name.as_deref(),

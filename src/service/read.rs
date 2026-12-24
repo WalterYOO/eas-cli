@@ -447,6 +447,17 @@ pub fn ensure_html_body(
     message: &mut StoredMessage,
     force_fetch: bool,
 ) -> Result<FetchOutcome> {
+    ensure_html_body_with_hint(store, expected, transport, message, force_fetch, true)
+}
+
+fn ensure_html_body_with_hint(
+    store: &Store,
+    expected: &MessageIdentity,
+    transport: &dyn CommandTransport,
+    message: &mut StoredMessage,
+    force_fetch: bool,
+    respect_smime_hint: bool,
+) -> Result<FetchOutcome> {
     if !needs_html_fetch(message, force_fetch) {
         require_message_exact(store, expected)?;
         return Ok(FetchOutcome {
@@ -458,7 +469,7 @@ pub fn ensure_html_body(
 
     require_message_exact(store, expected)?;
 
-    let encrypted = is_smime_encrypted(message);
+    let encrypted = respect_smime_hint && is_smime_encrypted(message);
     if encrypted && !force_fetch {
         return Ok(FetchOutcome {
             fetched: false,
@@ -612,6 +623,10 @@ pub fn ensure_html_body(
 /// P15 新模式（human/`--agent`/`--open`）的外层 HTML Fetch：只要 `body_html`
 /// 缺失/仅空白或 `html_state != full`（或 `--fetch`）就请求 Type=2，不受非空 `body_text`
 /// 提前返回影响。错误仍按既有语义转 warning，保留本地内容。
+///
+/// P15 已按实际 CMS 结构完成路由：权威加密/内层不调用本函数；顶层 detached 即使旧
+/// `message.smime` 或 `.p7m` 文件名提示“加密”也必须能从外层 Fetch HTML，因此本函数
+/// 不应用旧 S/MIME hint 拦截（旧读取调用方仍走 [`ensure_html_body`]）。
 pub fn ensure_p15_html_body(
     store: &Store,
     expected: &MessageIdentity,
@@ -619,29 +634,7 @@ pub fn ensure_p15_html_body(
     message: &mut StoredMessage,
     force_fetch: bool,
 ) -> Result<FetchOutcome> {
-    if !needs_p15_html_fetch(message, force_fetch) {
-        require_message_exact(store, expected)?;
-        return Ok(FetchOutcome {
-            fetched: false,
-            truncated: false,
-            warning: None,
-        });
-    }
-    // 顶层加密邮件绝不发送外层 Type=2（即使 --fetch；由 S/MIME 路由改用内层）。
-    if is_smime_encrypted(message) {
-        require_message_exact(store, expected)?;
-        return Ok(FetchOutcome {
-            fetched: false,
-            truncated: false,
-            warning: Some(format!(
-                "message {} is S/MIME encrypted; skipping HTML body fetch and keeping existing HTML state",
-                message.server_id
-            )),
-        });
-    }
-    // needs_p15_html_fetch 已覆盖 `html_state == full` 但 `body_html` 缺失/仅空白的
-    // 异常状态；这里显式传 force_fetch 以保持与判定一致。
-    ensure_html_body(store, expected, transport, message, force_fetch)
+    ensure_html_body_with_hint(store, expected, transport, message, force_fetch, false)
 }
 
 /// 默认读信：先走纯文本 Fetch；纯文本仍缺失/为空时回退到 HTML Fetch 并转成文本写回。
