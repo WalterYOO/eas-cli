@@ -248,7 +248,7 @@
   - Bcc/正文脱敏：含 `Bcc: HiddenBccName <own>` 与正文哨兵 `BODY_SECRET_P13WIN_MARKER` 的 dry-run JSON/human 均 exit 0，输出不含 `HiddenBccName` 与正文哨兵；JSON `bcc_count=1`，human `Bcc: (1 recipients)`。
   - `send --eml` From 不符：exit 1、stdout 空、stderr 含建议；`send --eml --fix-from` 自发自收：`sent=true`、`from_corrected=true`、`bcc_count=1`、附件 `["hello.txt"]`，输出不含 Bcc 显示名/正文；收件箱回读 raw MIME 1106B：From 为当前账号、无其它 From、正文保留、附件 base64 保留、无 `Bcc` 头、无 `HiddenBccName`。
   - 清理：测试草稿/收件邮件逐封永久删除，sync 后前缀残留为空；计数恢复 Inbox 186 / Draft 8 / Sent 12 / Trash 0；真实 Windows DB/配置 mtime/大小未变；临时脚本、样本、结果目录与构建日志已删除。未使用交互式桌面会话。
-- **结论**：P13 在 Windows 上的功能与 P13 测试通过；整仓全量测试/clippy 的失败项属于既有 P15 Windows 兼容问题，需在 P15 Windows 验收/修复中处理，不属于 P13 代码路径。
+- **结论**：P13 Windows 兼容验收通过（P13 功能、P13 测试与真实自发自收均通过）。验收当时整仓全量测试/clippy 中的失败项均为既有 P15 Windows 兼容问题；P15 由负责开发单独修复并验收（`609d9fa`），不属于 P13 验收范围。
 
 ## P15 Windows 兼容验收（2026-12-24）
 
