@@ -303,17 +303,7 @@ pub fn top_level_bcc_redaction_terms(mime: &[u8]) -> Result<Vec<String>> {
             }
             if let Some(open) = item.find('<') {
                 let display = item[..open].trim();
-                if !display.is_empty() {
-                    out.push(display.to_string());
-                    let unquoted = unquote_param(display);
-                    if unquoted != display {
-                        out.push(unquoted.clone());
-                    }
-                    let decoded = decode_rfc2047(&unquoted);
-                    if decoded != unquoted {
-                        out.push(decoded);
-                    }
-                }
+                collect_display_redaction_terms(display, &mut out);
             }
         }
         let parsed = parse_address_list(&field.value);
@@ -328,6 +318,39 @@ pub fn top_level_bcc_redaction_terms(mime: &[u8]) -> Result<Vec<String>> {
         }
     }
     Ok(deduped)
+}
+
+/// 收集显示名的多种脱敏形式：原文（含引号/去引号）、带空白解码、按 RFC 2047
+/// 忽略相邻 encoded-word 间空白后的解码、去掉解码结果空白以及空白折叠形式。
+fn collect_display_redaction_terms(display: &str, out: &mut Vec<String>) {
+    let display = display.trim();
+    if display.is_empty() {
+        return;
+    }
+    let unquoted = unquote_param(display);
+    let mut sources = vec![display.to_string()];
+    if !unquoted.is_empty() && unquoted != display {
+        sources.push(unquoted);
+    }
+    for source in sources {
+        let mut forms = vec![source.clone(), collapsed_words(&source)];
+        let decoded_with_whitespace = decode_rfc2047_with_whitespace(&source, false);
+        let decoded_ignoring_whitespace = decode_rfc2047(&source);
+        for decoded in [&decoded_with_whitespace, &decoded_ignoring_whitespace] {
+            if decoded != &source {
+                forms.push(decoded.clone());
+                forms.push(collapsed_words(decoded));
+                let compact: String = decoded.chars().filter(|ch| !ch.is_whitespace()).collect();
+                forms.push(compact);
+            }
+        }
+        for form in forms {
+            let trimmed = form.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
 }
 
 const MAX_MIME_DEPTH: usize = 32;
@@ -362,6 +385,8 @@ struct ScanState {
     unknown: bool,
     text_plain: Option<String>,
     text_html: Option<String>,
+    /// 所有非附件文本叶节点（text/plain 解码内容、text/html 原文及 HTML 转文本）。
+    body_candidates: Vec<String>,
     smime: Option<String>,
 }
 
@@ -369,6 +394,12 @@ impl ScanState {
     fn note_smime(&mut self, kind: &str) {
         if self.smime.as_deref() != Some("encrypted") {
             self.smime = Some(kind.to_string());
+        }
+    }
+
+    fn note_body_candidate(&mut self, candidate: String) {
+        if !candidate.trim().is_empty() && !self.body_candidates.contains(&candidate) {
+            self.body_candidates.push(candidate);
         }
     }
 }
@@ -386,12 +417,16 @@ pub fn inspect_raw_mime(mime: &[u8]) -> Result<RawMimeMetadata> {
     scan_part(&root, 0, &mut state);
     let text_plain = state.text_plain.filter(|text| !text.trim().is_empty());
     let text_html = state.text_html.filter(|text| !text.trim().is_empty());
-    let mut body_candidates = Vec::new();
+    let mut body_candidates = state.body_candidates;
     if let Some(plain) = text_plain.as_ref() {
-        body_candidates.push(plain.clone());
+        if !body_candidates.contains(plain) {
+            body_candidates.push(plain.clone());
+        }
     }
     if let Some(html) = text_html.as_ref() {
-        body_candidates.push(html.clone());
+        if !body_candidates.contains(html) {
+            body_candidates.push(html.clone());
+        }
         let readable = html_to_text(html);
         if !readable.trim().is_empty() && !body_candidates.contains(&readable) {
             body_candidates.push(readable);
@@ -533,15 +568,20 @@ fn scan_part(part: &RawPart<'_>, depth: usize, state: &mut ScanState) {
     }
 
     let encoding = header_value(&part.headers, "content-transfer-encoding");
-    if media_type == "text/plain" && state.text_plain.is_none() {
+    if matches!(media_type.as_str(), "text/plain" | "text/html") {
         let decoded = decode_transfer_body(part.body, encoding);
         if !decoded.trim().is_empty() {
-            state.text_plain = Some(decoded);
-        }
-    } else if media_type == "text/html" && state.text_html.is_none() {
-        let decoded = decode_transfer_body(part.body, encoding);
-        if !decoded.trim().is_empty() {
-            state.text_html = Some(decoded);
+            // 所有非附件文本叶节点都进入脱敏候选；正文投影仍只取首个非空
+            // text/plain（优先）或 text/html。
+            state.note_body_candidate(decoded.clone());
+            if media_type == "text/html" {
+                state.note_body_candidate(html_to_text(&decoded));
+                if state.text_html.is_none() {
+                    state.text_html = Some(decoded);
+                }
+            } else if state.text_plain.is_none() {
+                state.text_plain = Some(decoded);
+            }
         }
     }
 }
@@ -887,13 +927,21 @@ fn decode_rfc2231(value: &str) -> String {
 }
 
 fn decode_rfc2047(input: &str) -> String {
+    decode_rfc2047_with_whitespace(input, true)
+}
+
+/// 解码 RFC 2047 encoded-word。`ignore_adjacent_whitespace=true` 时按 RFC 2047
+/// 忽略相邻 encoded-word 之间仅由线性空白组成的间隔；为 false 时保留该空白，
+/// 用于收集“带空白解码”的脱敏形式。
+fn decode_rfc2047_with_whitespace(input: &str, ignore_adjacent_whitespace: bool) -> String {
     if !input.contains("=?") {
         return input.to_string();
     }
     let mut out = String::new();
     let mut rest = input;
+    let mut last_was_encoded_word = false;
     while let Some(start) = rest.find("=?") {
-        out.push_str(&rest[..start]);
+        let gap = &rest[..start];
         let after = &rest[start + 2..];
         let decoded = after.split_once('?').and_then(|(charset, after_charset)| {
             after_charset
@@ -914,11 +962,19 @@ fn decode_rfc2047(input: &str) -> String {
                 })
         });
         if let Some((text, remaining)) = decoded {
+            let linear_whitespace_gap =
+                !gap.is_empty() && gap.chars().all(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
+            if !(ignore_adjacent_whitespace && last_was_encoded_word && linear_whitespace_gap) {
+                out.push_str(gap);
+            }
             out.push_str(&text);
             rest = remaining;
+            last_was_encoded_word = true;
         } else {
+            out.push_str(gap);
             out.push_str("=?");
             rest = after;
+            last_was_encoded_word = false;
         }
     }
     out.push_str(rest);
@@ -1950,6 +2006,123 @@ mod tests {
             "application/pdf; filename*0*=UTF-8''%E4%B8%AD%E6; filename*1*=%96%87.pdf",
         );
         assert_eq!(param_value(&params, "filename"), Some("中文.pdf"));
+    }
+
+    #[test]
+    fn rfc2047_adjacent_encoded_words_ignore_whitespace_and_bcc_terms_cover_variants() {
+        assert_eq!(
+            decode_rfc2047("=?UTF-8?Q?Hidden?= =?UTF-8?Q?Name?="),
+            "HiddenName"
+        );
+        assert_eq!(
+            decode_rfc2047_with_whitespace("=?UTF-8?Q?Hidden?= =?UTF-8?Q?Name?=", false),
+            "Hidden Name"
+        );
+        assert_eq!(
+            decode_rfc2047("pre =?UTF-8?Q?A?= =?UTF-8?Q?B?= post"),
+            "pre AB post"
+        );
+        // 非法的第二个 encoded-word 不吞掉它与前一个之间的空白。
+        assert_eq!(
+            decode_rfc2047("=?UTF-8?Q?Hidden?= =?bad?="),
+            "Hidden =?bad?="
+        );
+
+        let mime = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: =?UTF-8?Q?Hidden?= =?UTF-8?Q?Name?= <hidden-bcc@example.com>\r\n",
+            "Bcc: =?UTF-8?Q?Multi?=    =?UTF-8?Q?Space?= <multi-bcc@example.com>\r\n",
+            "Bcc: \"Folded   Display\" <folded-bcc@example.com>\r\n",
+            "\r\n",
+            "body\r\n"
+        ));
+        let terms = top_level_bcc_redaction_terms(&mime).unwrap();
+        for expected in [
+            "=?UTF-8?Q?Hidden?= =?UTF-8?Q?Name?=",
+            "Hidden Name",
+            "HiddenName",
+            "=?UTF-8?Q?Multi?=    =?UTF-8?Q?Space?=",
+            "Multi    Space",
+            "Multi Space",
+            "MultiSpace",
+            "\"Folded   Display\"",
+            "Folded   Display",
+            "Folded Display",
+            "hidden-bcc@example.com",
+            "multi-bcc@example.com",
+            "folded-bcc@example.com",
+        ] {
+            assert!(
+                terms.contains(&expected.to_string()),
+                "missing {expected:?} in {terms:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_raw_mime_collects_all_non_attachment_text_leaves_as_redaction_candidates() {
+        let mime = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\n",
+            "--m\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "first visible plain body\r\n",
+            "--m\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n",
+            "\r\n",
+            "second=20secret=20plain=20body\r\n",
+            "--m\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>third html secret body</p>\r\n",
+            "--m\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Disposition: attachment; filename=\"notes.txt\"\r\n",
+            "\r\n",
+            "attachment secret body\r\n",
+            "--m--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&mime).unwrap();
+        assert_eq!(metadata.attachments, vec!["notes.txt".to_string()]);
+        assert!(!metadata.attachments_unknown, "{metadata:?}");
+        assert_eq!(
+            metadata.body_text.as_deref(),
+            Some("first visible plain body")
+        );
+        assert!(!metadata.body_is_html);
+        for expected in [
+            "first visible plain body",
+            "second secret plain body",
+            "<p>third html secret body</p>",
+        ] {
+            assert!(
+                metadata.body_candidates.iter().any(|c| c == expected),
+                "missing {expected:?} in {:?}",
+                metadata.body_candidates
+            );
+        }
+        assert!(
+            metadata
+                .body_candidates
+                .iter()
+                .any(|c| c.contains("third html secret body")
+                    && c != "<p>third html secret body</p>"),
+            "{:?}",
+            metadata.body_candidates
+        );
+        assert!(
+            metadata
+                .body_candidates
+                .iter()
+                .all(|c| !c.contains("attachment secret body")),
+            "{:?}",
+            metadata.body_candidates
+        );
     }
 
     #[test]

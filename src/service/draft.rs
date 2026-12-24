@@ -4003,6 +4003,74 @@ mod tests {
     }
 
     #[test]
+    fn import_readback_error_redacts_adjacent_encoded_word_bcc_display_name() {
+        let (_db, store, account_id, _folder) =
+            setup_drafts("import_redact_bcc_encoded_words", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: =?UTF-8?Q?Hidden?= =?UTF-8?Q?Name?= <hidden-bcc@example.com>\r\n",
+            "Subject: encoded bcc\r\n",
+            "\r\n",
+            "body\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:encbcc", "10", 1),
+            MockReply::Err(
+                "readback display HiddenName and Hidden Name; address hidden-bcc@example.com"
+                    .to_string(),
+            ),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(!warning.contains("HiddenName"), "{warning}");
+        assert!(!warning.contains("Hidden Name"), "{warning}");
+        assert!(!warning.contains("hidden-bcc@example.com"), "{warning}");
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
+    fn import_readback_error_redacts_second_plain_body_part() {
+        let (_db, store, account_id, _folder) =
+            setup_drafts("import_redact_second_plain", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: multiple text parts\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+            "\r\n",
+            "--mix\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "visible first body\r\n",
+            "--mix\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "SECOND-PLAIN-SECRET-99\r\n",
+            "--mix--\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:multipart", "10", 1),
+            MockReply::Err("readback echoed body SECOND-PLAIN-SECRET-99".to_string()),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(!warning.contains("SECOND-PLAIN-SECRET-99"), "{warning}");
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
     fn import_attachment_and_html_samples_populate_partial_projection() {
         // 带附件样本：has_attachments 必须为 true（元数据不可用），提示 sync，禁止 edit/send。
         {
