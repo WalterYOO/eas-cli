@@ -23,6 +23,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SmimeConfig;
+use crate::eml_import::decode_rfc2047;
 use crate::error::{Error, Result};
 use crate::store::{is_non_whitespace_html, StoredAttachment, StoredMessage};
 
@@ -3217,22 +3218,28 @@ fn entity_disposition(entity: &MimeEntity) -> String {
         .unwrap_or_default()
 }
 
+fn decode_filename_value(value: &str) -> Option<String> {
+    let decoded = decode_rfc2047(value);
+    let filename = decoded.trim();
+    if filename.is_empty() {
+        None
+    } else {
+        Some(filename.to_string())
+    }
+}
+
 fn entity_filename(entity: &MimeEntity, params: &[(String, String)]) -> Option<String> {
     if let Some(disposition) = header_value(&entity.headers, "content-disposition") {
         let (_, disp_params) = parse_content_type(disposition);
         if let Some(filename) =
             param_value(&disp_params, "filename").or_else(|| param_value(&disp_params, "filename*"))
         {
-            let filename = filename.trim();
-            if !filename.is_empty() {
-                return Some(filename.to_string());
+            if let Some(filename) = decode_filename_value(filename) {
+                return Some(filename);
             }
         }
     }
-    param_value(params, "name")
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
+    param_value(params, "name").and_then(decode_filename_value)
 }
 
 fn multipart_scanner<'b>(
@@ -7404,6 +7411,49 @@ JVBERi0=\r\n\
             Some("abc@example.com".to_string())
         );
         assert_eq!(normalize_content_id("   "), None);
+    }
+
+    #[test]
+    fn inner_mime_filename_decodes_rfc2047_encoded_words() {
+        let raw = b"Content-Type: multipart/mixed; boundary=\"mix\"\r\n\r\n\
+--mix\r\n\
+Content-Type: application/pdf\r\n\
+Content-Disposition: attachment; filename=\"=?UTF-8?B?6ZmE5Lu2MS5wZGY=?=\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+JVBERi0=\r\n\
+--mix\r\n\
+Content-Type: application/octet-stream; name=\"=?UTF-8?B?5rWL6K+V5paH5Lu2LmJpbg==?=\"\r\n\
+Content-Disposition: attachment; filename=\"=?UTF-8?Q?Hello?= =?UTF-8?Q?_World.txt?=\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+AA==\r\n\
+--mix\r\n\
+Content-Type: application/octet-stream; name=\"=?UTF-8?B?5ZCN56ew5paH5Lu2LnR4dA==?=\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+AQ==\r\n\
+--mix\r\n\
+Content-Type: application/octet-stream\r\n\
+Content-Disposition: attachment; filename=\"=?UTF-8?X?bad?=\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+Ag==\r\n\
+--mix--\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        let inner = inspected.inner.expect("inner mime");
+        let names: Vec<_> = inner
+            .attachments
+            .iter()
+            .map(|part| part.filename.as_deref())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                Some("附件1.pdf"),
+                Some("Hello World.txt"),
+                Some("名称文件.txt"),
+                Some("=?UTF-8?X?bad?=")
+            ]
+        );
     }
 
     #[test]

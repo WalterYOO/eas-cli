@@ -997,7 +997,7 @@ fn decode_rfc2231(value: &str) -> String {
     decode_charset(charset, &bytes)
 }
 
-fn decode_rfc2047(input: &str) -> String {
+pub(crate) fn decode_rfc2047(input: &str) -> String {
     decode_rfc2047_with_whitespace(input, true)
 }
 

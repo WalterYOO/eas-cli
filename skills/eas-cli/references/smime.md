@@ -109,7 +109,9 @@ human 显示 `S/MIME error: configuration error: ...`，命令仍退出 0；目�
   内层附件；旧 `--html`/`--json`/`--html --json` 仍只使用旧的 `body_text`/`smime` 投影，语义不变。
   内层附件在 `--agent` 中为 `source:"smime_inner"`、`id:null`、`index` 0-based；`--open` 对
   三校验（MIME/扩展名/魔数一致）通过的 raster 图片写 `attachment-<n>.<ext>`，其余写
-  `attachment-<n>.bin` 且不生成链接；`download` 不寻址内层附件。
+  `attachment-<n>.bin` 且不生成链接；`download` 不寻址内层附件。内层附件 `filename`/`name`
+  中的 RFC 2047 encoded-word（B/Q，含相邻 encoded-word）会解码为可读文件名，非法/未知编码保留
+  原值；预览的扩展名与三校验判定使用解码后的文件名。
 
 ### 签名邮件（`smime.p7s`）
 
