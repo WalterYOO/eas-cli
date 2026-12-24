@@ -36,15 +36,15 @@
 
 从 [GitHub Releases](https://github.com/WalterYOO/eas-cli/releases) 下载对应系统和架构的资产，并校验同名 `.sha256`：
 
-- macOS arm64：`eas-cli-v0.1.3-aarch64-apple-darwin.tar.gz`
-- macOS x86_64：`eas-cli-v0.1.3-x86_64-apple-darwin.tar.gz`
-- Windows x64：`eas-cli-v0.1.3-x86_64-pc-windows-msvc.zip`
+- macOS arm64：`eas-cli-v0.2.0-aarch64-apple-darwin.tar.gz`
+- macOS x86_64：`eas-cli-v0.2.0-x86_64-apple-darwin.tar.gz`
+- Windows x64：`eas-cli-v0.2.0-x86_64-pc-windows-msvc.zip`
 
 macOS（arm64；x86_64 替换资产名）：
 
 ```bash
-base="https://github.com/WalterYOO/eas-cli/releases/download/v0.1.3"
-asset="eas-cli-v0.1.3-aarch64-apple-darwin.tar.gz"
+base="https://github.com/WalterYOO/eas-cli/releases/download/v0.2.0"
+asset="eas-cli-v0.2.0-aarch64-apple-darwin.tar.gz"
 curl -fsSLO "$base/$asset"
 curl -fsSLO "$base/${asset}.sha256"
 shasum -a 256 -c "${asset}.sha256"
@@ -57,8 +57,8 @@ install -m 755 eas-cli ~/.local/bin/eas-cli
 Windows（PowerShell）：
 
 ```powershell
-$base = "https://github.com/WalterYOO/eas-cli/releases/download/v0.1.3"
-$asset = "eas-cli-v0.1.3-x86_64-pc-windows-msvc.zip"
+$base = "https://github.com/WalterYOO/eas-cli/releases/download/v0.2.0"
+$asset = "eas-cli-v0.2.0-x86_64-pc-windows-msvc.zip"
 Invoke-WebRequest -UseBasicParsing -Uri "${base}/${asset}" -OutFile $asset
 Invoke-WebRequest -UseBasicParsing -Uri "${base}/${asset}.sha256" -OutFile "${asset}.sha256"
 $expected = (Get-Content "${asset}.sha256").Split()[0].ToLower()

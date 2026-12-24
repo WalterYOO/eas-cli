@@ -63,7 +63,7 @@ description: >-
 
 ### 安装 eas-cli（GitHub Release）
 
-本 skill 对应的 release 版本为 **v0.1.3**。只从官方仓库
+本 skill 对应的 release 版本为 **v0.2.0**。只从官方仓库
 `https://github.com/WalterYOO/eas-cli/releases` 下载。
 
 **触发条件**：找不到可执行二进制，且安装路径下也没有可用的 `eas-cli`。不要自动下载、不要 clone、
@@ -71,13 +71,13 @@ description: >-
 
 **1. 确定资产与安装路径**
 
-| 系统 | 判断 | target | 资产（版本 `v0.1.3`） | 安装路径 |
+| 系统 | 判断 | target | 资产（版本 `v0.2.0`） | 安装路径 |
 | --- | --- | --- | --- | --- |
-| macOS | `uname -m` = `arm64` | `aarch64-apple-darwin` | `eas-cli-v0.1.3-aarch64-apple-darwin.tar.gz` | `~/.local/bin/eas-cli` |
-| macOS | `uname -m` = `x86_64` | `x86_64-apple-darwin` | `eas-cli-v0.1.3-x86_64-apple-darwin.tar.gz` | `~/.local/bin/eas-cli` |
-| Windows | `$env:PROCESSOR_ARCHITECTURE` = `AMD64` | `x86_64-pc-windows-msvc` | `eas-cli-v0.1.3-x86_64-pc-windows-msvc.zip` | `%LOCALAPPDATA%\Programs\eas-cli\eas-cli.exe` |
+| macOS | `uname -m` = `arm64` | `aarch64-apple-darwin` | `eas-cli-v0.2.0-aarch64-apple-darwin.tar.gz` | `~/.local/bin/eas-cli` |
+| macOS | `uname -m` = `x86_64` | `x86_64-apple-darwin` | `eas-cli-v0.2.0-x86_64-apple-darwin.tar.gz` | `~/.local/bin/eas-cli` |
+| Windows | `$env:PROCESSOR_ARCHITECTURE` = `AMD64` | `x86_64-pc-windows-msvc` | `eas-cli-v0.2.0-x86_64-pc-windows-msvc.zip` | `%LOCALAPPDATA%\Programs\eas-cli\eas-cli.exe` |
 
-下载地址为 `https://github.com/WalterYOO/eas-cli/releases/download/v0.1.3/<asset>`；每个资产旁还有同名
+下载地址为 `https://github.com/WalterYOO/eas-cli/releases/download/v0.2.0/<asset>`；每个资产旁还有同名
 `<asset>.sha256`。Linux、Windows ARM 等没有预编译资产：不要自动 clone/构建，告知用户并给出手动构建/
 安装指引（见 `README.md`）。
 
@@ -85,7 +85,7 @@ description: >-
 
 向用户说明版本、资产 URL、SHA-256 校验和安装路径，并明确询问是否同意，例如：
 
-> 未找到 `eas-cli`。是否从 GitHub Release 下载 `v0.1.3` 的 `<asset>`（`<url>`，SHA-256 校验）并安装到 `<install path>`？
+> 未找到 `eas-cli`。是否从 GitHub Release 下载 `v0.2.0` 的 `<asset>`（`<url>`，SHA-256 校验）并安装到 `<install path>`？
 
 只有在用户明确同意后才执行下一步。用户拒绝、或处于无法询问用户的无交互环境时：直接停止，不下载、
 不 clone、不构建，只输出手动下载地址和安装步骤。
@@ -104,7 +104,7 @@ description: >-
    - Windows：`Expand-Archive <asset> -DestinationPath pkg`；
      `New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\eas-cli"`；
      `Copy-Item pkg\eas-cli.exe "$env:LOCALAPPDATA\Programs\eas-cli\eas-cli.exe" -Force`。
-4. 用安装后的绝对路径验证 `--version` 与 `--json version`，确认版本为 `0.1.3`；失败则报告错误，
+4. 用安装后的绝对路径验证 `--version` 与 `--json version`，确认版本为 `0.2.0`；失败则报告错误，
    不要继续使用未验证的二进制。
 5. 清理临时目录。若安装目录不在 `PATH`，本次直接用绝对路径调用；如需修改 `PATH`，单独告知用户，
    不要擅自修改 shell 配置。
