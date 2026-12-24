@@ -22,7 +22,7 @@
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
 | P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 | P11 | 草稿功能（创建/编辑/发送/删除） | ✅ 已完成（2026-12-23） | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
-| P12 | EML 导出（原始 MIME） | ✅ 已完成（2026-12-23） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
+| P12 | EML 导出（原始 MIME） | ✅ 已完成（2026-12-23；Windows 真机验收 2026-12-24） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
 | P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | ✅ 已完成（P14a/P14b/P14c，2026-12-24） | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，S/MIME 签名/加密保留线程头，测试邮件清理无残留 |
 | P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 🔄 设计已定并经七轮 Codex 审查（2026-12-23）；15a/15b 开始实现 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
@@ -823,7 +823,13 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 **验收记录**（2026-12-23，主控，真实环境）：
 - 样本本地数字 id：普通 `3647`、签名 `3646`、加密 `3648`、附件 `3650`；`EAS_PASSWORD` 经环境变量传入，按上节骨架执行验收脚本，独立参照由 scratch 探针 `fetch_ref.py` 生成。
 - 结果：验收脚本退出码 `0`。四类 `-o` 导出均与独立 Fetch 参照逐字节一致（217525 / 169785 / 483228 / 256773 字节）；JSON 白名单/精确类型/`body_type=4`/`truncated=false`/subject 基线/路径/`0600`/CRLF 全部通过；`openssl cms -verify -inform SMIME -noverify` 通过；加密样本为 `application/pkcs7-mime; smime-type=enveloped-data` 且外层 `pkcs7-envelopedData`；默认路径两次导出取最小可用后缀且内容与参照一致、旧文件未覆盖，根目录/账号目录 `0700`、文件 `0600`；`-o` 覆盖与失败路径 exit 1/2 断言全部通过且无残留；`message`/`attachment`/`folder`/`sync_state` 前后摘要一致；本次登记文件与临时目录已清理（空 `eml` 根/账号目录保留为 `0700`）。
-- 限制：本次在 macOS 真实环境执行；Windows DACL 分支仍由离线测试/代码审查覆盖。
+- 限制：本次在 macOS 真实环境执行；Windows 兼容性见下方真机验收记录。
+
+**Windows 兼容验收记录**（2026-12-24，主控，4090-1wt Windows 11 Pro，真实环境）：
+- 离线：将 P12b 源码（含本次修复）放到独立目录，使用本机离线 vendor 构建；`cargo fmt --all -- --check`、`cargo test --offline --locked`（585 单元 + 20 CLI）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全通过。
+- 修复的问题（`d744d89`）：Windows 上目录重命名测试因 SQLite 仍打开数据目录报 `PermissionDenied`（测试改为先关闭连接、建目录链接后重新打开）；Windows 下 `secure_fs.rs` 重复导入 `OsStrExt`、`attachments.rs` 未使用的 `File` 导入、`eml.rs` 未使用的 `link_target` 导致 clippy `-D warnings` 失败，已按平台清理。
+- 真实联网导出：样本本地数字 id 为普通 `173`、签名 `177`、加密 `178`、附件 `157`；四类 `-o` 导出字节数 11814 / 124150 / 14006192 / 255173，SHA-256 与独立 Fetch 参照一致，CRLF 保留，Windows 受保护 DACL 校验通过（仅当前用户、SYSTEM、Administrators，无继承 ACE）；默认路径连续两次导出为最小可用后缀且不覆盖旧文件，`eml` 根/账号目录与文件 DACL 私有；`-o` 覆盖、失败路径 exit 1/2、前后 DB 业务表摘要一致均通过；本次登记文件与临时目录已清理（空 `eml`/账号目录保留）。
+- 说明：本次通过环境变量提供 `EAS_PASSWORD`，未使用交互式桌面会话，无需人工操作。
 
 ---
 
