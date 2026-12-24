@@ -149,8 +149,8 @@ description: >-
   服务器正文/附件；仍需已配置账号和本地草稿行（输出基于本地缓存字段）。`draft new/import/edit` 与
   远程 `draft delete` 在请求前需要草稿箱本地 SyncKey（缺失时先做 Sync bootstrap（`SyncKey=0`）
   取新 key；失败不改本地）；正式 `draft send` 先 `SendMail`，成功后才为删草稿读取/bootstrap SyncKey——
-  缺失或 bootstrap 失败不阻止发信，邮件已发出、草稿保留并输出 warning，不得重跑；`draft delete --local`
-  仅本地清理，不联网、不取密码、不改 SyncKey。
+  SyncKey 缺失时先 bootstrap，成功则继续删除；只有 bootstrap 或后续删除失败才保留草稿并输出 warning
+  （均不阻止发信、不得重跑）；`draft delete --local` 仅本地清理，不联网、不取密码、不改 SyncKey。
 
 ## 常用配方
 
@@ -293,10 +293,11 @@ eas-cli draft delete 1
 ```
 
 - 草稿箱按类型 type=3 解析（不写死 server_id）；`TARGET` 默认草稿箱内顺序序号（1=最新），`--id`
-  走本地 id / ServerId 唯一前缀。除 `draft send --dry-run` 外，草稿修改/正式发送/删除会联网；
-  `draft new/import/edit` 与远程 `draft delete` 在请求前需要本地 SyncKey（缺失时先做 Sync bootstrap
-  （`SyncKey=0`）取新 key，失败不改本地）；`draft send` 在 `SendMail` 成功后才为删草稿读取/
-  bootstrap SyncKey（失败仅导致草稿保留 + warning，不得重跑）；Drafts 同步固定 `FilterType=0`
+  走本地 id / ServerId 唯一前缀。除 `draft send --dry-run` 外，草稿修改/正式发送/远程删除会联网
+  （`draft delete --local` 仅本地清理）；`draft new/import/edit` 与远程 `draft delete` 在请求前需要
+  本地 SyncKey（缺失时先做 Sync bootstrap（`SyncKey=0`）取新 key，失败不改本地）；`draft send`
+  在 `SendMail` 成功后才为删草稿读取/bootstrap SyncKey（缺失时先 bootstrap；bootstrap 或删除失败仅
+  导致草稿保留 + warning，不得重跑）；Drafts 同步固定 `FilterType=0`
   （`sync -f 草稿箱`/`sync --all` 都看得到旧草稿）。
 - 外部 S/MIME 草稿（signed/encrypted 或含 `smime.p7m`/`smime.p7s` 特征）与导入的原始 EML 草稿
   （本地 `body_state=import-incomplete`）`draft edit`/`draft send` 直接拒绝（`draft delete` 可删，
@@ -312,9 +313,9 @@ eas-cli draft delete 1
   `draft delete <旧> --id`。
 - `draft send` 至少 1 个收件人（To/Cc/`--bcc`）；复用 `send` 的 MIME/S/MIME 管线（`--sign`/
   `--encrypt`/`--pfx`/`--pfx-pass-stdin`），`--bcc` 只本次生效且输出只显示数量；先 `SendMail`
-  再永久删除草稿（删草稿前才读取/bootstrap 草稿箱 SyncKey，失败不阻止发信）。SendMail 成功但删草稿
-  失败（含 SyncKey 缺失/bootstrap 失败）：退出码 0、`sent=true, draft_deleted=false` + warning，
-  **不要重跑 `draft send`**（会重复发信），按 warning 手动删草稿。
+  再永久删除草稿（删草稿前才读取/bootstrap 草稿箱 SyncKey；缺失时先 bootstrap，失败不阻止发信）。
+  SendMail 成功但删草稿失败（含 SyncKey bootstrap 失败）：退出码 0、`sent=true, draft_deleted=false`
+  + warning，**不要重跑 `draft send`**（会重复发信），按 warning 手动删草稿。
 - `draft new/edit` 不支持 `--bcc`（EAS Sync 不回传 Bcc，无法往返）：会以 `invalid input` 拒绝并
   提示用 `draft send --bcc`。
 - `draft delete` 永久删除（`DeletesAsMoves=0`，不进已删除）；服务器不向增量 Sync 回传 Delete
