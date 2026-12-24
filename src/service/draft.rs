@@ -31,16 +31,13 @@ use crate::service::sync::{self as sync_service, SyncOptions};
 use crate::smime::{CommandRunner, SignMode};
 use crate::store::{
     self, MessageIdentity, NewMessage, Store, StoredAttachment, StoredFolder, StoredMessage,
-    BODY_STATE_FULL, BODY_STATE_MISSING,
+    BODY_STATE_FULL, BODY_STATE_IMPORT_INCOMPLETE, BODY_STATE_MISSING,
 };
 
 /// 草稿箱 Folder Type。
 pub const DRAFT_FOLDER_TYPE: u8 = 3;
 /// 草稿正文 Fetch 截断大小（DESIGN.md §4.3 草稿/HTML 读取）。
 const DRAFT_FETCH_TRUNCATION_SIZE: u32 = item_ops::DEFAULT_FETCH_TRUNCATION_SIZE;
-/// `draft import` 初始本地投影的 `body_state`：从原始 MIME 尽力提取的元数据，
-/// 不视为 `full`；`draft edit`/`draft send` 会拒绝直到 sync/读取刷新该行。
-const BODY_STATE_IMPORT_INCOMPLETE: &str = "import-incomplete";
 
 static CLIENT_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -3212,6 +3209,149 @@ mod tests {
             send_err.to_string().contains("sync -f 草稿箱"),
             "{send_err}"
         );
+    }
+
+    #[test]
+    fn import_partial_readback_keeps_guard_until_projection_fields_complete() {
+        // 读回 Add 事件只带正文/Subject/From/To，缺 Cc 与 Attachments：guard 必须保留。
+        {
+            let (_db, store, account_id, folder) =
+                setup_drafts("import_partial_readback", Some("10"));
+            let raw = concat!(
+                "From: alice@example.com\r\n",
+                "To: bob@example.com\r\n",
+                "Cc: carol@example.com\r\n",
+                "Subject: guarded\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+                "\r\n",
+                "--mix\r\n",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "\r\n",
+                "<p>html body</p>\r\n",
+                "--mix\r\n",
+                "Content-Type: image/png\r\n",
+                "Content-Disposition: attachment; filename=\"pic.png\"\r\n",
+                "\r\n",
+                "png\r\n",
+                "--mix--\r\n"
+            );
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+                    .expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let readback = sync_readback_response(
+                "201",
+                vec![readback_add(
+                    "2:partial",
+                    "guarded",
+                    "bob@example.com",
+                    "server text body",
+                    None,
+                )],
+            );
+            let transport = configure_reply(vec![
+                add_echo("2:partial", "10", 1),
+                MockReply::Ok(readback),
+            ]);
+            execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:partial")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert_eq!(stored.body_text.as_deref(), Some("server text body"));
+            assert!(
+                stored.body_is_html,
+                "projection HTML marker must be preserved"
+            );
+            assert_eq!(stored.html_state, BODY_STATE_MISSING);
+            assert!(
+                stored.has_attachments,
+                "missing Attachments must keep guard"
+            );
+            assert!(stored.attachments.is_empty());
+            assert_eq!(stored.cc_addrs, vec!["carol@example.com".to_string()]);
+
+            let send_err = prepare_send(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                Vec::new(),
+            )
+            .expect_err("partial readback must not clear import guard");
+            assert!(
+                send_err.to_string().contains("imported from raw EML"),
+                "{send_err}"
+            );
+            let edit_err = prepare_edit(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                &plain_draft_params(Some("edited"), None),
+            )
+            .expect_err("partial readback must block edit");
+            assert!(
+                edit_err.to_string().contains("imported from raw EML"),
+                "{edit_err}"
+            );
+        }
+
+        // 读回包含完整投影字段且正文 full：guard 清除为正常 full 状态。
+        {
+            let (_db, store, account_id, folder) =
+                setup_drafts("import_complete_readback", Some("10"));
+            let raw = concat!(
+                "From: alice@example.com\r\n",
+                "To: bob@example.com\r\n",
+                "Subject: complete\r\n",
+                "\r\n",
+                "original plain body\r\n"
+            );
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+                    .expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let readback = sync_readback_response(
+                "201",
+                vec![readback_add(
+                    "2:complete",
+                    "complete",
+                    "bob@example.com",
+                    "server full body",
+                    None,
+                )],
+            );
+            let transport = configure_reply(vec![
+                add_echo("2:complete", "10", 1),
+                MockReply::Ok(readback),
+            ]);
+            execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:complete")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_FULL);
+            assert_eq!(stored.body_text.as_deref(), Some("server full body"));
+            assert!(!stored.has_attachments);
+            assert!(prepare_send(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                Vec::new(),
+            )
+            .is_ok());
+        }
     }
 
     #[test]

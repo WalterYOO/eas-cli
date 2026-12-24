@@ -30,6 +30,8 @@ pub use schema::{default_attachments_dir, default_db_path};
 pub const BODY_STATE_MISSING: &str = "missing";
 pub const BODY_STATE_PARTIAL: &str = "partial";
 pub const BODY_STATE_FULL: &str = "full";
+/// `draft import` 初始本地投影：不视为 `full`；只有后续 Sync 明确刷新完整投影字段后才清除。
+pub const BODY_STATE_IMPORT_INCOMPLETE: &str = "import-incomplete";
 
 /// 当前 UTC 时间，ISO-8601 秒精度（`2026-12-22T08:00:00Z`）。
 pub fn now_utc_iso() -> String {
@@ -1938,6 +1940,8 @@ fn upsert_message_on(conn: &Connection, folder_id: i64, message: &NewMessage) ->
         }
         Some(current) => {
             let present = message.present;
+            let old_to_addrs_empty = current.to_addrs.is_empty();
+            let old_cc_addrs_empty = current.cc_addrs.is_empty();
             let subject = if present.subject {
                 message.subject.clone()
             } else {
@@ -1980,7 +1984,18 @@ fn upsert_message_on(conn: &Connection, folder_id: i64, message: &NewMessage) ->
             };
             let old_body_text = current.body_text;
             let old_body_state = current.body_state;
-            let (body_text, body_state) = if present.body {
+            let import_incomplete = old_body_state == BODY_STATE_IMPORT_INCOMPLETE;
+            // 只有本次 Sync 明确刷新了导入重建所需字段（subject/from/to/cc/正文/附件）
+            // 且正文为 full 时，才允许清除 import-incomplete guard；否则保留 guard，
+            // 防止缺 To/Cc/附件字段的局部增量更新让不完整投影被当成可重建草稿。
+            let projection_refresh_complete = present.subject
+                && present.from
+                && (present.to || old_to_addrs_empty)
+                && (present.cc || old_cc_addrs_empty)
+                && (present.attachments || !current.has_attachments)
+                && present.body
+                && message.body_state == BODY_STATE_FULL;
+            let (mut body_text, mut body_state) = if present.body {
                 merge_body(
                     &old_body_state,
                     old_body_text.as_deref(),
@@ -1995,11 +2010,25 @@ fn upsert_message_on(conn: &Connection, folder_id: i64, message: &NewMessage) ->
             // 因此只要本次带 body 就清除旧 HTML 缓存与原生 HTML 标记，强制后续
             // edit/send 重新 Fetch 判定，绝不沿用可能陈旧的 body_html。
             let body_present = present.body;
-            let (body_html, html_state, body_is_html) = if body_present {
+            let (mut body_html, mut html_state, mut body_is_html) = if body_present {
                 (None, BODY_STATE_MISSING.to_string(), false)
             } else {
-                (current.body_html, current.html_state, current.body_is_html)
+                (
+                    current.body_html.clone(),
+                    current.html_state.clone(),
+                    current.body_is_html,
+                )
             };
+            if import_incomplete && !projection_refresh_complete {
+                body_state = BODY_STATE_IMPORT_INCOMPLETE.to_string();
+                // 保留导入投影的 HTML 类型/缓存标记，不让局部 Sync 清空。
+                body_html = current.body_html.clone();
+                html_state = current.html_state.clone();
+                body_is_html = current.body_is_html;
+                if body_text.is_none() {
+                    body_text = old_body_text;
+                }
+            }
             let has_attachments = if present.attachments {
                 message.has_attachments
             } else {

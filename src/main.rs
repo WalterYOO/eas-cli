@@ -2459,10 +2459,16 @@ fn format_send_output(output: &SendOutput) -> String {
         } else if output.attachments.is_empty() {
             out.push_str("Attachments: 0\n");
         } else {
+            let names = output
+                .attachments
+                .iter()
+                .map(|name| sanitize_cell(name))
+                .collect::<Vec<_>>()
+                .join(", ");
             out.push_str(&format!(
                 "Attachments: {} ({})\n",
                 output.attachments.len(),
-                output.attachments.join(", ")
+                names
             ));
         }
     };

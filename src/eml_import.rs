@@ -191,6 +191,9 @@ pub fn check_from(raw: &[u8], account_email: &str) -> Result<FromCheck> {
 pub fn fix_from(raw: &[u8], account_email: &str) -> Result<Vec<u8>> {
     validate_account_email(account_email)?;
     let structure = parse_structure(raw)?;
+    if check_from_in(&structure, account_email).is_matched() {
+        return Ok(raw.to_vec());
+    }
     Ok(rewrite_from(&structure, account_email))
 }
 
@@ -298,6 +301,8 @@ pub struct RawMimeMetadata {
 struct RawPart<'a> {
     headers: Vec<HeaderField>,
     body: &'a str,
+    /// 嵌套 part 缺少头体分隔（无法可靠判定结构）时为 true。
+    malformed: bool,
 }
 
 #[derive(Default)]
@@ -324,6 +329,7 @@ pub fn inspect_raw_mime(mime: &[u8]) -> Result<RawMimeMetadata> {
     let root = RawPart {
         headers,
         body: &structure.text[structure.sep + 4..],
+        malformed: false,
     };
     let mut state = ScanState::default();
     scan_part(&root, 0, &mut state);
@@ -353,7 +359,7 @@ pub fn inspect_raw_mime(mime: &[u8]) -> Result<RawMimeMetadata> {
 }
 
 fn scan_part(part: &RawPart<'_>, depth: usize, state: &mut ScanState) {
-    if depth > MAX_MIME_DEPTH {
+    if depth > MAX_MIME_DEPTH || part.malformed {
         state.unknown = true;
         return;
     }
@@ -411,20 +417,40 @@ fn scan_part(part: &RawPart<'_>, depth: usize, state: &mut ScanState) {
     let filename = param_value(&disp_params, "filename")
         .or_else(|| param_value(&ct_params, "filename"))
         .or_else(|| param_value(&ct_params, "name"))
-        .map(str::to_string);
+        .map(sanitize_attachment_name)
+        .filter(|name| !name.is_empty());
     let content_id = header_value(&part.headers, "content-id")
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let is_body_type = matches!(media_type.as_str(), "text/plain" | "text/html");
-    let is_inline_without_name =
-        disposition.as_deref() == Some("inline") && (content_id.is_some() || !is_body_type);
+    let disposition_unknown = matches!(
+        disposition.as_deref(),
+        Some(kind) if kind != "attachment" && kind != "inline"
+    );
+    if disposition_unknown {
+        state.unknown = true;
+    }
+    if media_type == "message/rfc822" {
+        // 内嵌 message 的附件未递归枚举，标记未知。
+        state.unknown = true;
+    }
+    let is_inline_without_name = (disposition.as_deref() == Some("inline")
+        && (content_id.is_some() || !is_body_type))
+        || (!is_body_type && content_id.is_some());
+    // 非正文叶节点（如 multipart/related 的 Content-ID 内嵌图）即使没有
+    // Content-Disposition/filename 也必须按匿名/inline 附件计数。
     let is_attachment = disposition.as_deref() == Some("attachment")
         || filename.is_some()
-        || is_inline_without_name;
+        || is_inline_without_name
+        || !is_body_type
+        || disposition_unknown;
     if is_attachment {
-        let name = filename.unwrap_or_else(|| match disposition.as_deref() {
-            Some("inline") => "(inline attachment)".to_string(),
-            _ => "(unnamed attachment)".to_string(),
+        let name = filename.unwrap_or_else(|| {
+            if is_inline_without_name || matches!(disposition.as_deref(), Some("inline")) {
+                "(inline attachment)".to_string()
+            } else {
+                "(unnamed attachment)".to_string()
+            }
         });
         if is_smime_attachment_name(&name) {
             if name.to_ascii_lowercase().contains("p7m") {
@@ -462,11 +488,13 @@ fn parse_raw_part(raw: &str) -> RawPart<'_> {
         RawPart {
             headers: collect_fields(&lines),
             body: &raw[sep + 4..],
+            malformed: false,
         }
     } else {
         RawPart {
             headers: Vec::new(),
             body: raw,
+            malformed: !raw.is_empty(),
         }
     }
 }
@@ -555,6 +583,26 @@ fn unquote_param(raw: &str) -> String {
     }
 }
 
+/// 清理解码后的附件名：控制字符（CR/LF/TAB/ESC 等）替换为空格并折叠，
+/// 避免进入 human 输出或本地元数据；空结果由调用方回退为匿名。
+fn sanitize_attachment_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || ch == '\u{7f}' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    collapsed_words(&cleaned)
+}
+
+fn collapsed_words(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn decode_param_value(raw: &str, extended: bool) -> String {
     let unquoted = unquote_param(raw);
     if extended {
@@ -614,7 +662,18 @@ fn parse_header_params(value: &str) -> (String, Vec<(String, String)>) {
         }
     }
     for base in bases {
-        let mut group: Vec<&Segment> = segments.iter().filter(|s| s.base == base).collect();
+        // 同一参数同时出现 legacy `filename=` 与 RFC 2231 `filename*=`/续段时，
+        // 只使用 RFC 2231 系列，绝不把两套值拼接。
+        let has_rfc2231 = segments
+            .iter()
+            .any(|segment| segment.base == base && (segment.extended || segment.index.is_some()));
+        let mut group: Vec<&Segment> = segments
+            .iter()
+            .filter(|segment| {
+                segment.base == base
+                    && (!has_rfc2231 || segment.extended || segment.index.is_some())
+            })
+            .collect();
         group.sort_by_key(|segment| segment.index.unwrap_or(0));
         let any_extended = group.iter().any(|segment| segment.extended);
         let any_continuation = group.len() > 1 || group.iter().any(|s| s.index.is_some());
@@ -908,7 +967,7 @@ fn parse_structure(raw: &[u8]) -> Result<ParsedRaw<'_>> {
                 "raw EML header block contains a malformed header line".to_string(),
             ));
         };
-        let name = name.trim();
+        // RFC 5322 field-name：冒号前不得有 SPACE/HTAB，也不得 trim 后再校验。
         if name.is_empty()
             || !name
                 .bytes()
@@ -1439,6 +1498,52 @@ mod tests {
     }
 
     #[test]
+    fn header_name_with_whitespace_before_colon_is_rejected() {
+        let from_space = raw("From : alice@example.com\r\nTo: bob@example.com\r\n\r\nbody\r\n");
+        let err = validate_raw_eml(&from_space).unwrap_err();
+        assert!(err.to_string().contains("invalid header name"), "{err}");
+        assert!(check_from(&from_space, "alice@example.com").is_err());
+        assert!(prepare_raw_eml(&from_space, "alice@example.com", true).is_err());
+        assert!(fix_from(&from_space, "alice@example.com").is_err());
+
+        let from_tab = raw("From\t: alice@example.com\r\nTo: bob@example.com\r\n\r\nbody\r\n");
+        let err = validate_raw_eml(&from_tab).unwrap_err();
+        assert!(err.to_string().contains("invalid header name"), "{err}");
+        assert!(check_from(&from_tab, "alice@example.com").is_err());
+
+        // 合法无空白的 From 仍匹配。
+        let valid = raw("From: alice@example.com\r\nTo: bob@example.com\r\n\r\nbody\r\n");
+        validate_raw_eml(&valid).unwrap();
+        assert!(check_from(&valid, "alice@example.com")
+            .unwrap()
+            .is_matched());
+    }
+
+    #[test]
+    fn fix_from_returns_original_bytes_when_from_already_matches() {
+        let matched = raw(concat!(
+            "From: Alice <ALICE@example.com>\r\n",
+            "Subject: keep formatting\r\n",
+            "To: bob@example.com\r\n",
+            "\r\n",
+            "body\r\n"
+        ));
+        let fixed = fix_from(&matched, "alice@example.com").unwrap();
+        assert_eq!(fixed, matched);
+        assert!(check_from(&fixed, "alice@example.com")
+            .unwrap()
+            .is_matched());
+
+        let mismatch = raw("From: Bob <bob@example.com>\r\n\r\nbody\r\n");
+        let fixed = fix_from(&mismatch, "alice@example.com").unwrap();
+        assert_ne!(fixed, mismatch);
+        assert_eq!(
+            String::from_utf8(fixed).unwrap(),
+            "From: alice@example.com\r\n\r\nbody\r\n"
+        );
+    }
+
+    #[test]
     fn read_raw_eml_file_accepts_regular_file_and_rejects_non_files_stdin_and_oversize() {
         let bytes = raw("From: a@example.com\r\n\r\nbody");
         let path = temp_file("ok", &bytes);
@@ -1553,6 +1658,126 @@ mod tests {
         assert_eq!(metadata.body_text.as_deref(), Some("hello plain"));
         assert!(!metadata.body_is_html);
         assert!(metadata.smime.is_none());
+    }
+
+    #[test]
+    fn inspect_raw_mime_counts_non_body_anonymous_leaves_and_marks_ambiguous_unknown() {
+        let related = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: multipart/related; boundary=\"rel\"\r\n",
+            "\r\n",
+            "--rel\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>hello</p>\r\n",
+            "--rel\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-ID: <logo@example.com>\r\n",
+            "\r\n",
+            "png-bytes\r\n",
+            "--rel\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "\r\n",
+            "raw-bytes\r\n",
+            "--rel--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&related).unwrap();
+        assert!(!metadata.attachments_unknown, "{metadata:?}");
+        assert_eq!(
+            metadata.attachments,
+            vec![
+                "(inline attachment)".to_string(),
+                "(unnamed attachment)".to_string(),
+            ]
+        );
+        assert!(metadata.body_is_html);
+        assert!(metadata.body_text.expect("text").contains("hello"));
+
+        // 未知 Content-Disposition 类型：仍计数但标记 unknown。
+        let odd_disposition = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\n",
+            "--m\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "body\r\n",
+            "--m\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: weird\r\n",
+            "\r\n",
+            "pdf\r\n",
+            "--m--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&odd_disposition).unwrap();
+        assert!(metadata.attachments_unknown);
+        assert_eq!(
+            metadata.attachments,
+            vec!["(unnamed attachment)".to_string()]
+        );
+
+        // 嵌套 part 缺少头体分隔：无法可靠判定 → unknown。
+        let malformed_part = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\n",
+            "--m\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "body\r\n",
+            "--m\r\n",
+            "no-header-separator-here\r\n",
+            "--m--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&malformed_part).unwrap();
+        assert!(metadata.attachments_unknown);
+    }
+
+    #[test]
+    fn inspect_raw_mime_prefers_rfc2231_over_legacy_and_sanitizes_control_names() {
+        let precedence = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Content-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\n",
+            "--m\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "body\r\n",
+            "--m\r\n",
+            "Content-Type: application/pdf; name=\"legacy.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"legacy.pdf\"; filename*=UTF-8''report.pdf\r\n",
+            "\r\n",
+            "pdf\r\n",
+            "--m\r\n",
+            "Content-Type: application/pdf; name=\"legacy2.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"legacy2.pdf\"; filename*0*=UTF-8''%E4%B8%AD; filename*1*=%E6%96%87.pdf\r\n",
+            "\r\n",
+            "pdf2\r\n",
+            "--m\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename*=UTF-8''evil%0D%0A%1B%5B31m.txt\r\n",
+            "\r\n",
+            "evil\r\n",
+            "--m--\r\n"
+        ));
+        let metadata = inspect_raw_mime(&precedence).unwrap();
+        assert!(!metadata.attachments_unknown, "{metadata:?}");
+        assert_eq!(
+            metadata.attachments,
+            vec![
+                "report.pdf".to_string(),
+                "中文.pdf".to_string(),
+                "evil [31m.txt".to_string(),
+            ]
+        );
+        assert!(metadata
+            .attachments
+            .iter()
+            .all(|name| !name.chars().any(|ch| ch.is_control())));
     }
 
     #[test]
