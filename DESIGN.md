@@ -32,7 +32,7 @@ MS-ASProtocolVersions: 2.0,2.1,2.5,12.0
 - 邮件状态：已读/未读、移动、删除（归档）
 - S/MIME（P8）：收信解密/验签、发信签名+加密（macOS 钥匙串 / Windows 原生证书库；也支持 pfx + openssl）
 - 草稿（P11）：在草稿箱创建、编辑、发送、删除草稿
-- EML 导出（P12）：按需从服务器取完整原始 MIME 写出 `.eml`（保留原始头、附件与 S/MIME 原始信封）；EML 导入列入 P13，先做协议 spike 再决定是否实现
+- EML 导出（P12）：按需从服务器取完整原始 MIME 写出 `.eml`（保留原始头、附件与 S/MIME 原始信封）；EML 导入已完成 P13a 协议 spike，结论暂不实现（见 §7.2）
 - 读信展示（P15）：默认给人看的终端富文本视图、`--agent` 给 agent 的结构化视图、`--open` 在系统浏览器打开的完整可视化邮件（头信息 + 正文 + 附件 + 内嵌图片）
 
 ### 1.3 非目标
@@ -814,7 +814,7 @@ S/MIME（P8）
 - 回复（P14）：新增 `reply <TARGET> [--id] [-f/--folder FOLDER]`，定位规则同 `mark`/`read`（默认收件箱；`--id` 本地 id 或 ServerId 唯一前缀）；支持 `--body/--body-file`（互斥；`-` 读 stdin 且与 `--pfx-pass-stdin` 互斥，沿用 `send` 的 stdin 冲突规则；两者可省略，`--no-quote` 时必须提供）、`--html`、`--attach`、`--bcc`（取消 clap 逗号 delimiter，整串交 §7.3 共享地址解析器，仍支持引号内逗号）、`--all`、`--no-quote`、`--sign/--encrypt/--pfx/--pfx-pass-stdin`、`--dry-run`、`--no-save-sent`、`--json`；不接受 `--to/--cc/--subject`，需要覆写时用 `send --reply-to`。`send --reply-to <LOCAL_ID>` 与 `draft new --reply-to <LOCAL_ID>` 接受本地 `message.id`（正整数，非 seq/ServerId；属于当前账号、非草稿），可省略 `--to/--cc/--subject/--body/--body-file` 并按原邮件自动推导（引用正文/线程头/收件人/主题），显式参数覆盖自动值（含显式空串清空）；`--all`/`--no-quote` 必须配 `--reply-to`（clap `requires`）；`draft new --reply-to <LOCAL_ID>` 本身即满足“至少提供一个字段”，允许不额外给任何字段创建回复草稿。`send` 无 `--reply-to` 时缺正文/主题仍退出 2；`--reply-to --no-quote` 缺正文退出 1；有 `--reply-to` 缺正文允许（引用原文）。`send`/`draft new` 的 `--to/--cc/--bcc` 与 `reply --bcc` 取消 clap 逗号 delimiter，整串交给 §7.3 共享地址解析器（仍支持逗号/带引号逗号显示名、输出保留大小写、显式非法项退出 1）。`draft edit`/`draft send` 保留 reply-origin 草稿的线程头。JSON/human 字段边界见 §7.3；`--dry-run` 不联网、不取密码、不读 pfx、不 Fetch/不写缓存。
 - EML 导出：`export` 的 human 输出一行 `Exported <bytes> bytes to <path>`（只打印路径与字节数；不打印原始 MIME 头/正文）；`--json` 只允许输出本地缓存元数据：`id`（本地数字 id）/ `folder_id`（本地数字 folder id）/ `folder_server_id`（Fetch 使用的文件夹 ServerId）/ `server_id` / `subject`（本地 subject，NULL 时输出 `null`）/ `path`（实际写入的绝对路径）/ `bytes`（实际写入字节数）/ `body_type`（应为 4）/ `truncated`（应为 false）。stdout、stderr 与错误链都不得包含原始 MIME 头/正文或服务器响应片段（`export` 若复用会附带脱敏响应片段的 transport 错误，需屏蔽为仅状态码/上下文；用含敏感哨兵的合成响应测试）。默认文件名使用与附件相同的 sanitize 规则，路径不逃逸数据目录；默认路径为 `<data_dir>/eml/<safe_account>-<account_id>/<safe_server_id>.eml`（`account_id` 为本地 `account.id`，避免清洗后同名账号碰撞），默认文件已存在时原子发布失败并追加 `-2`/`-3`… 不覆盖，`-o` 显式覆盖已有文件走原子替换；`--id` 沿用 `resolve_cli_target`（当前账号范围、忽略 `-f`），`-o` 目标是目录/symlink/junction/reparse point 时报输入错误。导出的是服务器存储的原始 MIME（不重新编码、不改 CRLF、不重新签名/解密）
 - 导出写盘：默认目录逐级校验/用 `secure_fs::create_private_dir`（0700 / Windows 私密 DACL）创建；临时文件用 `secure_fs::write_private_file`（创建即 0600 / Windows 私密 DACL，不覆盖已有；Unix 写入/flush 失败须清理自己创建的临时文件），默认路径用**原子不覆盖发布原语**（已存在则重选 `-2`/`-3`，不能先检查再 rename），`-o` 用 `secure_fs::replace_file` 允许覆盖；失败清理本次临时文件且保留已有目标文件。复用 `Store::open` 既有打开/迁移流程（允许初始化/迁移 schema，不新增 schema 变更），导出过程不写任何业务数据（message/attachment/folder/sync_state 不变）
-- EML 导入（P13，**暂不实现**）：命令与语义见 §7.2，先由协议 spike 决定；P12 不提供 `import` / `send --eml`
+- EML 导入（P13，**评估完成，暂不实现**）：13a 协议 spike 结论见 §7.2；当前不提供 `draft import` / `send --eml`，不立项 13b/13c
 - 不打印任何密码
 
 ---
@@ -996,6 +996,15 @@ S/MIME（P8）
 
 **范围决定**：P12 只做导出（只读、协议已实测）。导入会写邮件（发信不可逆 / 草稿会落到服务器），且有未验证的服务器行为，列为 P13；当前不提供任何导入命令。P13 先做 13a spike（主控联网、合成 `.eml`、自发自收并清理），结果回填后再决定实现哪种形态。
 
+**13a 结论（2026-12-24，实测）**：完成协议 spike（合成 `.eml`/合成证书、仅自发自收、测试前缀 `EAS-SPIKE-P13-20261224-0925`，测试草稿/邮件/临时密钥均已清理；详见 `docs/eas-notes.md`「P13a EML 导入协议 spike」）。**决定：暂不实现任何导入命令，不立项 13b/13c**：
+
+- **草稿形态（Sync Add Body.Type=4）**：普通带附件、HTML、含 From/Cc/Bcc/Date/Message-ID、S/MIME 签名、S/MIME 加密、20MiB 附件样本均 Add Status=1；P12 `Body.Type=4 + MIMESupport=2` Fetch 取回的原始 MIME 与输入**逐字节一致**（无剥离/改写），签名样本 `cms_integrity_ok=true` 且 `chain_trusted=true`（合成根），加密样本可识别 `application/pkcs7-mime; smime-type=enveloped-data` / `pkcs7-envelopedData` 并解密回内层一致。普通 Sync 可见 Subject/From/To/Cc/DateReceived/附件等，但**不返回 Bcc**（仅 Sync 不可见；raw Fetch 保留 Bcc 头）；加密草稿 Sync 正文为空、`smime.p7m` 列为附件。
+- **P11 `draft edit`/`draft send` 对导入草稿的影响**：signed/encrypted 草稿被直接拒绝（exit 1「appears to be S/MIME signed or encrypted」，草稿保留，不发送）；plain 导入草稿重建后附件保留、To/Cc 保留，但**纯文本正文被误判/改写为 HTML**（原 `text/plain` 变 `text/html` 并加 `<br>`），Date/Message-ID 重新生成、Bcc 丢失、From 不一致时被改为账号地址；原因是外部草稿用 Fetch Type=1/2 差异判 HTML，而服务器对纯文本草稿 Type=1 返回 CRLF 文本、Type=2 返回 `<br>` 渲染，导致误判。20MiB 草稿 edit 约 120s 后网络超时（exit 4，旧草稿保留，按非幂等要求未重试，sync 后无新残留）。
+- **直接 raw `SendMail`（`Content-Type: message/rfc822`）**：所有样本 HTTP 200（空响应）并送达自身（SendMail 请求无收件人参数，投递按 MIME 头；本次 To/Cc/Bcc 均为同一自身地址，无法验证独立收件/去重）；普通/HTML/签名/加密/20MiB 附件样本的正文与 MIME 实体**逐字节保留**（附件解码 SHA 一致），签名 `cms_integrity_ok=true`/`chain_trusted=true`，加密信封 `pkcs7-envelopedData` 且解密内层一致；外层 From/To/Cc/Subject/日期/自定义头保留（From 与认证账号不一致时服务器保留 From 并补 `Sender: 认证账号`），**Message-ID 总被改写**为服务器 Coremail 形式（缺 Date 时服务器补当前时间）；投递 MIME 中 **Bcc 头被剥离**；原 DKIM-Signature 等头保留，但经 Message-ID 改写/加 Sender 后不能假定仍有效。20MiB 附件（原始 MIME 约 28.7MB）可接受并送达（单次约 105–128s）；未测到上限。重复提交同一原始 Message-ID（同内容重发）HTTP 200 但在轮询窗口内未送达（疑似去重；换 Message-ID 后立即送达），成功响应无状态体，HTTP 200 不能确认送达。
+- **Bcc 独立性未验证**：当前仅有单一自有地址，未构造可区分的 To/Cc/Bcc 自有别名，且不向外部地址发信；无法验证 Bcc 收件人送达与可见头隔离。本次观察：草稿 Sync 不返回 Bcc（raw Fetch 保留）；直发投递 MIME 中 Bcc 头被剥离；`draft send` 重建 MIME 时丢弃导入草稿的 Bcc。
+- **未验证项**：非 UTF-8/8bit 原始 MIME 经 WBXML Data 上传未测（本次样本均为 ASCII/UTF-8）；Message-ID 重复抑制机制未定位；Bcc 独立性未验证；服务器超大附件精确上限未测。
+- **判定**：草稿导入虽存储字节保真，但现有 CLI 编辑/发送会破坏纯文本/Bcc/S/MIME 语义且大草稿超时；`send --eml` 虽能透传签名/加密/附件，但存在 Message-ID 改写、From/Sender 与 DKIM 语义变化、重复 Message-ID 疑似静默不送达、Bcc 未验证、大文件耗时与 HTTP 200 无送达确认等未解决风险。因此当前保持只读导出，不提供 `draft import` / `send --eml`；若未来重启，需先补齐 Bcc 可区分地址验证、Message-ID 去重机制确认、From/Sender/DKIM 策略及大文件超时/送达确认设计。
+
 候选形态：
 
 1. **草稿导入（优先候选）**：`draft import <FILE.eml> [--json]` —— 读 `.eml` 原始 MIME，走 P11a 已验证的 `Sync Add AirSyncBase.Body{Type=4, Data=<MIME>}` 建服务器草稿（不直接发信；用户可在网页/其它客户端检查后再发）。需 spike：MIME 里的 `From`/`Date`/`Message-ID`/`Bcc` 服务器如何处理，带 `smime.p7m`/`multipart/signed` 的草稿能否创建与读回，超大附件限制；并评估 P11 的 `draft edit`/`draft send` 会重建 MIME，对导入的签名信、加密信与 Bcc 有什么影响。
@@ -1012,7 +1021,7 @@ S/MIME（P8）
 - 草稿/发信输出不打印正文与 Bcc 地址；合成测试样本（含合成密钥、响应、日志）不入库
 - Bcc 隐私验证：同一地址同时用作 To/Cc/Bcc 可能被服务器去重/合并，不能独立验证；需使用受控且可区分的自有地址/别名，没有该环境时在结论中记录为未验证
 - 13a 测试需带唯一测试前缀；非幂等请求（Add/SendMail）超时不得自动重放；失败后按测试标识核查服务器残留并清理
-- 13a spike 前不写实现任务书（13b/13c 待定）
+- 13a 已完成，结论暂不实现（13b/13c 不立项；若未来重启需重新确认上述 Bcc/Message-ID/From-DKIM/大文件风险）
 
 ### 7.3 回复、线程头与引用（P14）
 
@@ -1205,7 +1214,7 @@ eas-cli certs <email>...                # 查/刷新收件人证书（打印 sub
 | EML 导出原始 MIME 的字节保真（**P12a 部分验证 2026-12-23**） | 导出的 `.eml` 非原始字节 | 实测普通/签名/加密/附件 4 类样本，`Body.Data` 为 CRLF 原文；签名样本导出后 `openssl cms -verify -inform SMIME -noverify` 的 CMS 签名完整性验证成功（`-noverify` 不校验证书链）。`Data` 经 WBXML `STR_I` UTF-8 文本传输，本次样本 MIME 全为 ASCII（因此字符数等于 UTF-8 字节数）；非 UTF-8 的 8bit 历史邮件未测。实现必须走严格解码（非法 UTF-8 报协议错误、`OPAQUE` 保留字节），`Body.Type!=4`/长度不符拒绝写出；验收需用同封独立 Fetch 原始字节比对，不能只靠验签成功推断整封原样 |
 | EML 导出大邮件（50MB 附件未测） | 内存/超时/响应截断 | WBXML 响应整体进内存且无流式；实现必须整体校验 `Truncated`/`EstimatedDataSize` 与实际字节数后再写盘，失败不落半成品；大邮件真实验收按需另做并记录耗时/内存，必要时后续再评估上限提示 |
 | EML 导出依赖服务器存储的 MIME | 与发件人原始字节可能有服务器侧差异 | 导出的是服务器存储的原始 RFC822 MIME；签名样本 CMS 验签成功只说明受保护 MIME 实体完整（不证明外层头与服务器存储版本外的一切）；不承诺修复服务器侧已有改写；文档注明「服务器存储版本」 |
-| EML 导入服务器行为未测（P13） | From 伪造/被改写、Bcc 泄露、签名/加密语义、超大附件拒收 | P13 先做 13a spike（合成 `.eml`、自发自收、清理）再决定；用 P12 Fetch 比对导入前后原始 MIME；Bcc 用可区分地址验证（否则标未验证）；默认原样透传、不静默改签名实体/加密正文；未验证前不提供导入命令 |
+| EML 导入服务器行为（**P13a 已测 2026-12-24；结论暂不实现**） | From/Sender 与 Message-ID 变化、Bcc 泄露/丢弃、签名/加密语义、重复投递、超大附件超时 | 实测（合成 `.eml`/合成证书、自发自收、已清理）：草稿 Sync Add Body.Type=4 + P12 Fetch 逐字节一致，签名 `cms_integrity_ok/chain_trusted` 均 true，加密 envelope/解密内层一致；但 Sync 不返回 Bcc，P11 `draft edit/send` 拒绝 S/MIME 且把纯文本误判为 HTML 外加 `<br>`、丢 Bcc/Date/Message-ID，20MiB edit 约 120s 超时。raw SendMail HTTP 200 空响应：正文/附件/签名/加密实体保留，From 保留但异账号时补 `Sender`，Message-ID 总被改写，Bcc 头投递时剥离，Date 保留/缺失则补当前，DKIM 头保留但不可假定有效，20MiB 附件约 28.7MB 成功（105–128s），重复原始 Message-ID 疑似静默不送达。**Bcc 独立性未验证**（无第二自有地址）；非 UTF-8 8bit MIME 未测。决策：不提供 `draft import` / `send --eml`，保持只读导出；未来重启需先确认 Bcc、Message-ID 去重、From/Sender/DKIM 与大文件送达语义 |
 | 读信格式展示（P15）：HTML 为主、纯文本降级失真（§2 抽样） | 人和 agent 都读不懂表格/排版 | 共享 HTML→AST 解析（`html_doc.rs`），human 终端富文本、`--agent` 结构化 blocks/表格 JSON、`--open` 浏览器完整预览；旧 `--html`/`--json` 保留兼容 |
 | S/MIME 加密邮件解密只产出纯文本 | 约半数邮件无法按 HTML 原貌展示，表格/内嵌图丢失 | P15 前置扩展 §6.1.6：解密/验签保留 `InnerMime`（HTML + CID 附件 + 普通附件），human/agent/--open 共用；仅纯文本时标注降级；不回退外层正文；`--json`/`--html` 旧行为不变 |
 | `--agent`/`--open` 表格与合并单元格还原不准确 | 行列错位或表头误判 | DOM 解析 + `rowspan`/`colspan` 展开及上限（行/列/单元格/span）与 `spans` 归属；表头仅用 DOM/行内样式判定并保留 `headers=[]` 分支；嵌套表扁平化；复杂表降级 + warning |

@@ -23,7 +23,7 @@
 | P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 | P11 | 草稿功能（创建/编辑/发送/删除） | ✅ 已完成（macOS 2026-12-23；Windows 4090-1wt 2026-12-24） | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
 | P12 | EML 导出（原始 MIME） | ✅ **完整验收通过**（macOS 2026-12-23；Windows 4090-1wt 2026-12-24） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
-| P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
+| P13 | EML 导入（评估） | ✅ 已完成（2026-12-24；13a 结论：暂不实现，不立项 13b/13c） | 13a 全部实测并清理；保留 P12 只读导出 |
 | P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | ✅ 已完成（P14a/P14b/P14c + Windows 兼容验收，2026-12-24） | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，S/MIME 签名/加密保留线程头，测试邮件清理无残留 |
 | P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 🔄 设计已定并经七轮 Codex 审查（2026-12-23）；15a/15b 开始实现 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
 
@@ -842,27 +842,31 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 
 ---
 
-## P13 · EML 导入（评估；待 13a spike 决策，暂不实现）
+## P13 · EML 导入（评估；13a 已完成，结论暂不实现）
 
 设计依据：[DESIGN.md](DESIGN.md) §7.2「EML 导入（P13 候选，先 spike 再决定）」。
 
-结论先行：P12 只做导出。导入会写邮件（发信不可逆 / 草稿落到服务器），且服务器对 From/收件人/签名信的处理未验证，**13a 通过前不提供导入命令，也不写 13b/13c**。
+状态：**已完成**（2026-12-24，主控）。13a 实测结论：**暂不实现导入，不立项 13b/13c**；保留 P12 只读导出。实测记录见 `docs/eas-notes.md`「P13a EML 导入协议 spike」，设计已回填 DESIGN.md §7.2/§10。
 
-依赖：13a 中「用真实 `draft edit`/`draft send` 评估重建 MIME 的影响」依赖 P11b 可用；P11b 未完成前该子项记为待验证，其余 13a 项（原始 Sync Add/Delete、raw SendMail、P12 Fetch 比对）可先行。
+结论先行：P12 只做导出。导入会写邮件（发信不可逆 / 草稿落到服务器），且服务器对 From/收件人/签名信的处理未验证，**13a 前不提供导入命令，也不写 13b/13c**。
 
-### 13a 协议 spike（主控联网；暂未开始）
+依赖：13a 中「用真实 `draft edit`/`draft send` 评估重建 MIME 的影响」依赖 P11b 可用；P11b 已完成，本项已实测。
+
+### 13a 协议 spike（主控联网；已完成 2026-12-24）
 
 任务（只用合成 `.eml`/合成证书/合成 pfx，完成后删除测试信/草稿与临时密钥；记录唯一测试前缀如 `EAS-SPIKE-P13-<时间>`）：
-- [ ] 准备合成 `.eml`：普通带附件、HTML、`To/Cc/Bcc` 齐全、`From` 与账号不一致、带 `Date`/`Message-ID`、S/MIME 签名（合成 pfx）、S/MIME 加密（自签证书）。Bcc 隐私测试不得只用同一地址同时充当 To/Cc/Bcc（可能被去重）；需使用受控且可区分的自有地址/别名；若没有该环境，在结论中明确记为「Bcc 独立性未验证」。
-- [ ] 评估草稿形态：`Sync Add Body.Type=4 Data=<.eml 原始 MIME>`（P11a 已验证通道）→ 响应 `Responses/Add Status`/ServerId → 普通 Sync 核对可见字段，**并**对新建草稿做 P12 `Body.Type=4 + MIMESupport=2` Fetch 取原始 MIME，与导入前 `.eml` 逐项/逐字节比对，分别判定「字段不可见（Sync 不返回）」「服务器剥离」「服务器改写」，分别记录 CMS 签名实体完整性（`cms_integrity_ok`，如 `openssl cms -verify -inform SMIME -noverify`，仅签名/内容完整性）与证书链可信性（`chain_trusted`，用显式合成根或默认链校验；证书链失败不等于服务器改写）、加密信封能否识别（`application/pkcs7-mime` enveloped-data）；无法取得原始 MIME 时该项标记「未验证」而非推断；若 Sync 与 Type=4 Fetch 两条读取路径都不返回某字段，记录为「两条读取路径均不可见，服务器存储状态未确认」，不臆断为剥离/改写；覆盖 Bcc、附件、签名信封、加密信封、超大附件限制。
-- [ ] 评估 P11 `draft edit`/`draft send` 对导入草稿的影响（依赖 P11b；未完成前标待验证）：替换式 edit 重建 MIME 后签名/加密/Bcc/附件是否保留或丢失；send 后自发自收核对。
-- [ ] 评估直接发信形态：raw `SendMail`（`Content-Type: message/rfc822`）提交原样 `.eml` → 自发自收读回（**必须**用 P12 `Body.Type=4 + MIMESupport=2` Fetch 取原始 MIME 与导入前逐项/逐字节比对，分别记录 CMS 签名实体完整性与证书链可信性（`cms_integrity_ok` / `chain_trusted`，证书链失败不等于服务器改写）、核对加密信封识别，并用收件箱视图核对可见字段；无法取得原始 MIME 时该项标记「未验证」而非推断）：服务器是否改写/拒绝 From（与认证账号不一致时）、收件人是否只取 MIME 头、Date/Message-ID 是否改写、签名信受签 MIME 实体 CMS 完整性（`cms_integrity_ok`，`-noverify`）与证书链（`chain_trusted`）分别记录、加密信封能否识别（enveloped-data）且是否原样透传（无法取回原始 MIME 时标记未验证；证书链失败不等于服务器改写）、大小限制；注意 `multipart/signed` 只保护被签名 MIME 实体，外层头改写不等于 CMS 失效，但需记录 DKIM/展示影响。
-- [ ] 安全/隐私：Bcc 地址是否泄露到可见头/其它收件人；原 `.eml` 的 DKIM/签名头在改写后的处理策略。
-- [ ] 测试纪律：Add/SendMail 等非幂等请求超时不得自动重放；失败后按唯一测试前缀核查服务器残留并清理；合成密钥/响应/日志不提交、测试后清理。
-- [ ] 结论回填 DESIGN.md §7.2 / §10 与 `docs/eas-notes.md`；据此决定是否做 13b/13c，以及选 `draft import` 还是 `send --eml`（或都不做）。
-- [ ] 清理测试草稿/测试信并确认无残留。
+- [x] 准备合成 `.eml`：普通带附件、HTML、`To/Cc/Bcc` 齐全、`From` 与账号不一致、带 `Date`/`Message-ID`、S/MIME 签名（合成 pfx）、S/MIME 加密（自签证书）。Bcc 隐私测试不得只用同一地址同时充当 To/Cc/Bcc（可能被去重）；需使用受控且可区分的自有地址/别名；若没有该环境，在结论中明确记为「Bcc 独立性未验证」。（本次单账号环境，**Bcc 独立性未验证**）
+- [x] 评估草稿形态：`Sync Add Body.Type=4 Data=<.eml 原始 MIME>`（P11a 已验证通道）→ 响应 `Responses/Add Status`/ServerId → 普通 Sync 核对可见字段，**并**对新建草稿做 P12 `Body.Type=4 + MIMESupport=2` Fetch 取原始 MIME，与导入前 `.eml` 逐项/逐字节比对，分别判定「字段不可见（Sync 不返回）」「服务器剥离」「服务器改写」，分别记录 CMS 签名实体完整性（`cms_integrity_ok`，如 `openssl cms -verify -inform SMIME -noverify`，仅签名/内容完整性）与证书链可信性（`chain_trusted`，用显式合成根或默认链校验；证书链失败不等于服务器改写）、加密信封能否识别（`application/pkcs7-mime` enveloped-data）；无法取得原始 MIME 时该项标记「未验证」而非推断；若 Sync 与 Type=4 Fetch 两条读取路径都不返回某字段，记录为「两条读取路径均不可见，服务器存储状态未确认」，不臆断为剥离/改写；覆盖 Bcc、附件、签名信封、加密信封、超大附件限制。（6 类样本 Add Status=1；raw Fetch 全部逐字节一致；签名 `cms_integrity_ok/chain_trusted=true`；加密 envelope/解密内层一致；Sync 不返回 Bcc；20MiB 附件成功）
+- [x] 评估 P11 `draft edit`/`draft send` 对导入草稿的影响（依赖 P11b；未完成前标待验证）：替换式 edit 重建 MIME 后签名/加密/Bcc/附件是否保留或丢失；send 后自发自收核对。（signed/encrypted 拒绝 exit 1 且草稿保留；plain/HTML 重建后附件保留但纯文本变 HTML `<br>`、Bcc/Date/Message-ID 丢失/重生成、From 改写；20MiB edit 约 120s 超时且旧草稿保留、无重试残留）
+- [x] 评估直接发信形态：raw `SendMail`（`Content-Type: message/rfc822`）提交原样 `.eml` → 自发自收读回（**必须**用 P12 `Body.Type=4 + MIMESupport=2` Fetch 取原始 MIME 与导入前逐项/逐字节比对，分别记录 CMS 签名实体完整性与证书链可信性（`cms_integrity_ok` / `chain_trusted`，证书链失败不等于服务器改写）、核对加密信封识别，并用收件箱视图核对可见字段；无法取得原始 MIME 时该项标记「未验证」而非推断）：服务器是否改写/拒绝 From（与认证账号不一致时）、收件人是否只取 MIME 头、Date/Message-ID 是否改写、签名信受签 MIME 实体 CMS 完整性（`cms_integrity_ok`，`-noverify`）与证书链（`chain_trusted`）分别记录、加密信封能否识别（enveloped-data）且是否原样透传（无法取回原始 MIME 时标记未验证；证书链失败不等于服务器改写）、大小限制；注意 `multipart/signed` 只保护被签名 MIME 实体，外层头改写不等于 CMS 失效，但需记录 DKIM/展示影响。（HTTP 200 空响应；正文/附件/签名/加密实体保留；From 保留，异账号补 `Sender`；Message-ID 总改写；Date 保留/缺失补当前；20MiB 成功；重复 Message-ID 疑似静默不送达；HTTP 200 无送达确认）
+- [x] 安全/隐私：Bcc 地址是否泄露到可见头/其它收件人；原 `.eml` 的 DKIM/签名头在改写后的处理策略。（投递 MIME 剥离 Bcc 头；草稿 Sync 不返回 Bcc、raw Fetch 保留；Bcc 独立性未验证；DKIM-Signature 等原头保留但不可假定有效）
+- [x] 测试纪律：Add/SendMail 等非幂等请求超时不得自动重放；失败后按唯一测试前缀核查服务器残留并清理；合成密钥/响应/日志不提交、测试后清理。（20MiB draft edit 超时后未重试并核查无残留）
+- [x] 结论回填 DESIGN.md §7.2 / §10 与 `docs/eas-notes.md`；据此决定是否做 13b/13c，以及选 `draft import` 还是 `send --eml`（或都不做）。（结论：暂不实现，不立项 13b/13c）
+- [x] 清理测试草稿/测试信并确认无残留。（Drafts/Inbox/Sent/Trash 均无测试前缀；计数恢复基线 8/3343/147/0；临时密钥/DB 副本/样本/日志已清理）
 
 **验收（spike）**：上述问题逐项有实测结论（含响应/命令/日志摘要，已脱敏），测试数据清理干净；未验证前不在代码里加入口。
+
+**实测记录（2026-12-24）**：详细样本字节数、响应/命令/错误摘要与清理记录见 `docs/eas-notes.md`「P13a EML 导入协议 spike」；**Bcc 独立性未验证**（单账号，无可区分自有别名）；**决策：暂不实现导入，不立项 13b/13c**，保留 P12 只读导出。
 
 ---
 
