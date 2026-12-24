@@ -267,18 +267,27 @@ pub fn top_level_subject(mime: &[u8]) -> Result<String> {
         .unwrap_or_default())
 }
 
-/// 宽松解析顶层 To/Cc（仅用于导入草稿的本地行元数据；非法项忽略）。
-pub fn top_level_to_cc_addresses(mime: &[u8]) -> Result<(Vec<String>, Vec<String>)> {
+fn top_level_loose_addresses(mime: &[u8], name: &str) -> Result<Vec<String>> {
     let structure = parse_structure(mime)?;
     let fields = collect_fields(&structure.lines);
-    let collect = |name: &str| -> Vec<String> {
-        fields
-            .iter()
-            .filter(|field| field.name == name)
-            .flat_map(|field| parse_address_list(&field.value).addresses)
-            .collect()
-    };
-    Ok((collect("to"), collect("cc")))
+    Ok(fields
+        .iter()
+        .filter(|field| field.name == name)
+        .flat_map(|field| parse_address_list(&field.value).addresses)
+        .collect())
+}
+
+/// 宽松解析顶层 To/Cc（仅用于导入草稿的本地行元数据；非法项忽略）。
+pub fn top_level_to_cc_addresses(mime: &[u8]) -> Result<(Vec<String>, Vec<String>)> {
+    Ok((
+        top_level_loose_addresses(mime, "to")?,
+        top_level_loose_addresses(mime, "cc")?,
+    ))
+}
+
+/// 宽松解析顶层 Bcc（仅用于 `draft import` 错误脱敏；非法项忽略，不落本地行）。
+pub fn top_level_bcc_addresses(mime: &[u8]) -> Result<Vec<String>> {
+    top_level_loose_addresses(mime, "bcc")
 }
 
 const MAX_MIME_DEPTH: usize = 32;

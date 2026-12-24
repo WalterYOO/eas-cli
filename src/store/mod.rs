@@ -30,7 +30,7 @@ pub use schema::{default_attachments_dir, default_db_path};
 pub const BODY_STATE_MISSING: &str = "missing";
 pub const BODY_STATE_PARTIAL: &str = "partial";
 pub const BODY_STATE_FULL: &str = "full";
-/// `draft import` 初始本地投影：不视为 `full`；只有后续 Sync 明确刷新完整投影字段后才清除。
+/// `draft import` 的持久 sentinel：edit/send 始终拒绝；Sync/read/reply 可更新正文等字段但不清除。
 pub const BODY_STATE_IMPORT_INCOMPLETE: &str = "import-incomplete";
 
 /// 当前 UTC 时间，ISO-8601 秒精度（`2026-12-22T08:00:00Z`）。
@@ -737,11 +737,13 @@ impl Store {
         body_state: &str,
     ) -> Result<bool> {
         let updated = self.conn.execute(
-            "UPDATE message SET body_text = ?1, body_state = ?2
-             WHERE id = ?3 AND folder_id = ?4 AND server_id = ?5
-               AND folder_id IN (SELECT id FROM folder WHERE account_id = ?6 AND id = ?4)",
+            "UPDATE message SET body_text = ?1,
+                    body_state = CASE WHEN body_state = ?2 THEN body_state ELSE ?3 END
+             WHERE id = ?4 AND folder_id = ?5 AND server_id = ?6
+               AND folder_id IN (SELECT id FROM folder WHERE account_id = ?7 AND id = ?5)",
             params![
                 body_text,
+                BODY_STATE_IMPORT_INCOMPLETE,
                 body_state,
                 expected.message_id,
                 expected.folder_id,
@@ -858,10 +860,11 @@ impl Store {
         };
         let (new_html, new_html_state) =
             merge_html(old_html.as_deref(), &old_html_state, body_html, html_state);
+        let import_incomplete = old_body_state == BODY_STATE_IMPORT_INCOMPLETE;
         let old_body_is_empty = old_body
             .as_deref()
             .is_none_or(|text| text.trim().is_empty());
-        let (new_body, new_body_state) = if old_body_is_empty {
+        let (new_body, raw_new_body_state) = if old_body_is_empty {
             if body_text.is_empty() {
                 (old_body, old_body_state)
             } else {
@@ -874,6 +877,11 @@ impl Store {
                 body_state,
                 Some(body_text),
             )
+        };
+        let new_body_state = if import_incomplete {
+            BODY_STATE_IMPORT_INCOMPLETE.to_string()
+        } else {
+            raw_new_body_state
         };
         let updated = tx.execute(
             "UPDATE message SET body_html = ?1, html_state = ?2, body_text = ?3, body_state = ?4
@@ -1940,8 +1948,6 @@ fn upsert_message_on(conn: &Connection, folder_id: i64, message: &NewMessage) ->
         }
         Some(current) => {
             let present = message.present;
-            let old_to_addrs_empty = current.to_addrs.is_empty();
-            let old_cc_addrs_empty = current.cc_addrs.is_empty();
             let subject = if present.subject {
                 message.subject.clone()
             } else {
@@ -1985,17 +1991,7 @@ fn upsert_message_on(conn: &Connection, folder_id: i64, message: &NewMessage) ->
             let old_body_text = current.body_text;
             let old_body_state = current.body_state;
             let import_incomplete = old_body_state == BODY_STATE_IMPORT_INCOMPLETE;
-            // 只有本次 Sync 明确刷新了导入重建所需字段（subject/from/to/cc/正文/附件）
-            // 且正文为 full 时，才允许清除 import-incomplete guard；否则保留 guard，
-            // 防止缺 To/Cc/附件字段的局部增量更新让不完整投影被当成可重建草稿。
-            let projection_refresh_complete = present.subject
-                && present.from
-                && (present.to || old_to_addrs_empty)
-                && (present.cc || old_cc_addrs_empty)
-                && (present.attachments || !current.has_attachments)
-                && present.body
-                && message.body_state == BODY_STATE_FULL;
-            let (mut body_text, mut body_state) = if present.body {
+            let (body_text, mut body_state) = if present.body {
                 merge_body(
                     &old_body_state,
                     old_body_text.as_deref(),
@@ -2005,12 +2001,17 @@ fn upsert_message_on(conn: &Connection, folder_id: i64, message: &NewMessage) ->
             } else {
                 (old_body_text.clone(), old_body_state.clone())
             };
+            // 导入的原始草稿受持久保护：body_state='import-incomplete' 是持久 sentinel，
+            // Sync/read/reply 可以照常更新正文、HTML 与附件，但绝不清除 sentinel。
+            if import_incomplete {
+                body_state = BODY_STATE_IMPORT_INCOMPLETE.to_string();
+            }
             // Sync 本次带 body 时无法仅凭 body_text/body_state 判断 HTML 是否变化
             //（远端 HTML 变了但转文本相同，Sync 仍可能返回相同的 text/FULL）。
             // 因此只要本次带 body 就清除旧 HTML 缓存与原生 HTML 标记，强制后续
-            // edit/send 重新 Fetch 判定，绝不沿用可能陈旧的 body_html。
+            // read/show/export 重新获取，绝不沿用可能陈旧的 body_html。
             let body_present = present.body;
-            let (mut body_html, mut html_state, mut body_is_html) = if body_present {
+            let (body_html, html_state, body_is_html) = if body_present {
                 (None, BODY_STATE_MISSING.to_string(), false)
             } else {
                 (
@@ -2019,16 +2020,6 @@ fn upsert_message_on(conn: &Connection, folder_id: i64, message: &NewMessage) ->
                     current.body_is_html,
                 )
             };
-            if import_incomplete && !projection_refresh_complete {
-                body_state = BODY_STATE_IMPORT_INCOMPLETE.to_string();
-                // 保留导入投影的 HTML 类型/缓存标记，不让局部 Sync 清空。
-                body_html = current.body_html.clone();
-                html_state = current.html_state.clone();
-                body_is_html = current.body_is_html;
-                if body_text.is_none() {
-                    body_text = old_body_text;
-                }
-            }
             let has_attachments = if present.attachments {
                 message.has_attachments
             } else {
@@ -2727,6 +2718,60 @@ mod tests {
         assert!(!store
             .update_message_body(&missing_identity(aid, folder_id), "x")
             .unwrap());
+    }
+
+    #[test]
+    fn import_incomplete_sentinel_survives_body_html_reply_and_sync_updates() {
+        let (_db, store, _aid, folder_id) = setup();
+        let mut message = sample_message("import-sentinel");
+        message.body_text = Some("projection".to_string());
+        message.body_state = BODY_STATE_IMPORT_INCOMPLETE.to_string();
+        let id = store.upsert_message(folder_id, &message).unwrap();
+        let identity = identity_for(&store, id);
+
+        assert!(store.update_message_body(&identity, "read full").unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some("read full"));
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+
+        assert!(store
+            .update_message_body_with_state(&identity, "reply partial", BODY_STATE_PARTIAL)
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some("reply partial"));
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+
+        assert!(store
+            .update_message_html_and_body(
+                &identity,
+                "<p>reply html</p>",
+                BODY_STATE_FULL,
+                "reply html text",
+                BODY_STATE_FULL,
+            )
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>reply html</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
+        assert_eq!(stored.body_text.as_deref(), Some("reply html text"));
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+
+        assert!(store
+            .update_message_html(&identity, "<p>html only</p>", BODY_STATE_FULL)
+            .unwrap());
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>html only</p>"));
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+
+        let mut sync = sample_message("import-sentinel");
+        sync.body_text = Some("sync body".to_string());
+        sync.body_state = BODY_STATE_FULL.to_string();
+        sync.has_attachments = true;
+        assert_eq!(store.upsert_message(folder_id, &sync).unwrap(), id);
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some("sync body"));
+        assert!(stored.has_attachments);
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
     }
 
     #[test]

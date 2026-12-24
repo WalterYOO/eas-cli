@@ -982,7 +982,9 @@ mod tests {
     use crate::eas::models::{Folder, PresentFields};
     use crate::eas::transport::CommandTransport;
     use crate::service::draft::DRAFT_FOLDER_TYPE;
-    use crate::store::{NewMessage, StoredFolder, BODY_STATE_MISSING};
+    use crate::store::{
+        NewMessage, StoredFolder, BODY_STATE_IMPORT_INCOMPLETE, BODY_STATE_MISSING,
+    };
     use crate::wbxml::encode;
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -3264,5 +3266,44 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         assert!(!err.to_string().contains("ok@example.com"), "{err}");
+    }
+
+    #[test]
+    fn quote_body_html_fallback_preserves_import_sentinel() {
+        let (_db, store, account_id, folder) = setup("quote_import_sentinel");
+        let id = insert_message(
+            &store,
+            folder.id,
+            "1:import",
+            Some("S"),
+            Some("alice@example.com"),
+            &["bob@example.com"],
+            &[],
+            None,
+            BODY_STATE_IMPORT_INCOMPLETE,
+            None,
+            None,
+        );
+        let transport = MockTransport::new().with_posts(vec![
+            MockReply::Ok(text_response("1", Some("1"), Some("1"), None, None)),
+            MockReply::Ok(text_response(
+                "1",
+                None,
+                Some("2"),
+                None,
+                Some("<p>Fetched <b>html</b> body</p>"),
+            )),
+        ]);
+        let ctx = context_for(&store, account_id, id);
+        let out = fetch_quote_body(&store, &transport, &ctx, false).unwrap();
+        assert_eq!(out.body.as_deref(), Some("Fetched html body"));
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some("Fetched html body"));
+        assert_eq!(
+            stored.body_html.as_deref(),
+            Some("<p>Fetched <b>html</b> body</p>")
+        );
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
     }
 }

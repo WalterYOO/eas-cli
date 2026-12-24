@@ -354,7 +354,9 @@ pub fn ensure_full_body(
                             return Err(message_identity_changed_error(expected));
                         }
                         message.body_text = Some(text.to_string());
-                        message.body_state = BODY_STATE_PARTIAL.to_string();
+                        if message.body_state != crate::store::BODY_STATE_IMPORT_INCOMPLETE {
+                            message.body_state = BODY_STATE_PARTIAL.to_string();
+                        }
                     }
                 }
                 return Ok(FetchOutcome {
@@ -374,7 +376,9 @@ pub fn ensure_full_body(
                         return Err(message_identity_changed_error(expected));
                     }
                     message.body_text = Some(text);
-                    message.body_state = BODY_STATE_FULL.to_string();
+                    if message.body_state != crate::store::BODY_STATE_IMPORT_INCOMPLETE {
+                        message.body_state = BODY_STATE_FULL.to_string();
+                    }
                     Ok(FetchOutcome {
                         fetched: true,
                         truncated: false,
@@ -673,7 +677,9 @@ pub fn apply_html_fallback(
         return Err(message_identity_changed_error(expected));
     }
     message.body_text = Some(text);
-    message.body_state = body_state.to_string();
+    if message.body_state != crate::store::BODY_STATE_IMPORT_INCOMPLETE {
+        message.body_state = body_state.to_string();
+    }
     Ok(true)
 }
 
@@ -738,7 +744,9 @@ mod tests {
     use super::*;
     use crate::eas::models::Folder;
     use crate::eas::transport::CommandTransport;
-    use crate::store::{NewMessage, BODY_STATE_MISSING, BODY_STATE_PARTIAL};
+    use crate::store::{
+        NewMessage, BODY_STATE_IMPORT_INCOMPLETE, BODY_STATE_MISSING, BODY_STATE_PARTIAL,
+    };
     use crate::wbxml::{self, encode, tokens, WbxmlNode};
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -2579,5 +2587,33 @@ mod tests {
         assert_eq!(b.body_text.as_deref(), Some("Sensitive B body"));
         assert!(b.body_html.is_none());
         assert_eq!(b.html_state, BODY_STATE_MISSING);
+    }
+
+    #[test]
+    fn import_incomplete_guard_survives_html_fallback_backfill() {
+        let (_db, store, folder_id) = setup("import_guard_read_fallback");
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:import-fallback",
+            BODY_STATE_IMPORT_INCOMPLETE,
+            None,
+        );
+        let identity = identity_for_message(&store, id);
+        assert!(store
+            .update_message_html(&identity, "<p>Cached <b>HTML</b></p>", BODY_STATE_FULL)
+            .unwrap());
+        let mut message = store.get_message(id).unwrap().unwrap();
+        assert!(apply_html_fallback(&store, &identity, &mut message).unwrap());
+        assert_eq!(message.body_text.as_deref(), Some("Cached HTML"));
+        assert_eq!(message.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some("Cached HTML"));
+        assert_eq!(
+            stored.body_html.as_deref(),
+            Some("<p>Cached <b>HTML</b></p>")
+        );
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
     }
 }

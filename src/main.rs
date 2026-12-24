@@ -3707,7 +3707,7 @@ impl DraftNewOutput {
     }
 }
 
-const DRAFT_IMPORT_NOTE: &str = "`draft edit`/`draft send` rebuild the MIME from local fields (not byte-preserving; Bcc/Date/Message-ID may be lost; S/MIME drafts are rejected by draft edit/send). Inspect the stored raw MIME with `export` or send the original bytes with `send --eml`.";
+const DRAFT_IMPORT_NOTE: &str = "Imported raw drafts are permanently protected in this CLI: `draft edit`/`draft send` are always rejected because they rebuild the MIME from local fields (not byte-preserving; Bcc/Date/Message-ID may be lost); `sync` will not clear this protection. Inspect the stored raw MIME with `export` or send the original bytes with `send --eml`.";
 
 #[derive(Debug, Serialize)]
 struct DraftImportOutput {
@@ -5450,6 +5450,45 @@ mod tests {
         assert!(human.contains("smime: encrypted\n"));
         assert!(human.contains("attachments: 1\n"));
         assert!(human.contains("report.pdf"));
+    }
+
+    #[test]
+    fn show_output_renders_import_incomplete_empty_and_attachment_only_state() {
+        let mut message = sample_stored_message(9);
+        message.subject = Some("imported empty".to_string());
+        message.body_text = None;
+        message.body_state = crate::store::BODY_STATE_IMPORT_INCOMPLETE.to_string();
+        message.has_attachments = true;
+        let output = ShowOutput {
+            seq: 1,
+            id: message.id,
+            folder_id: message.folder_id,
+            folder_name: "草稿箱",
+            folder_server_id: "2",
+            server_id: &message.server_id,
+            received_at: message.received_at.as_deref(),
+            from_addr: message.from_addr.as_deref(),
+            to_addrs: &message.to_addrs,
+            cc_addrs: &message.cc_addrs,
+            subject: message.subject.as_deref(),
+            read: message.read,
+            importance: message.importance,
+            message_class: message.message_class.as_deref(),
+            body_state: &message.body_state,
+            has_attachments: message.has_attachments,
+            smime: message.smime.as_deref(),
+            smime_hint: read_service::smime_hint(&message),
+            attachments: &message.attachments,
+        };
+        let json = to_json(&output).expect("show json");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["body_state"], "import-incomplete");
+        assert_eq!(value["has_attachments"], true);
+        assert_eq!(value["folder_name"], "草稿箱");
+        let human = format_show_output(&output);
+        assert!(human.contains("body_state: import-incomplete\n"), "{human}");
+        assert!(human.contains("has_attachments: true\n"), "{human}");
+        assert!(human.contains("subject: "), "{human}");
     }
 
     #[test]
@@ -7506,6 +7545,12 @@ mod tests {
         assert!(value["from_original"].is_null());
         assert_eq!(value["from_final"], "alice@example.com");
         assert!(value["note"].as_str().unwrap().contains("draft edit"));
+        assert!(value["note"].as_str().unwrap().contains("draft send"));
+        assert!(value["note"]
+            .as_str()
+            .unwrap()
+            .contains("sync` will not clear"));
+        assert!(value["note"].as_str().unwrap().contains("export"));
         assert!(value["note"].as_str().unwrap().contains("send --eml"));
         assert_eq!(value["warning"], "local row not written");
 
