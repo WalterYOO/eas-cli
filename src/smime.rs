@@ -149,6 +149,13 @@ pub struct InnerPart {
     pub data: Vec<u8>,
 }
 
+/// 内层 MIME part 在 `inline_parts` / `attachments` 中的位置（统一遍历顺序条目）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InnerPartSlot {
+    pub inline: bool,
+    pub index: usize,
+}
+
 /// 解密/验签后的内层 MIME（P15a，供 P15c–P15f 的读信模式使用）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InnerMime {
@@ -157,9 +164,54 @@ pub struct InnerMime {
     pub inline_parts: Vec<InnerPart>,
     pub attachments: Vec<InnerPart>,
     pub warnings: Vec<String>,
+    /// 所有 part 在原始 MIME 树中的统一遍历顺序（引用 `inline_parts` / `attachments` 下标）。
+    /// 手工构造为空时调用方回退为 inline 后 attachments 的顺序。
+    pub part_order: Vec<InnerPartSlot>,
 }
 
 impl InnerMime {
+    /// 追加 part 并记录统一遍历顺序。
+    fn push_part(&mut self, part: InnerPart, inline: bool) {
+        if inline {
+            let index = self.inline_parts.len();
+            self.inline_parts.push(part);
+            self.part_order.push(InnerPartSlot {
+                inline: true,
+                index,
+            });
+        } else {
+            let index = self.attachments.len();
+            self.attachments.push(part);
+            self.part_order.push(InnerPartSlot {
+                inline: false,
+                index,
+            });
+        }
+    }
+
+    /// 按原始 MIME 遍历顺序返回所有 part 及其 inline 标记。
+    pub fn ordered_parts(&self) -> Vec<(&InnerPart, bool)> {
+        if self.part_order.is_empty() {
+            return self
+                .inline_parts
+                .iter()
+                .map(|part| (part, true))
+                .chain(self.attachments.iter().map(|part| (part, false)))
+                .collect();
+        }
+        self.part_order
+            .iter()
+            .filter_map(|slot| {
+                let part = if slot.inline {
+                    self.inline_parts.get(slot.index)
+                } else {
+                    self.attachments.get(slot.index)
+                };
+                part.map(|part| (part, slot.inline))
+            })
+            .collect()
+    }
+
     /// 按 CID 查找内嵌资源：先去尖括号/首尾空白精确匹配，未命中再做一次 ASCII 大小写不敏感匹配。
     /// 同时接受 `cid:` 前缀引用。
     #[allow(dead_code)] // P15c–P15f 读信模式使用
@@ -401,6 +453,19 @@ pub fn find_smime_attachment(
             SmimeKind::Signed => name_is_p7s(name),
         });
         matched
+    })
+}
+
+/// 查找任意扩展名为 `.p7m` / `.p7s` 的 S/MIME 候选附件（不依赖文件名推断内容类型）。
+pub fn find_any_smime_attachment(message: &StoredMessage) -> Option<&StoredAttachment> {
+    message.attachments.iter().find(|attachment| {
+        [
+            attachment.display_name.as_deref(),
+            Some(attachment.file_reference.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|name| name_is_p7m(name) || name_is_p7s(name))
     })
 }
 
@@ -2924,18 +2989,96 @@ fn parts_are_duplicate(left: &InnerPart, right: &InnerPart) -> bool {
         && left.filename == right.filename
 }
 
-fn push_part_dedup(parts: &mut Vec<InnerPart>, part: InnerPart) {
-    if !parts
-        .iter()
-        .any(|existing| parts_are_duplicate(existing, &part))
-    {
-        parts.push(part);
+fn push_inner_part_dedup(out: &mut InnerMime, part: InnerPart, inline: bool) {
+    let duplicate = if inline {
+        out.inline_parts
+            .iter()
+            .any(|existing| parts_are_duplicate(existing, &part))
+    } else {
+        out.attachments
+            .iter()
+            .any(|existing| parts_are_duplicate(existing, &part))
+    };
+    if !duplicate {
+        out.push_part(part, inline);
     }
 }
 
-fn merge_parts_dedup(dst: &mut Vec<InnerPart>, src: Vec<InnerPart>) {
-    for part in src {
-        push_part_dedup(dst, part);
+fn take_inner_part_slot(
+    inline_parts: &mut [Option<InnerPart>],
+    attachments: &mut [Option<InnerPart>],
+    slot: InnerPartSlot,
+) -> Option<InnerPart> {
+    if slot.inline {
+        inline_parts.get_mut(slot.index).and_then(Option::take)
+    } else {
+        attachments.get_mut(slot.index).and_then(Option::take)
+    }
+}
+
+/// 按 `src` 的原始 MIME 遍历顺序把 part 合并进 `out`；`dedup` 对同列表去重。
+fn merge_inner_parts(out: &mut InnerMime, src: &mut InnerMime, dedup: bool) {
+    let order = std::mem::take(&mut src.part_order);
+    let mut inline_parts: Vec<Option<InnerPart>> = std::mem::take(&mut src.inline_parts)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let mut attachments: Vec<Option<InnerPart>> = std::mem::take(&mut src.attachments)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let mut slots = order;
+    // 防御：手工构造的 part_order 可能遗漏条目，剩余 part 仍按原列表顺序合并。
+    slots.extend((0..inline_parts.len()).map(|index| InnerPartSlot {
+        inline: true,
+        index,
+    }));
+    slots.extend((0..attachments.len()).map(|index| InnerPartSlot {
+        inline: false,
+        index,
+    }));
+    for slot in slots {
+        let Some(part) = take_inner_part_slot(&mut inline_parts, &mut attachments, slot) else {
+            continue;
+        };
+        if dedup {
+            push_inner_part_dedup(out, part, slot.inline);
+        } else {
+            out.push_part(part, slot.inline);
+        }
+    }
+}
+
+/// 把 `src` 的全部 part 按原遍历顺序统一作为 inline 或普通附件合并进 `out`。
+fn merge_inner_parts_as(out: &mut InnerMime, src: &mut InnerMime, inline: bool) {
+    let order = std::mem::take(&mut src.part_order);
+    let mut inline_parts: Vec<Option<InnerPart>> = std::mem::take(&mut src.inline_parts)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let mut attachments: Vec<Option<InnerPart>> = std::mem::take(&mut src.attachments)
+        .into_iter()
+        .map(Some)
+        .collect();
+    if order.is_empty() {
+        for part in inline_parts.into_iter().flatten() {
+            out.push_part(part, inline);
+        }
+        for part in attachments.into_iter().flatten() {
+            out.push_part(part, inline);
+        }
+        return;
+    }
+    for slot in order {
+        if let Some(part) = take_inner_part_slot(&mut inline_parts, &mut attachments, slot) {
+            out.push_part(part, inline);
+        }
+    }
+    for part in inline_parts.into_iter().flatten() {
+        out.push_part(part, inline);
+    }
+    for part in attachments.into_iter().flatten() {
+        out.push_part(part, inline);
     }
 }
 
@@ -3636,11 +3779,7 @@ impl<'a> InnerMimeParser<'a> {
             size: bytes.len(),
             data: bytes,
         };
-        if inline {
-            out.inline_parts.push(part);
-        } else {
-            out.attachments.push(part);
-        }
+        out.push_part(part, inline);
         Ok(())
     }
 
@@ -3678,8 +3817,7 @@ impl<'a> InnerMimeParser<'a> {
                 break;
             }
             merge_inner_body(out, &mut temp);
-            merge_parts_dedup(&mut out.inline_parts, temp.inline_parts);
-            merge_parts_dedup(&mut out.attachments, temp.attachments);
+            merge_inner_parts(out, &mut temp, true);
             append_inner_warnings(out, temp.warnings);
             processed += 1;
         }
@@ -3768,8 +3906,7 @@ impl<'a> InnerMimeParser<'a> {
         let mut temp = InnerMime::default();
         self.process_entered_entity(&child, depth + 1, &mut temp)?;
         merge_inner_body(out, &mut temp);
-        out.inline_parts.extend(temp.inline_parts);
-        out.attachments.extend(temp.attachments);
+        merge_inner_parts(out, &mut temp, false);
         append_inner_warnings(out, temp.warnings);
 
         let mut scanner = multipart_scanner(entity, params, "multipart/related")?;
@@ -3824,11 +3961,7 @@ impl<'a> InnerMimeParser<'a> {
                         size: data.len(),
                         data,
                     };
-                    if as_inline {
-                        out.inline_parts.push(part);
-                    } else {
-                        out.attachments.push(part);
-                    }
+                    out.push_part(part, as_inline);
                 }
                 if let Some(text) = resource.text.take() {
                     let data = text.into_bytes();
@@ -3839,26 +3972,9 @@ impl<'a> InnerMimeParser<'a> {
                         size: data.len(),
                         data,
                     };
-                    if as_inline {
-                        out.inline_parts.push(part);
-                    } else {
-                        out.attachments.push(part);
-                    }
+                    out.push_part(part, as_inline);
                 }
-                for part in resource.inline_parts {
-                    if as_inline {
-                        out.inline_parts.push(part);
-                    } else {
-                        out.attachments.push(part);
-                    }
-                }
-                for part in resource.attachments {
-                    if as_inline {
-                        out.inline_parts.push(part);
-                    } else {
-                        out.attachments.push(part);
-                    }
-                }
+                merge_inner_parts_as(out, &mut resource, as_inline);
                 append_inner_warnings(out, resource.warnings);
             } else if let Err(message) =
                 self.process_leaf(&child, &child_mime, &child_params, out, mode)
@@ -3966,7 +4082,7 @@ impl<'a> InnerMimeParser<'a> {
                     size: bytes.len(),
                     data: bytes,
                 };
-                out.attachments.push(part);
+                out.push_part(part, false);
                 processed += 1;
                 continue;
             }
@@ -3983,8 +4099,7 @@ impl<'a> InnerMimeParser<'a> {
                 if !body_found {
                     body_found = true;
                     merge_inner_body(out, &mut temp);
-                    out.inline_parts.extend(temp.inline_parts);
-                    out.attachments.extend(temp.attachments);
+                    merge_inner_parts(out, &mut temp, false);
                 } else {
                     push_inner_warning(
                         out,
@@ -3992,30 +4107,34 @@ impl<'a> InnerMimeParser<'a> {
                     );
                     if let Some(html) = temp.html.take() {
                         let data = html.into_bytes();
-                        out.attachments.push(InnerPart {
-                            content_id: child_cid.clone(),
-                            filename: child_filename.clone(),
-                            mime: "text/html".to_string(),
-                            size: data.len(),
-                            data,
-                        });
+                        out.push_part(
+                            InnerPart {
+                                content_id: child_cid.clone(),
+                                filename: child_filename.clone(),
+                                mime: "text/html".to_string(),
+                                size: data.len(),
+                                data,
+                            },
+                            false,
+                        );
                     }
                     if let Some(text) = temp.text.take() {
                         let data = text.into_bytes();
-                        out.attachments.push(InnerPart {
-                            content_id: child_cid,
-                            filename: child_filename,
-                            mime: "text/plain".to_string(),
-                            size: data.len(),
-                            data,
-                        });
+                        out.push_part(
+                            InnerPart {
+                                content_id: child_cid,
+                                filename: child_filename,
+                                mime: "text/plain".to_string(),
+                                size: data.len(),
+                                data,
+                            },
+                            false,
+                        );
                     }
-                    out.inline_parts.extend(temp.inline_parts);
-                    out.attachments.extend(temp.attachments);
+                    merge_inner_parts(out, &mut temp, false);
                 }
             } else {
-                out.inline_parts.extend(temp.inline_parts);
-                out.attachments.extend(temp.attachments);
+                merge_inner_parts(out, &mut temp, false);
             }
             append_inner_warnings(out, temp.warnings);
             processed += 1;
@@ -4113,8 +4232,7 @@ impl<'a> InnerMimeParser<'a> {
             self.finish_multipart_scan(&scanner, processed, out)?;
         }
         merge_inner_body(out, &mut temp);
-        out.inline_parts.extend(temp.inline_parts);
-        out.attachments.extend(temp.attachments);
+        merge_inner_parts(out, &mut temp, false);
         append_inner_warnings(out, temp.warnings);
         Ok(())
     }
@@ -7419,6 +7537,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
             }],
             attachments: Vec::new(),
             warnings: vec!["inner warning".to_string()],
+            part_order: Vec::new(),
         });
         assert!(result.inner_mime().is_some());
         let json = serde_json::to_value(&result).unwrap();
@@ -7447,6 +7566,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
             }],
             attachments: Vec::new(),
             warnings: Vec::new(),
+            part_order: Vec::new(),
         };
         assert!(inner.find_inline_part_by_cid("€€").is_none());
         assert!(inner.find_inline_part_by_cid("€€€€").is_none());

@@ -314,6 +314,13 @@ pub fn build_read_content(input: ReadContentInput) -> ReadContent {
                     .as_deref()
                     .is_some_and(|entry_cid| cid_matches(entry_cid, cid))
         }) else {
+            push_warning_unique(
+                &mut warnings,
+                &format!(
+                    "inline image referenced in body not found in attachments: {}",
+                    sanitize_inline(cid)
+                ),
+            );
             continue;
         };
         let key = (
@@ -419,13 +426,7 @@ fn message_attachment_entry(
 
 fn append_inner_attachments(entries: &mut Vec<AttachmentEntry>, inner: &InnerMime) {
     let mut missing_names = 0usize;
-    for (next_index, (part, is_inline)) in inner
-        .inline_parts
-        .iter()
-        .map(|part| (part, true))
-        .chain(inner.attachments.iter().map(|part| (part, false)))
-        .enumerate()
-    {
+    for (next_index, (part, is_inline)) in inner.ordered_parts().into_iter().enumerate() {
         let name = part
             .filename
             .as_deref()
@@ -628,5 +629,153 @@ pub(crate) mod test_support {
             extra_warnings: Vec::new(),
             truncated: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::stored_message;
+    use super::*;
+    use crate::smime::{InnerMime, InnerPart, InnerPartSlot, SmimeKind, SmimeResult, SmimeStatus};
+    use crate::store::StoredAttachment;
+
+    fn inline_attachment(id: i64, name: &str, cid: &str) -> StoredAttachment {
+        StoredAttachment {
+            id,
+            display_name: Some(name.to_string()),
+            file_reference: format!("ref-{id}"),
+            size: Some(4),
+            is_inline: true,
+            content_id: Some(cid.to_string()),
+            local_path: None,
+        }
+    }
+
+    fn inner_part(filename: &str) -> InnerPart {
+        InnerPart {
+            content_id: None,
+            filename: Some(filename.to_string()),
+            mime: "application/octet-stream".to_string(),
+            size: 4,
+            data: b"data".to_vec(),
+        }
+    }
+
+    #[test]
+    fn unmatched_cid_warning_is_deduped_and_reaches_human_and_agent_outputs() {
+        let mut message = stored_message();
+        message.attachments = vec![inline_attachment(1, "present.png", "present")];
+        message.body_html = Some(
+            "<p><img src=\"cid:missing-cid\"><img src=\"cid:missing-cid\"><img src=\"cid:present\"></p>"
+                .to_string(),
+        );
+        message.html_state = "full".to_string();
+        let content = build_read_content(ReadContentInput {
+            message,
+            folder_name: "Inbox".to_string(),
+            folder_id: 7,
+            authoritative_inner: false,
+            smime: None,
+            extra_warnings: Vec::new(),
+            truncated: false,
+        });
+        let missing_warnings: Vec<_> = content
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("not found in attachments: missing-cid"))
+            .collect();
+        assert_eq!(missing_warnings.len(), 1, "warnings={:?}", content.warnings);
+        assert_eq!(content.inline_images.len(), 1);
+
+        let text = crate::render::text::render_text(
+            &content,
+            &crate::render::text::TextRenderOptions::plain(100),
+        );
+        assert_eq!(
+            text.matches("not found in attachments: missing-cid")
+                .count(),
+            1,
+            "text={text}"
+        );
+        let agent = crate::render::agent::render_agent_json(&content).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&agent).unwrap();
+        let warnings = value["warnings"].as_array().unwrap();
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning
+                    .as_str()
+                    .unwrap()
+                    .contains("not found in attachments: missing-cid"))
+                .count(),
+            1,
+            "agent={agent}"
+        );
+    }
+
+    #[test]
+    fn inner_attachment_index_preserves_interleaved_mime_traversal_order() {
+        let inner = InnerMime {
+            html: Some("<p>inner</p>".to_string()),
+            inline_parts: vec![inner_part("inline-a.png"), inner_part("inline-b.gif")],
+            attachments: vec![inner_part("attach-1.pdf"), inner_part("attach-2.txt")],
+            part_order: vec![
+                InnerPartSlot {
+                    inline: false,
+                    index: 0,
+                },
+                InnerPartSlot {
+                    inline: true,
+                    index: 0,
+                },
+                InnerPartSlot {
+                    inline: false,
+                    index: 1,
+                },
+                InnerPartSlot {
+                    inline: true,
+                    index: 1,
+                },
+            ],
+            ..InnerMime::default()
+        };
+        let smime = SmimeResult {
+            kind: SmimeKind::Encrypted,
+            status: SmimeStatus::Decrypted,
+            backend: None,
+            signer: None,
+            body_text: None,
+            warning: None,
+            error: None,
+            body_authoritative: true,
+            inner: Some(inner),
+        };
+        let content = build_read_content(ReadContentInput {
+            message: stored_message(),
+            folder_name: "Inbox".to_string(),
+            folder_id: 7,
+            authoritative_inner: true,
+            smime: Some(smime),
+            extra_warnings: Vec::new(),
+            truncated: false,
+        });
+        let observed: Vec<(&str, Option<usize>, bool)> = content
+            .attachments
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.index, entry.inline))
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                ("attach-1.pdf", Some(0), false),
+                ("inline-a.png", Some(1), true),
+                ("attach-2.txt", Some(2), false),
+                ("inline-b.gif", Some(3), true),
+            ]
+        );
+        assert!(content
+            .attachments
+            .iter()
+            .all(|entry| entry.source == AttachmentSource::SmimeInner));
     }
 }

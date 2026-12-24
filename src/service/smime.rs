@@ -29,15 +29,36 @@ pub struct SmimeOutcome {
     pub fetched: bool,
 }
 
-/// 消息是否带有可离线读取的 S/MIME 附件（有 `local_path` 且文件可读）。
+/// 消息是否带有可离线读取的 S/MIME 附件（任意 `.p7m`/`.p7s` 附件有 `local_path` 且文件可读）。
 pub fn has_local_smime_attachment(message: &StoredMessage) -> bool {
-    let Some(kind) = smime::detect_smime(message) else {
-        return false;
-    };
-    match smime::find_smime_attachment(message, kind) {
-        Some(attachment) => attachment_local_bytes(attachment).is_some(),
-        None => false,
-    }
+    message.attachments.iter().any(|attachment| {
+        is_smime_candidate_name(attachment) && attachment_local_bytes(attachment).is_some()
+    })
+}
+
+fn is_smime_candidate_name(attachment: &StoredAttachment) -> bool {
+    [
+        attachment.display_name.as_deref(),
+        Some(attachment.file_reference.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|name| {
+        let base = name
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        base.ends_with(".p7m") || base.ends_with(".p7s")
+    })
+}
+
+/// 按 `kind` 优先查找 S/MIME 候选附件；找不到时回退到任意 `.p7m`/`.p7s` 附件，
+/// 实际类型随后由 CMS 结构判定。
+fn find_smime_candidate(message: &StoredMessage, kind: SmimeKind) -> Option<&StoredAttachment> {
+    smime::find_smime_attachment(message, kind)
+        .or_else(|| smime::find_any_smime_attachment(message))
 }
 
 fn attachment_local_bytes(attachment: &StoredAttachment) -> Option<Vec<u8>> {
@@ -73,28 +94,6 @@ pub struct SmimeBytes {
     pub bytes: Result<Vec<u8>>,
     pub fetched: bool,
     pub from_local: bool,
-}
-
-/// 签名附件顶层 CMS 结构分类（按结构而非文件名判定）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignedStructure {
-    /// opaque signedData / enveloped-data / 超限：正文只来自内层，绝不回退外层。
-    Authoritative,
-    /// 顶层 detached 签名：正文来自外层邮件，附件用于验签。
-    Detached,
-    /// 无法识别的签名结构：不回退作为权威正文，按外层正文 + 验签错误展示。
-    Invalid,
-}
-
-/// 根据顶层 CMS 结构分类签名附件（P15c 路由依据）。
-pub fn classify_signed_bytes(bytes: &[u8], max_payload_bytes: usize) -> SignedStructure {
-    match smime::classify_top_level_pkcs7_payload(bytes, max_payload_bytes) {
-        smime::Pkcs7PayloadKind::Opaque(_)
-        | smime::Pkcs7PayloadKind::Oversized
-        | smime::Pkcs7PayloadKind::Enveloped => SignedStructure::Authoritative,
-        smime::Pkcs7PayloadKind::Detached(_) => SignedStructure::Detached,
-        smime::Pkcs7PayloadKind::Invalid(_) => SignedStructure::Invalid,
-    }
 }
 
 /// 旧附件处理结果是否可用于 `--fetch` 失败时回退。
@@ -252,7 +251,7 @@ pub fn load_smime_attachment_bytes(
     kind: SmimeKind,
     mode: SmimeLoadMode,
 ) -> Result<SmimeBytes> {
-    let Some(attachment) = smime::find_smime_attachment(message, kind) else {
+    let Some(attachment) = find_smime_candidate(message, kind) else {
         let name = match kind {
             SmimeKind::Encrypted => "smime.p7m",
             SmimeKind::Signed => "smime.p7s",
@@ -271,19 +270,33 @@ pub fn load_smime_attachment_bytes(
     })
 }
 
-fn body_candidates(body_text: Option<&str>) -> Vec<Vec<u8>> {
-    let Some(text) = body_text else {
-        return Vec::new();
-    };
-    let mut candidates = vec![text.as_bytes().to_vec()];
+fn push_body_candidate(candidates: &mut Vec<Vec<u8>>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let raw = text.as_bytes().to_vec();
+    if !candidates.contains(&raw) {
+        candidates.push(raw);
+    }
     let normalized = if text.contains("\r\n") {
         text.replace("\r\n", "\n")
     } else {
         text.replace('\n', "\r\n")
     };
-    let normalized_bytes = normalized.into_bytes();
-    if candidates[0] != normalized_bytes {
-        candidates.push(normalized_bytes);
+    let normalized = normalized.into_bytes();
+    if !candidates.contains(&normalized) {
+        candidates.push(normalized);
+    }
+}
+
+/// detached 验签的外层候选正文：纯文本与 HTML（按 UTF-8 原样 + LF/CRLF 换行变体）。
+fn body_candidates(body_text: Option<&str>, body_html: Option<&str>) -> Vec<Vec<u8>> {
+    let mut candidates = Vec::new();
+    if let Some(text) = body_text {
+        push_body_candidate(&mut candidates, text);
+    }
+    if let Some(html) = body_html {
+        push_body_candidate(&mut candidates, html);
     }
     candidates
 }
@@ -546,7 +559,7 @@ pub fn verify_signed_bytes(
     fetched: bool,
     max_payload_bytes: usize,
 ) -> SmimeOutcome {
-    let candidates = body_candidates(message.body_text.as_deref());
+    let candidates = body_candidates(message.body_text.as_deref(), message.body_html.as_deref());
     let mut body_text = message.body_text.clone();
     let mut body_authoritative = false;
     let mut inner: Option<InnerMime> = None;

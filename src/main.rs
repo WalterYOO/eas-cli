@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use serde::Serialize;
 
 use crate::cli::{Cli, Command, DraftAction, SmimeAction};
@@ -57,10 +57,30 @@ use crate::terminal::DropGuard;
 
 fn main() {
     let cli = Cli::parse();
+    if let Err(message) = validate_cli_usage(&cli) {
+        Cli::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
     if let Err(err) = run(cli) {
         eprintln!("eas-cli: {err}");
         std::process::exit(err.exit_code());
     }
+}
+
+/// 全局 `--json` 可出现在子命令前，绕过 clap 子命令参数的 conflicts 声明；
+/// 在入口显式拒绝与 P15 模式互斥的组合，按用法错误（exit 2）处理。
+fn validate_cli_usage(cli: &Cli) -> std::result::Result<(), String> {
+    if let Command::Read { agent, open, .. } = &cli.command {
+        if cli.json && (*agent || *open) {
+            return Err(
+                "the argument '--json' cannot be used with '--agent' or '--open' for `read` \
+                 (use `--html --json` for legacy JSON output)"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -850,6 +870,11 @@ fn run_read(
     allow_remote: bool,
     print_path: bool,
 ) -> Result<()> {
+    if json && (agent || open) {
+        return Err(Error::InvalidInput(
+            "--json cannot be combined with --agent or --open for `read`".to_string(),
+        ));
+    }
     if let Some(target) = target {
         if !latest {
             validate_target_input(target, by_id)?;
@@ -995,25 +1020,16 @@ impl read_modes::P15Services for MainP15Services<'_> {
                 smime_service::SmimeLoadMode::LocalPreferred,
             );
         }
-        match (self.resolve_credentials)(&self.account.email) {
-            Ok(password) => {
-                let transport =
-                    Transport::new(TransportConfig::from_account(self.account, &password));
-                smime_service::load_smime_attachment_bytes(
-                    store,
-                    expected,
-                    Some(&transport),
-                    message,
-                    kind,
-                    mode,
-                )
-            }
-            Err(err) => Ok(smime_service::SmimeBytes {
-                bytes: Err(err),
-                fetched: false,
-                from_local: false,
-            }),
-        }
+        let password = (self.resolve_credentials)(&self.account.email)?;
+        let transport = Transport::new(TransportConfig::from_account(self.account, &password));
+        smime_service::load_smime_attachment_bytes(
+            store,
+            expected,
+            Some(&transport),
+            message,
+            kind,
+            mode,
+        )
     }
 
     fn decrypt_encrypted(&self, bytes: &[u8], fetched: bool) -> smime_service::SmimeOutcome {
@@ -1093,6 +1109,9 @@ fn run_read_p15(
             fetch_attachment: Some(fetch_ref),
             now: None,
         })?;
+        for warning in &preview.warnings {
+            eprintln!("eas-cli: warning: {warning}");
+        }
         if print_path {
             println!("{}", preview.index_path.display());
             return Ok(());
@@ -5913,6 +5932,55 @@ mod tests {
         })
         .expect_err("non-auth error should propagate");
         assert!(matches!(err, Error::Config(_)), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p15_load_smime_bytes_preserves_auth_error_category() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-p15-smime-auth",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let mut sample = sample_stored_message(3);
+        sample.body_text = None;
+        sample.body_state = "missing".to_string();
+        sample.smime = Some("encrypted".to_string());
+        sample.attachments = vec![crate::store::StoredAttachment {
+            id: 1,
+            display_name: Some("smime.p7m".to_string()),
+            file_reference: "1:msg3:1".to_string(),
+            size: Some(10),
+            is_inline: false,
+            content_id: None,
+            local_path: None,
+        }];
+        let message = persist_stored_message(&store, sample);
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        let identity = MessageIdentity::new(folder.account_id, &message);
+        let config = config::AppConfig::default();
+        let services = MainP15Services {
+            config: &config,
+            account: &account,
+            resolve_credentials: &|_email| Err(Error::Auth("no password stored".to_string())),
+        };
+        let err = <MainP15Services as read_modes::P15Services>::load_smime_bytes(
+            &services,
+            &store,
+            &identity,
+            &message,
+            SmimeKind::Encrypted,
+            smime_service::SmimeLoadMode::LocalPreferred,
+        )
+        .expect_err("credential failure must remain Error::Auth");
+        assert!(matches!(err, Error::Auth(_)), "got {err:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

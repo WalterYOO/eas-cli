@@ -257,7 +257,12 @@ fn tighten_dir_permissions_unix(path: &Path) -> Result<()> {
     }
     // SAFETY: open 返回的是本次调用新创建的 fd，交由 OwnedFd 负责关闭。
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let raw = fd.as_raw_fd();
+    tighten_dir_permissions_fd(fd.as_raw_fd(), path)
+}
+
+/// 在已打开的目录句柄上校验并收紧为私有权限（Unix 0700 + 清除扩展 ACL）。
+#[cfg(unix)]
+pub(crate) fn tighten_dir_permissions_fd(raw: std::os::fd::RawFd, path: &Path) -> Result<()> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: fd 有效，stat 指向已初始化的栈内存。
     if unsafe { libc::fstat(raw, &mut stat) } != 0 {
@@ -313,6 +318,63 @@ fn tighten_dir_permissions_unix(path: &Path) -> Result<()> {
                     "failed to clear extended ACL on directory {}: {err}",
                     path.display()
                 ),
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// 在已打开的文件句柄上校验为普通文件并收紧为 0600（清除 macOS 扩展 ACL）。
+#[cfg(unix)]
+pub(crate) fn tighten_file_permissions_fd(raw: std::os::fd::RawFd, path: &Path) -> Result<()> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fd 有效，stat 指向已初始化的栈内存。
+    if unsafe { libc::fstat(raw, &mut stat) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to inspect file {}: {err}", path.display()),
+        )));
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(Error::Config(format!(
+            "refusing to use path that is not a regular file: {}",
+            path.display()
+        )));
+    }
+    // SAFETY: fd 指向已校验的普通文件。
+    if unsafe { libc::fchmod(raw, 0o600) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to tighten permissions on {}: {err}", path.display()),
+        )));
+    }
+    let mut verify: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fd 有效，verify 指向已初始化的栈内存。
+    if unsafe { libc::fstat(raw, &mut verify) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to verify permissions on {}: {err}", path.display()),
+        )));
+    }
+    let mode = verify.st_mode & 0o777;
+    if mode != 0o600 {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "failed to tighten permissions on {}: mode is {mode:o}, expected 600",
+                path.display()
+            ),
+        )));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_acl::clear_extended_acl(raw).map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to clear extended ACL on {}: {err}", path.display()),
             ))
         })?;
     }

@@ -570,6 +570,7 @@ mod tests {
                 data: b"%PDF".to_vec(),
             }],
             warnings: vec!["inner warning".to_string()],
+            part_order: Vec::new(),
         };
         let smime = SmimeResult {
             kind: SmimeKind::Encrypted,

@@ -3070,6 +3070,40 @@ fn read_p15_human_agent_and_open_print_path_offline() {
         .unwrap()
         .iter()
         .any(|warning| warning.as_str().unwrap().contains("credentials")));
+
+    // --open --print-path：预览 warnings 写到 stderr，stdout 仍只有一行路径。
+    let open_plain = run(
+        &[
+            "--config",
+            cfg,
+            "read",
+            "2",
+            "--id",
+            "--open",
+            "--print-path",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(
+        open_plain.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&open_plain)
+    );
+    let plain_path_out = stdout(&open_plain);
+    let plain_lines: Vec<&str> = plain_path_out.lines().collect();
+    assert_eq!(plain_lines.len(), 1, "stdout={plain_path_out:?}");
+    let plain_index = PathBuf::from(plain_lines[0]);
+    assert!(plain_index.is_file());
+    let plain_err = stderr(&open_plain);
+    assert!(
+        plain_err.contains("eas-cli: warning:"),
+        "stderr={plain_err}"
+    );
+    assert!(plain_err.contains("credentials"), "stderr={plain_err}");
+    let plain_index_html = fs::read_to_string(&plain_index).unwrap();
+    assert!(plain_index_html.contains("credentials"));
 }
 
 #[test]
@@ -3086,6 +3120,19 @@ fn read_p15_mode_combination_errors_exit_2_without_stdout() {
         vec!["--config", cfg, "read", "1", "--allow-remote"],
         vec!["--config", cfg, "read", "1", "--print-path"],
         vec!["--config", cfg, "read", "1", "--html", "--agent"],
+        // 子命令前的全局 --json 不能绕过与 --agent/--open 的互斥。
+        vec!["--json", "--config", cfg, "read", "1", "--agent"],
+        vec!["--json", "--config", cfg, "read", "1", "--open"],
+        vec!["--config", cfg, "--json", "read", "1", "--agent"],
+        vec![
+            "--config",
+            cfg,
+            "--json",
+            "read",
+            "1",
+            "--open",
+            "--print-path",
+        ],
     ] {
         let out = run(&args, home, Stdio::null());
         assert_eq!(out.status.code(), Some(2), "args={args:?}");
@@ -3096,4 +3143,19 @@ fn read_p15_mode_combination_errors_exit_2_without_stdout() {
         );
         assert!(!stderr(&out).is_empty(), "args={args:?}");
     }
+}
+
+#[test]
+fn read_p15_global_json_with_html_remains_valid_legacy_json() {
+    let (tmp, config) = setup_html_mail_fixture("read-p15-global-json-html");
+    let cfg = config.to_str().unwrap();
+    let out = run(
+        &["--json", "--config", cfg, "read", "1", "--html"],
+        Some(tmp.path()),
+        Stdio::null(),
+    );
+    let text = assert_ok(&out);
+    let value: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(value["subject"], "HTML Only");
+    assert!(value.get("body_html").is_some());
 }

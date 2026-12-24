@@ -12,9 +12,7 @@
 use crate::error::{Error, Result};
 use crate::render::{self, ReadContent, ReadContentInput};
 use crate::service::read::{self, FetchOutcome};
-use crate::service::smime::{
-    self as smime_service, SignedStructure, SmimeBytes, SmimeLoadMode, SmimeOutcome,
-};
+use crate::service::smime::{self as smime_service, SmimeBytes, SmimeLoadMode, SmimeOutcome};
 use crate::smime::{self, SmimeKind, SmimeResult};
 use crate::store::{MessageIdentity, Store, StoredMessage, BODY_STATE_PARTIAL};
 
@@ -141,20 +139,23 @@ pub fn load_p15_content(
     services: &dyn P15Services,
 ) -> Result<ReadContent> {
     let mut current = read::require_message_exact(store, expected)?;
-    let kind = smime::detect_smime(&current);
+    let hint = smime::detect_smime(&current);
     let mut warnings: Vec<String> = Vec::new();
     let mut truncated = false;
     let mut authoritative_inner = false;
     let mut smime_result: Option<SmimeResult> = None;
 
-    match kind {
-        Some(SmimeKind::Encrypted) => {
-            authoritative_inner = true;
-            let outcome = load_encrypted_p15(services, store, expected, &current, force_fetch)?;
-            smime_result = Some(outcome.result);
-        }
-        Some(SmimeKind::Signed) => {
-            let Some(_) = smime::find_smime_attachment(&current, SmimeKind::Signed) else {
+    if let Some(hint_kind) = hint {
+        if find_p15_candidate(&current, hint_kind).is_none() {
+            if hint_kind == SmimeKind::Encrypted {
+                authoritative_inner = true;
+                let outcome = smime_service::missing_attachment_outcome(
+                    SmimeKind::Encrypted,
+                    &current,
+                    false,
+                );
+                smime_result = Some(outcome.result);
+            } else {
                 let outcome =
                     smime_service::missing_attachment_outcome(SmimeKind::Signed, &current, false);
                 let fetch = fetch_outer_with_degrade(
@@ -163,98 +164,186 @@ pub fn load_p15_content(
                     expected,
                     &mut current,
                     force_fetch,
-                    kind,
+                    hint,
                 )?;
                 push_warning(&mut warnings, fetch.warning.clone());
                 truncated = outer_truncated(&current, fetch.truncated);
                 smime_result = Some(outcome.result);
-                return finish_content(
-                    store,
-                    current,
-                    authoritative_inner,
-                    smime_result,
-                    warnings,
-                    truncated,
-                );
-            };
-
-            let initial = services.load_smime_bytes(
-                store,
-                expected,
-                &current,
-                SmimeKind::Signed,
-                SmimeLoadMode::LocalPreferred,
-            )?;
-            let initial_fetched = initial.fetched;
-            let initial_from_local = initial.from_local;
-            match initial.bytes {
-                Ok(bytes) => {
-                    let structure =
-                        smime_service::classify_signed_bytes(&bytes, smime::MAX_MIME_TOTAL_BYTES);
-                    match structure {
-                        SignedStructure::Authoritative => {
-                            authoritative_inner = true;
-                            let outcome = authoritative_signed_outcome(
-                                services,
-                                store,
-                                expected,
-                                &current,
-                                &bytes,
-                                initial_fetched,
-                                initial_from_local,
-                                force_fetch,
-                            )?;
-                            smime_result = Some(outcome.result);
-                        }
-                        SignedStructure::Detached | SignedStructure::Invalid => {
-                            // 顶层 detached / 无效签名结构：外层正文；--fetch 强制刷新外层后重新验签。
-                            let fetch = fetch_outer_with_degrade(
-                                services,
-                                store,
-                                expected,
-                                &mut current,
-                                force_fetch,
-                                kind,
-                            )?;
-                            push_warning(&mut warnings, fetch.warning.clone());
-                            truncated = outer_truncated(&current, fetch.truncated);
-                            let outcome = services.verify_signed(&current, &bytes, initial_fetched);
-                            smime_result = Some(outcome.result);
-                        }
-                    }
-                }
-                Err(err) => {
-                    // 无法取得签名附件字节：保留外层正文 + 验签错误。
-                    let fetch = fetch_outer_with_degrade(
-                        services,
-                        store,
-                        expected,
-                        &mut current,
-                        force_fetch,
-                        kind,
-                    )?;
-                    push_warning(&mut warnings, fetch.warning.clone());
-                    truncated = outer_truncated(&current, fetch.truncated);
-                    smime_result = Some(services.smime_error_result(
-                        SmimeKind::Signed,
-                        &current,
-                        &err.to_string(),
-                    ));
-                }
             }
-        }
-        None => {
-            let fetch = fetch_outer_with_degrade(
+        } else {
+            let initial_mode = if force_fetch && hint_kind == SmimeKind::Encrypted {
+                SmimeLoadMode::LocalOnly
+            } else {
+                SmimeLoadMode::LocalPreferred
+            };
+            let mut initial_step = load_smime_or_degrade(
                 services,
                 store,
                 expected,
-                &mut current,
-                force_fetch,
-                kind,
+                &current,
+                hint_kind,
+                initial_mode,
             )?;
-            push_warning(&mut warnings, fetch.warning.clone());
-            truncated = outer_truncated(&current, fetch.truncated);
+            // 加密提示 + --fetch：LocalOnly 没有本地候选字节时，先网络取回候选再按 CMS 分类。
+            if force_fetch && hint_kind == SmimeKind::Encrypted {
+                let need_network = matches!(
+                    &initial_step,
+                    LoadSmimeStep::Loaded(loaded)
+                        if loaded.bytes.is_err() && !loaded.from_local
+                );
+                if need_network {
+                    initial_step = load_smime_or_degrade(
+                        services,
+                        store,
+                        expected,
+                        &current,
+                        hint_kind,
+                        SmimeLoadMode::NetworkOnly,
+                    )?;
+                }
+            }
+
+            match initial_step {
+                LoadSmimeStep::Degraded(outcome) => {
+                    if hint_kind == SmimeKind::Encrypted {
+                        authoritative_inner = true;
+                    }
+                    smime_result = Some(outcome.result);
+                }
+                LoadSmimeStep::Loaded(loaded) => {
+                    let initial_fetched = loaded.fetched;
+                    let initial_from_local = loaded.from_local;
+                    match loaded.bytes {
+                        Ok(bytes) => {
+                            let payload_kind = smime::classify_top_level_pkcs7_payload(
+                                &bytes,
+                                smime::MAX_MIME_TOTAL_BYTES,
+                            );
+                            match payload_kind {
+                                smime::Pkcs7PayloadKind::Enveloped => {
+                                    authoritative_inner = true;
+                                    let outcome = decrypt_authoritative_p15(
+                                        services,
+                                        store,
+                                        expected,
+                                        &current,
+                                        hint_kind,
+                                        &bytes,
+                                        initial_fetched,
+                                        initial_from_local,
+                                        force_fetch,
+                                    )?;
+                                    smime_result = Some(outcome.result);
+                                }
+                                smime::Pkcs7PayloadKind::Opaque(_)
+                                | smime::Pkcs7PayloadKind::Oversized => {
+                                    authoritative_inner = true;
+                                    let outcome = verify_authoritative_p15(
+                                        services,
+                                        store,
+                                        expected,
+                                        &current,
+                                        hint_kind,
+                                        &bytes,
+                                        initial_fetched,
+                                        initial_from_local,
+                                        force_fetch,
+                                    )?;
+                                    smime_result = Some(outcome.result);
+                                }
+                                smime::Pkcs7PayloadKind::Detached(_) => {
+                                    let outcome = detached_outcome_p15(
+                                        services,
+                                        store,
+                                        expected,
+                                        &mut current,
+                                        hint_kind,
+                                        &bytes,
+                                        initial_fetched,
+                                        force_fetch,
+                                        &mut warnings,
+                                        &mut truncated,
+                                    )?;
+                                    smime_result = Some(outcome.result);
+                                }
+                                smime::Pkcs7PayloadKind::Invalid(_) => match hint_kind {
+                                    SmimeKind::Encrypted => {
+                                        authoritative_inner = true;
+                                        let outcome = decrypt_authoritative_p15(
+                                            services,
+                                            store,
+                                            expected,
+                                            &current,
+                                            hint_kind,
+                                            &bytes,
+                                            initial_fetched,
+                                            initial_from_local,
+                                            force_fetch,
+                                        )?;
+                                        smime_result = Some(outcome.result);
+                                    }
+                                    SmimeKind::Signed => {
+                                        let outcome = detached_outcome_p15(
+                                            services,
+                                            store,
+                                            expected,
+                                            &mut current,
+                                            hint_kind,
+                                            &bytes,
+                                            initial_fetched,
+                                            force_fetch,
+                                            &mut warnings,
+                                            &mut truncated,
+                                        )?;
+                                        smime_result = Some(outcome.result);
+                                    }
+                                },
+                            }
+                        }
+                        Err(err) => {
+                            if hint_kind == SmimeKind::Encrypted {
+                                authoritative_inner = true;
+                                let error = if force_fetch {
+                                    format!(
+                                        "failed to refetch S/MIME attachment for message {}: {err}",
+                                        current.server_id
+                                    )
+                                } else {
+                                    err.to_string()
+                                };
+                                let result = services.smime_error_result(
+                                    SmimeKind::Encrypted,
+                                    &current,
+                                    &error,
+                                );
+                                smime_result = Some(result);
+                            } else {
+                                let fetch = fetch_outer_with_degrade(
+                                    services,
+                                    store,
+                                    expected,
+                                    &mut current,
+                                    force_fetch,
+                                    hint,
+                                )?;
+                                push_warning(&mut warnings, fetch.warning.clone());
+                                truncated = outer_truncated(&current, fetch.truncated);
+                                smime_result = Some(services.smime_error_result(
+                                    SmimeKind::Signed,
+                                    &current,
+                                    &err.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
+    } else {
+        let fetch =
+            fetch_outer_with_degrade(services, store, expected, &mut current, force_fetch, hint)?;
+        push_warning(&mut warnings, fetch.warning.clone());
+        truncated = outer_truncated(&current, fetch.truncated);
     }
 
     finish_content(
@@ -265,6 +354,49 @@ pub fn load_p15_content(
         warnings,
         truncated,
     )
+}
+
+fn find_p15_candidate(
+    message: &StoredMessage,
+    hint: SmimeKind,
+) -> Option<&crate::store::StoredAttachment> {
+    smime::find_smime_attachment(message, hint)
+        .or_else(|| smime::find_any_smime_attachment(message))
+}
+
+enum LoadSmimeStep {
+    Loaded(SmimeBytes),
+    Degraded(Box<SmimeOutcome>),
+}
+
+/// 加载 S/MIME 附件字节；认证错误在本地仍有可用内容时降级为 warning，否则保留 Auth 类别上抛。
+fn load_smime_or_degrade(
+    services: &dyn P15Services,
+    store: &Store,
+    expected: &MessageIdentity,
+    message: &StoredMessage,
+    kind: SmimeKind,
+    mode: SmimeLoadMode,
+) -> Result<LoadSmimeStep> {
+    match services.load_smime_bytes(store, expected, message, kind, mode) {
+        Ok(loaded) => Ok(LoadSmimeStep::Loaded(loaded)),
+        Err(Error::Auth(err)) => {
+            if local_content_available(message, Some(kind)) {
+                let error = format!(
+                    "failed to resolve credentials while loading S/MIME attachment for message {}: authentication failed: {err}; showing locally cached content",
+                    message.server_id
+                );
+                let result = services.smime_error_result(kind, message, &error);
+                Ok(LoadSmimeStep::Degraded(Box::new(SmimeOutcome {
+                    result,
+                    fetched: false,
+                })))
+            } else {
+                Err(Error::Auth(err))
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn finish_content(
@@ -294,59 +426,48 @@ fn finish_content(
     }))
 }
 
-fn load_encrypted_p15(
+/// 权威加密/内层解密：`--fetch` 且初始字节来自本地时先算旧结果，再网络重取并回退。
+#[allow(clippy::too_many_arguments)]
+fn decrypt_authoritative_p15(
     services: &dyn P15Services,
     store: &Store,
     expected: &MessageIdentity,
     message: &StoredMessage,
+    hint: SmimeKind,
+    initial_bytes: &[u8],
+    initial_fetched: bool,
+    initial_from_local: bool,
     force_fetch: bool,
 ) -> Result<SmimeOutcome> {
-    if !force_fetch {
-        let loaded = services.load_smime_bytes(
-            store,
-            expected,
-            message,
-            SmimeKind::Encrypted,
-            SmimeLoadMode::LocalPreferred,
-        )?;
-        let fetched = loaded.fetched;
-        return Ok(match loaded.bytes {
-            Ok(bytes) => services.decrypt_encrypted(&bytes, fetched),
-            Err(err) => SmimeOutcome {
-                result: services.smime_error_result(
-                    SmimeKind::Encrypted,
-                    message,
-                    &err.to_string(),
-                ),
-                fetched,
-            },
-        });
+    if !force_fetch || !initial_from_local {
+        return Ok(services.decrypt_encrypted(initial_bytes, initial_fetched));
     }
+    // --fetch：先基于本地旧附件得到旧结果，用于网络重取/解密失败时的可用结果回退。
+    let old_outcome = services.decrypt_encrypted(initial_bytes, false);
+    let old_usable = smime_service::smime_result_usable(&old_outcome.result).then_some(old_outcome);
 
-    // --fetch：先尝试本地旧附件，用于网络重取/解密失败时的可用结果回退；绝不联网。
-    let local_loaded = services.load_smime_bytes(
+    let loaded = match load_smime_or_degrade(
+        services,
         store,
         expected,
         message,
-        SmimeKind::Encrypted,
-        SmimeLoadMode::LocalOnly,
-    )?;
-    let old_outcome = match local_loaded.bytes {
-        Ok(bytes) => Some(services.decrypt_encrypted(&bytes, false)),
-        Err(_) => None,
-    };
-    let old_usable = old_outcome
-        .as_ref()
-        .filter(|outcome| smime_service::smime_result_usable(&outcome.result))
-        .cloned();
-
-    let loaded = services.load_smime_bytes(
-        store,
-        expected,
-        message,
-        SmimeKind::Encrypted,
+        hint,
         SmimeLoadMode::NetworkOnly,
-    )?;
+    )? {
+        LoadSmimeStep::Degraded(outcome) => {
+            if let Some(old) = old_usable {
+                return Ok(smime_service::with_result_warning(
+                    old,
+                    &format!(
+                        "failed to resolve credentials while refetching S/MIME attachment for message {}; using previously cached S/MIME result",
+                        message.server_id
+                    ),
+                ));
+            }
+            return Ok(*outcome);
+        }
+        LoadSmimeStep::Loaded(loaded) => loaded,
+    };
     let fetched = loaded.fetched;
     match loaded.bytes {
         Ok(bytes) => {
@@ -402,12 +523,14 @@ fn load_encrypted_p15(
     }
 }
 
+/// 权威署名校验：`--fetch` 且初始字节来自本地时先算旧结果，再网络重取并回退。
 #[allow(clippy::too_many_arguments)]
-fn authoritative_signed_outcome(
+fn verify_authoritative_p15(
     services: &dyn P15Services,
     store: &Store,
     expected: &MessageIdentity,
     message: &StoredMessage,
+    hint: SmimeKind,
     initial_bytes: &[u8],
     initial_fetched: bool,
     initial_from_local: bool,
@@ -416,17 +539,31 @@ fn authoritative_signed_outcome(
     if !force_fetch || !initial_from_local {
         return Ok(services.verify_signed(message, initial_bytes, initial_fetched));
     }
-    // --fetch 且本地缓存被用于分类：计算旧结果作为回退，再强制网络重取并重验。
     let old_outcome = services.verify_signed(message, initial_bytes, false);
     let old_usable = smime_service::smime_result_usable(&old_outcome.result).then_some(old_outcome);
 
-    let loaded = services.load_smime_bytes(
+    let loaded = match load_smime_or_degrade(
+        services,
         store,
         expected,
         message,
-        SmimeKind::Signed,
+        hint,
         SmimeLoadMode::NetworkOnly,
-    )?;
+    )? {
+        LoadSmimeStep::Degraded(outcome) => {
+            if let Some(old) = old_usable {
+                return Ok(smime_service::with_result_warning(
+                    old,
+                    &format!(
+                        "failed to resolve credentials while refetching S/MIME attachment for message {}; using previously cached S/MIME result",
+                        message.server_id
+                    ),
+                ));
+            }
+            return Ok(*outcome);
+        }
+        LoadSmimeStep::Loaded(loaded) => loaded,
+    };
     let fetched = loaded.fetched;
     match loaded.bytes {
         Ok(bytes) => {
@@ -480,13 +617,37 @@ fn authoritative_signed_outcome(
     }
 }
 
+/// 顶层 detached 签名：外层正文（`--fetch` 刷新后）参与验签。
+#[allow(clippy::too_many_arguments)]
+fn detached_outcome_p15(
+    services: &dyn P15Services,
+    store: &Store,
+    expected: &MessageIdentity,
+    current: &mut StoredMessage,
+    hint: SmimeKind,
+    bytes: &[u8],
+    fetched: bool,
+    force_fetch: bool,
+    warnings: &mut Vec<String>,
+    truncated: &mut bool,
+) -> Result<SmimeOutcome> {
+    let fetch =
+        fetch_outer_with_degrade(services, store, expected, current, force_fetch, Some(hint))?;
+    push_warning(warnings, fetch.warning.clone());
+    *truncated = outer_truncated(current, fetch.truncated);
+    Ok(services.verify_signed(current, bytes, fetched))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SmimeConfig;
     use crate::eas::models::{Folder, PresentFields};
     use crate::error::{Error, Result};
     use crate::service::smime::{SmimeBytes, SmimeLoadMode, SmimeOutcome};
-    use crate::smime::{InnerMime, SmimeKind, SmimeResult, SmimeStatus};
+    use crate::smime::{
+        CommandOutput, CommandRunner, InnerMime, SmimeKind, SmimeResult, SmimeStatus,
+    };
     use crate::store::{NewAttachment, NewMessage};
     use std::cell::RefCell;
     use std::fs;
@@ -698,6 +859,63 @@ mod tests {
         (message, identity)
     }
 
+    fn mark_attachment_local(store: &Store, message_id: i64, local_path: &str) {
+        let message = store.get_message(message_id).unwrap().unwrap();
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        let identity = MessageIdentity::new(folder.account_id, &message);
+        let attachment = &message.attachments[0];
+        assert!(store
+            .update_attachment_local_path(
+                &identity,
+                attachment.id,
+                &attachment.file_reference,
+                local_path,
+            )
+            .unwrap());
+    }
+
+    struct HtmlCandidateRunner {
+        expected: Vec<u8>,
+        checked: std::rc::Rc<RefCell<Vec<Vec<u8>>>>,
+    }
+
+    impl CommandRunner for HtmlCandidateRunner {
+        fn run(
+            &self,
+            _program: &str,
+            args: &[String],
+            _env: &[(String, String)],
+            _stdin: Option<&[u8]>,
+            _timeout: std::time::Duration,
+        ) -> Result<CommandOutput> {
+            let content = args
+                .iter()
+                .position(|arg| arg == "-content")
+                .and_then(|index| args.get(index + 1))
+                .and_then(|path| fs::read(path).ok());
+            let Some(content) = content else {
+                return Ok(CommandOutput {
+                    status: Some(1),
+                    success: false,
+                    stdout: Vec::new(),
+                    stderr: b"missing content argument".to_vec(),
+                });
+            };
+            self.checked.borrow_mut().push(content.clone());
+            let success = content == self.expected;
+            Ok(CommandOutput {
+                status: Some(if success { 0 } else { 1 }),
+                success,
+                stdout: Vec::new(),
+                stderr: if success {
+                    Vec::new()
+                } else {
+                    b"content mismatch".to_vec()
+                },
+            })
+        }
+    }
+
     fn inner_html_outcome(
         kind: SmimeKind,
         status: SmimeStatus,
@@ -736,6 +954,44 @@ mod tests {
             0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
             0x03, 0x02, 0x01, 0x00,
         ]
+    }
+
+    fn opaque_signed_der() -> Vec<u8> {
+        fn der_node(tag: u8, value: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            let len = value.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else {
+                let bytes = len.to_be_bytes();
+                let first = bytes
+                    .iter()
+                    .position(|byte| *byte != 0)
+                    .unwrap_or(bytes.len() - 1);
+                let significant = &bytes[first..];
+                assert!(significant.len() < 0x80);
+                out.push(0x80 | significant.len() as u8);
+                out.extend_from_slice(significant);
+            }
+            out.extend_from_slice(value);
+            out
+        }
+        let oid_data = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ];
+        let econtent = der_node(0xa0, &der_node(0x04, b"inner"));
+        let mut encap_body = oid_data.to_vec();
+        encap_body.extend_from_slice(&econtent);
+        let encap = der_node(0x30, &encap_body);
+        let mut signed_data_body = vec![0x02, 0x01, 0x01, 0x31, 0x00];
+        signed_data_body.extend_from_slice(&encap);
+        signed_data_body.extend_from_slice(&[0x31, 0x00]);
+        let explicit = der_node(0xa0, &der_node(0x30, &signed_data_body));
+        let mut content_info_body = vec![
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+        ];
+        content_info_body.extend_from_slice(&explicit);
+        der_node(0x30, &content_info_body)
     }
 
     #[test]
@@ -1073,14 +1329,14 @@ mod tests {
             Some("signed"),
             vec![attachment("smime.p7s", "1:opaque:1", Some(20))],
         );
-        let old = enveloped_der();
+        let old = opaque_signed_der();
         let new = detached_der(); // different bytes but verify mock controls result
         let mock = MockP15::new();
         *mock.load.borrow_mut() = Box::new(|kind, mode| {
             assert_eq!(kind, SmimeKind::Signed);
             match mode {
                 SmimeLoadMode::LocalPreferred => Ok(SmimeBytes {
-                    bytes: Ok(enveloped_der()),
+                    bytes: Ok(opaque_signed_der()),
                     fetched: false,
                     from_local: true,
                 }),
@@ -1132,7 +1388,7 @@ mod tests {
         let mock = MockP15::new();
         *mock.load.borrow_mut() = Box::new(|_, mode| match mode {
             SmimeLoadMode::LocalPreferred => Ok(SmimeBytes {
-                bytes: Ok(enveloped_der()),
+                bytes: Ok(opaque_signed_der()),
                 fetched: false,
                 from_local: true,
             }),
@@ -1347,5 +1603,299 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("attachment fetch failed"));
+    }
+
+    #[test]
+    fn cms_structure_overrides_swapped_p7m_p7s_filenames() {
+        // 名为 smime.p7m 的 detached signedData：必须走 detached 验签，不得解密。
+        let (_db, store, folder_id) = setup("swap-p7m-detached");
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:swap-p7m",
+            Some("outer plain"),
+            "full",
+            Some(("<p>outer html</p>", "full")),
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "1:swap-p7m:1", Some(20))],
+        );
+        let mock = MockP15::new();
+        *mock.load.borrow_mut() = Box::new(|kind, _| {
+            assert_eq!(kind, SmimeKind::Encrypted);
+            Ok(SmimeBytes {
+                bytes: Ok(detached_der()),
+                fetched: false,
+                from_local: true,
+            })
+        });
+        *mock.decrypt.borrow_mut() = Box::new(|_, _| panic!("p7m-named detached must not decrypt"));
+        let verify_calls = std::rc::Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+        let verify_calls_clone = verify_calls.clone();
+        *mock.verify.borrow_mut() = Box::new(move |_, bytes, fetched| {
+            verify_calls_clone.borrow_mut().push(bytes.to_vec());
+            let mut outcome = inner_html_outcome(
+                SmimeKind::Signed,
+                SmimeStatus::Verified,
+                "<p>detached verified</p>",
+                false,
+            );
+            outcome.fetched = fetched;
+            outcome
+        });
+        let content = load_p15_content(&store, &identity, false, &mock).unwrap();
+        assert_eq!(verify_calls.borrow().as_slice(), &[detached_der()]);
+        assert!(!content.authoritative_inner);
+        assert_eq!(content.body_html(), Some("<p>outer html</p>"));
+        assert_eq!(
+            content.smime.as_ref().unwrap().status,
+            SmimeStatus::Verified
+        );
+        assert!(mock.fetch_calls.borrow().is_empty());
+
+        // 名为 smime.p7s 的 enveloped-data：必须走权威解密，不得按 detached 验签。
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:swap-p7s",
+            Some("outer plain"),
+            "full",
+            Some(("<p>outer html</p>", "full")),
+            Some("signed"),
+            vec![attachment("smime.p7s", "1:swap-p7s:1", Some(20))],
+        );
+        let mock = MockP15::new();
+        *mock.load.borrow_mut() = Box::new(|kind, _| {
+            assert_eq!(kind, SmimeKind::Signed);
+            Ok(SmimeBytes {
+                bytes: Ok(enveloped_der()),
+                fetched: false,
+                from_local: true,
+            })
+        });
+        *mock.verify.borrow_mut() =
+            Box::new(|_, _, _| panic!("p7s-named enveloped must not verify"));
+        let decrypt_calls = std::rc::Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+        let decrypt_calls_clone = decrypt_calls.clone();
+        *mock.decrypt.borrow_mut() = Box::new(move |bytes, _| {
+            decrypt_calls_clone.borrow_mut().push(bytes.to_vec());
+            inner_html_outcome(
+                SmimeKind::Encrypted,
+                SmimeStatus::Decrypted,
+                "<p>decrypted inner</p>",
+                true,
+            )
+        });
+        let content = load_p15_content(&store, &identity, false, &mock).unwrap();
+        assert_eq!(decrypt_calls.borrow().as_slice(), &[enveloped_der()]);
+        assert!(content.authoritative_inner);
+        assert_eq!(content.body_html(), Some("<p>decrypted inner</p>"));
+        assert!(mock.fetch_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn detached_fetch_reverifies_with_real_verify_signed_bytes_using_html_candidate() {
+        let (_db, store, folder_id) = setup("detached-real-html");
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:real-html",
+            Some("old outer text"),
+            "full",
+            None,
+            Some("signed"),
+            vec![attachment("smime.p7s", "1:real-html:1", Some(20))],
+        );
+        let fresh_html = "<p>fresh signed HTML</p>";
+        let mock = MockP15::new();
+        *mock.load.borrow_mut() = Box::new(|_, _| {
+            Ok(SmimeBytes {
+                bytes: Ok(detached_der()),
+                fetched: false,
+                from_local: true,
+            })
+        });
+        *mock.fetch.borrow_mut() = Box::new(move |_, _, message, force| {
+            assert!(force);
+            message.body_html = Some(fresh_html.to_string());
+            message.html_state = "full".to_string();
+            Ok(FetchOutcome {
+                fetched: true,
+                truncated: false,
+                warning: None,
+            })
+        });
+        let checked = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let checked_clone = checked.clone();
+        *mock.verify.borrow_mut() = Box::new(move |message, bytes, fetched| {
+            assert_eq!(message.body_text.as_deref(), Some("old outer text"));
+            let runner = HtmlCandidateRunner {
+                expected: fresh_html.as_bytes().to_vec(),
+                checked: checked_clone.clone(),
+            };
+            smime_service::verify_signed_bytes(
+                message,
+                bytes,
+                &SmimeConfig::default(),
+                &runner,
+                fetched,
+                crate::smime::MAX_MIME_TOTAL_BYTES,
+            )
+        });
+        let content = load_p15_content(&store, &identity, true, &mock).unwrap();
+        assert_eq!(mock.fetch_calls.borrow().as_slice(), &[true]);
+        assert_eq!(content.body_html(), Some(fresh_html));
+        assert_eq!(
+            content.smime.as_ref().unwrap().status,
+            SmimeStatus::Verified
+        );
+        assert!(
+            checked
+                .borrow()
+                .iter()
+                .any(|bytes| bytes == fresh_html.as_bytes()),
+            "real openssl cms --verify must receive fresh HTML candidate, got {:?}",
+            checked.borrow()
+        );
+    }
+
+    #[test]
+    fn encrypted_missing_p7m_returns_smime_error_without_outer_fallback_or_fetch() {
+        let (_db, store, folder_id) = setup("encrypted-missing");
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:enc-missing",
+            Some("outer plain"),
+            "full",
+            Some(("<p>outer html</p>", "full")),
+            Some("encrypted"),
+            vec![],
+        );
+        let mock = MockP15::new();
+        *mock.load.borrow_mut() = Box::new(|_, _| panic!("missing p7m must not load"));
+        *mock.decrypt.borrow_mut() = Box::new(|_, _| panic!("missing p7m must not decrypt"));
+        let content = load_p15_content(&store, &identity, false, &mock).unwrap();
+        assert!(mock.fetch_calls.borrow().is_empty());
+        assert!(mock.load_calls.borrow().is_empty());
+        assert!(content.authoritative_inner);
+        assert_eq!(content.body_html(), None);
+        assert_eq!(content.body_text(), None);
+        let smime = content.smime.as_ref().unwrap();
+        assert!(smime
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("has no smime.p7m attachment"));
+        assert!(content
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("has no smime.p7m attachment")));
+    }
+
+    #[test]
+    fn encrypted_credential_failure_returns_auth_without_local_content_and_degrades_with_local_content(
+    ) {
+        // 无本地正文/HTML/可用 S/MIME：认证错误必须以 Auth 类别向上传播。
+        let (_db, store, folder_id) = setup("encrypted-auth-none");
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:enc-auth-none",
+            None,
+            "missing",
+            None,
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "1:enc-auth-none:1", Some(10))],
+        );
+        let mock = MockP15::new();
+        *mock.load.borrow_mut() = Box::new(|_, _| Err(Error::Auth("no credentials".to_string())));
+        let err = load_p15_content(&store, &identity, false, &mock).unwrap_err();
+        assert!(matches!(err, Error::Auth(_)), "err={err:?}");
+        assert!(mock.fetch_calls.borrow().is_empty());
+
+        // 本地有正文：降级为 exit 0 的 S/MIME 错误视图，不 Fetch 外层。
+        let (_message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:enc-auth-local-body",
+            Some("locally cached body"),
+            "full",
+            Some(("<p>locally cached html</p>", "full")),
+            Some("encrypted"),
+            vec![attachment("smime.p7m", "1:enc-auth-local-body:1", Some(10))],
+        );
+        let mock = MockP15::new();
+        *mock.load.borrow_mut() = Box::new(|_, _| Err(Error::Auth("no credentials".to_string())));
+        let content = load_p15_content(&store, &identity, false, &mock).unwrap();
+        assert!(mock.fetch_calls.borrow().is_empty());
+        assert!(content.authoritative_inner);
+        assert_eq!(content.body_html(), None);
+        assert_eq!(content.body_text(), None);
+        assert!(content
+            .smime
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("credentials"));
+        assert!(content
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("credentials")));
+
+        // 无正文/HTML 但本地存在可读 S/MIME 附件：同样属于本地可用内容，降级 exit 0。
+        let db = TempDb::new("encrypted-auth-local-smime");
+        let store = Store::open(&db.dir.join("eas.db")).unwrap();
+        let account_id = store
+            .upsert_account(
+                "alice@example.com",
+                "mail.example.com",
+                "eascli-12345678",
+                "eascli",
+            )
+            .unwrap();
+        let folders = store
+            .upsert_folders(
+                account_id,
+                &[Folder {
+                    server_id: "1".to_string(),
+                    parent_id: "0".to_string(),
+                    display_name: "收件箱".to_string(),
+                    folder_type: 2,
+                }],
+            )
+            .unwrap();
+        let folder_id = folders[0].id;
+        let (message, identity) = create_message(
+            &store,
+            folder_id,
+            "1:enc-auth-local-smime",
+            None,
+            "missing",
+            None,
+            Some("encrypted"),
+            vec![attachment(
+                "smime.p7m",
+                "1:enc-auth-local-smime:1",
+                Some(10),
+            )],
+        );
+        let local_path = db.dir.join("local-smime.p7m");
+        fs::write(&local_path, b"local p7m bytes").unwrap();
+        mark_attachment_local(&store, message.id, &local_path.to_string_lossy());
+        let mock = MockP15::new();
+        *mock.load.borrow_mut() = Box::new(|_, _| Err(Error::Auth("no credentials".to_string())));
+        let content = load_p15_content(&store, &identity, false, &mock).unwrap();
+        assert!(mock.fetch_calls.borrow().is_empty());
+        assert!(content.authoritative_inner);
+        assert!(content
+            .smime
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("credentials"));
     }
 }

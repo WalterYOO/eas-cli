@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -46,6 +47,10 @@ object-src 'none'; connect-src 'none'; frame-src 'none'";
 
 pub const IFRAME_TAG: &str =
     r#"<iframe id="mail-body" sandbox="" src="body.html" title="邮件正文"></iframe>"#;
+
+const MAX_DOM_DEPTH: usize = 200;
+const MAX_DOM_NODES: usize = 50_000;
+const MAX_STYLE_TEXT_BYTES: usize = 512 * 1024;
 
 /// 内嵌图片字节取回回调（生产走 ItemOperations，测试可注入）。
 pub type AttachmentFetcher<'a> = dyn Fn(&StoredAttachment) -> Result<Vec<u8>> + 'a;
@@ -106,11 +111,9 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
     let key = format!("{}-{}", content.message.id, server_id_hash);
 
     let preview_root = data_dir.join("preview");
-    ensure_private_directory(&preview_root)?;
+    ensure_preview_dirs(&data_dir, &account_hash)?;
     let account_dir = preview_root.join(&account_hash);
-    ensure_private_directory(&account_dir)?;
     let locks_dir = account_dir.join(".locks");
-    ensure_private_directory(&locks_dir)?;
 
     let mut warnings = content.warnings.clone();
     match cleanup_previews(&account_dir, &account_hash, now) {
@@ -145,21 +148,16 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
             ),
         )));
     }
-    secure_fs::create_private_dir(&temp_dir).map_err(|err| {
-        Error::Io(std::io::Error::new(
-            err.kind(),
-            format!(
-                "failed to create preview temp directory {}: {err}",
-                temp_dir.display()
-            ),
-        ))
-    })?;
+    create_private_temp_dir(&temp_dir)?;
 
     let build_result = (|| -> Result<(usize, Vec<String>)> {
         let mut resolver = InlineResolver::new(content, request.fetch_attachment);
         let (body_fragment, styles, remote_blocked) = if let Some(html) = content.body_html() {
             let mut sanitizer = HtmlSanitizer::new(request.allow_remote, &mut resolver);
             let sanitized = sanitizer.sanitize(html);
+            for warning in &sanitized.warnings {
+                push_warning_unique(&mut warnings, warning);
+            }
             (
                 sanitized.fragment,
                 sanitized.styles,
@@ -240,79 +238,80 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
     };
 
     // 替换协议：final 存在则先 rename 到 .old-*；temp rename 为 final；失败还原。
-    let old_name = format!(".old-{key}-{nonce}");
-    let old_dir = account_dir.join(&old_name);
-    reject_if_link_like(&old_dir)?;
-    let final_exists = match fs::symlink_metadata(&final_dir) {
-        Ok(meta) => {
-            if is_link_like(&meta) {
-                let _ = remove_dir_tree(&temp_dir);
-                return Err(Error::Config(format!(
-                    "preview directory {} is a symlink/junction/reparse point; refusing to replace",
-                    final_dir.display()
-                )));
+    // 构建完成后任何错误路径统一清理临时目录，避免遗留含预览内容的 .tmp-*。
+    let publish_result: Result<()> = (|| {
+        let old_name = format!(".old-{key}-{nonce}");
+        let old_dir = account_dir.join(&old_name);
+        reject_if_link_like(&old_dir)?;
+        let final_exists = match fs::symlink_metadata(&final_dir) {
+            Ok(meta) => {
+                if is_link_like(&meta) {
+                    return Err(Error::Config(format!(
+                        "preview directory {} is a symlink/junction/reparse point; refusing to replace",
+                        final_dir.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(Error::Config(format!(
+                        "preview path {} exists but is not a directory",
+                        final_dir.display()
+                    )));
+                }
+                true
             }
-            if !meta.is_dir() {
-                let _ = remove_dir_tree(&temp_dir);
-                return Err(Error::Config(format!(
-                    "preview path {} exists but is not a directory",
-                    final_dir.display()
-                )));
-            }
-            true
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => {
-            let _ = remove_dir_tree(&temp_dir);
-            return Err(err.into());
-        }
-    };
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
 
-    if final_exists {
-        fs::rename(&final_dir, &old_dir).map_err(|err| {
-            let _ = remove_dir_tree(&temp_dir);
-            Error::Io(std::io::Error::new(
-                err.kind(),
-                format!(
-                    "failed to move existing preview {} to backup: {err}",
-                    final_dir.display()
-                ),
-            ))
-        })?;
-    }
-    if let Err(err) = fs::rename(&temp_dir, &final_dir) {
-        // 第二步失败：尝试还原旧预览并删除临时目录；还原也失败时保留 .old-* 供启动清理。
-        let mut restore_note = String::new();
         if final_exists {
-            match fs::rename(&old_dir, &final_dir) {
-                Ok(()) => {}
-                Err(restore_err) => {
-                    restore_note = format!(
-                        "; failed to restore previous preview from {}: {restore_err}",
-                        old_dir.display()
-                    );
+            fs::rename(&final_dir, &old_dir).map_err(|err| {
+                Error::Io(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to move existing preview {} to backup: {err}",
+                        final_dir.display()
+                    ),
+                ))
+            })?;
+        }
+        if let Err(err) = fs::rename(&temp_dir, &final_dir) {
+            // 第二步失败：尝试还原旧预览；还原也失败时保留 .old-* 供启动清理。
+            let mut restore_note = String::new();
+            if final_exists {
+                match fs::rename(&old_dir, &final_dir) {
+                    Ok(()) => {}
+                    Err(restore_err) => {
+                        restore_note = format!(
+                            "; failed to restore previous preview from {}: {restore_err}",
+                            old_dir.display()
+                        );
+                    }
                 }
             }
-        }
-        let _ = remove_dir_tree(&temp_dir);
-        return Err(Error::Io(std::io::Error::new(
-            err.kind(),
-            format!(
-                "failed to publish preview directory {}: {err}{restore_note}",
-                final_dir.display()
-            ),
-        )));
-    }
-    if final_exists {
-        if let Err(err) = remove_dir_tree(&old_dir) {
-            push_warning_unique_to(
-                &mut all_warnings,
-                &format!(
-                    "failed to remove preview backup {}: {err}",
-                    old_dir.display()
+            return Err(Error::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to publish preview directory {}: {err}{restore_note}",
+                    final_dir.display()
                 ),
-            );
+            )));
         }
+        if final_exists {
+            if let Err(err) = remove_dir_tree(&old_dir) {
+                push_warning_unique_to(
+                    &mut all_warnings,
+                    &format!(
+                        "failed to remove preview backup {}: {err}",
+                        old_dir.display()
+                    ),
+                );
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = publish_result {
+        let _ = remove_dir_tree(&temp_dir);
+        return Err(err);
     }
 
     Ok(PreviewResult {
@@ -490,6 +489,91 @@ impl Drop for PreviewLock {
     }
 }
 
+#[cfg(unix)]
+fn open_lock_file(path: &Path) -> Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let parent = path.parent().ok_or_else(|| {
+        Error::Config(format!(
+            "preview lock path {} has no parent directory",
+            path.display()
+        ))
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        Error::Config(format!(
+            "preview lock path {} has no file name",
+            path.display()
+        ))
+    })?;
+    let parent_dir = open_dir_nofollow(parent)?;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("preview lock path contains NUL byte: {}", path.display()),
+        ))
+    })?;
+    let raw = unsafe {
+        libc::openat(
+            parent_dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Err(Error::Config(format!(
+                "preview lock path {} is a symlink/junction/reparse point or not a regular file",
+                path.display()
+            )));
+        }
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to open preview lock file {}: {err}", path.display()),
+        )));
+    }
+    // SAFETY: openat 返回本次调用新建的 fd。
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fd 有效，stat 指向已初始化的栈内存。
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect preview lock file {}: {err}",
+                path.display()
+            ),
+        )));
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(Error::Config(format!(
+            "preview lock path {} is not a regular file",
+            path.display()
+        )));
+    }
+    if stat.st_size != 0 {
+        return Err(Error::Config(format!(
+            "preview lock file {} must be zero bytes (found {} bytes)",
+            path.display(),
+            stat.st_size
+        )));
+    }
+    secure_fs::tighten_file_permissions_fd(fd.as_raw_fd(), path)?;
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != 0 {
+        return Err(Error::Config(format!(
+            "preview lock file {} changed type or size while opening",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
 fn open_lock_file(path: &Path) -> Result<File> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if is_link_like(&meta) {
@@ -504,34 +588,36 @@ fn open_lock_file(path: &Path) -> Result<File> {
                 path.display()
             )));
         }
+        if !meta.is_file() {
+            return Err(Error::Config(format!(
+                "preview lock path {} is not a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() != 0 {
+            return Err(Error::Config(format!(
+                "preview lock file {} must be zero bytes (found {} bytes)",
+                path.display(),
+                meta.len()
+            )));
+        }
     }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
     let file = options.open(path).map_err(|err| {
         Error::Io(std::io::Error::new(
             err.kind(),
             format!("failed to open preview lock file {}: {err}", path.display()),
         ))
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(windows)]
-    {
-        let _ = secure_fs::tighten_file_permissions(path);
-    }
     let meta = file.metadata()?;
-    if meta.len() != 0 {
-        // 锁文件应为零字节；不截断已有内容（避免破坏其它进程），此处容忍。
+    if !meta.is_file() || meta.len() != 0 {
+        return Err(Error::Config(format!(
+            "preview lock path {} must be an empty regular file",
+            path.display()
+        )));
     }
+    secure_fs::tighten_file_permissions(path)?;
     Ok(file)
 }
 
@@ -639,6 +725,7 @@ fn cleanup_previews_at(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(warnings),
         Err(err) => return Err(err.into()),
     }
+    validate_account_dir_chain(account_dir)?;
     ensure_private_directory(&locks_dir)?;
     let entries = match fs::read_dir(account_dir) {
         Ok(entries) => entries,
@@ -783,9 +870,11 @@ fn read_valid_marker(
     if marker.version != PREVIEW_MARKER_VERSION
         || marker.tool != PREVIEW_TOOL
         || marker.account_hash != account_hash
+        || marker.folder_id <= 0
         || marker.message_id != message_id
         || marker.server_id_hash != server_id_hash
         || stable_hash(&marker.server_id) != server_id_hash
+        || chrono::DateTime::parse_from_rfc3339(&marker.created_at).is_err()
     {
         return None;
     }
@@ -805,6 +894,159 @@ fn validate_marker_in_dir(dir: &Path, account_hash: &str, key: &str) -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options.open(path).map_err(|err| {
+        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+            Error::Config(format!(
+                "preview path {} is a symlink/junction/reparse point or not a directory",
+                path.display()
+            ))
+        } else if err.kind() == std::io::ErrorKind::NotFound {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!("preview directory {} does not exist: {err}", path.display()),
+            ))
+        } else {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to open preview directory {} without following links: {err}",
+                    path.display()
+                ),
+            ))
+        }
+    })?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() {
+        return Err(Error::Config(format!(
+            "preview path {} exists but is not a directory",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_or_create_private_child_dir(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    display: &Path,
+) -> Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("preview path contains NUL byte: {}", display.display()),
+        ))
+    })?;
+    let parent_fd = parent.as_raw_fd();
+    loop {
+        let raw = unsafe {
+            libc::openat(
+                parent_fd,
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw >= 0 {
+            // SAFETY: openat 返回本次调用新建的 fd。
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            secure_fs::tighten_dir_permissions_fd(fd.as_raw_fd(), display)?;
+            return Ok(File::from(fd));
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ENOENT) => {
+                let made = unsafe { libc::mkdirat(parent_fd, c_name.as_ptr(), 0o700) };
+                if made != 0 {
+                    let mkerr = std::io::Error::last_os_error();
+                    if mkerr.raw_os_error() == Some(libc::EEXIST) {
+                        continue;
+                    }
+                    return Err(Error::Io(std::io::Error::new(
+                        mkerr.kind(),
+                        format!(
+                            "failed to create private directory {}: {mkerr}",
+                            display.display()
+                        ),
+                    )));
+                }
+                continue;
+            }
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                return Err(Error::Config(format!(
+                    "preview path {} is a symlink/junction/reparse point or not a directory",
+                    display.display()
+                )))
+            }
+            _ => {
+                return Err(Error::Io(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to open preview directory {} without following links: {err}",
+                        display.display()
+                    ),
+                )))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ensure_private_chain(root: &Path, components: &[&str]) -> Result<()> {
+    if !root.exists() {
+        fs::create_dir_all(root)?;
+    }
+    let mut dir = open_dir_nofollow(root)?;
+    let mut current = root.to_path_buf();
+    for component in components {
+        current.push(component);
+        dir = open_or_create_private_child_dir(&dir, std::ffi::OsStr::new(component), &current)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<()> {
+    ensure_private_chain(data_dir, &["preview", account_hash, ".locks"])
+}
+
+#[cfg(not(unix))]
+fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<()> {
+    let preview_root = data_dir.join("preview");
+    ensure_private_directory(&preview_root)?;
+    let account_dir = preview_root.join(account_hash);
+    ensure_private_directory(&account_dir)?;
+    let locks_dir = account_dir.join(".locks");
+    ensure_private_directory(&locks_dir)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_private_directory(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        Error::Config(format!(
+            "preview path {} has no parent directory",
+            path.display()
+        ))
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        Error::Config(format!("preview path {} has no file name", path.display()))
+    })?;
+    let parent_dir = open_dir_nofollow(parent)?;
+    let _child = open_or_create_private_child_dir(&parent_dir, name, path)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn ensure_private_directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -824,11 +1066,6 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() && !parent.exists() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
             match secure_fs::create_private_dir(path) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -845,6 +1082,142 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
         }
         Err(err) => Err(err.into()),
     }
+}
+
+#[cfg(unix)]
+fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let parent = temp_dir.parent().ok_or_else(|| {
+        Error::Config(format!(
+            "preview temp path {} has no parent directory",
+            temp_dir.display()
+        ))
+    })?;
+    let name = temp_dir.file_name().ok_or_else(|| {
+        Error::Config(format!(
+            "preview temp path {} has no file name",
+            temp_dir.display()
+        ))
+    })?;
+    let parent_dir = open_dir_nofollow(parent)?;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "preview temp path contains NUL byte: {}",
+                temp_dir.display()
+            ),
+        ))
+    })?;
+    let made = unsafe { libc::mkdirat(parent_dir.as_raw_fd(), c_name.as_ptr(), 0o700) };
+    if made != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to create preview temp directory {}: {err}",
+                temp_dir.display()
+            ),
+        )));
+    }
+    let raw = unsafe {
+        libc::openat(
+            parent_dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_dir(temp_dir);
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to open new preview temp directory {}: {err}",
+                temp_dir.display()
+            ),
+        )));
+    }
+    // SAFETY: openat 返回本次调用新建的 fd。
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    if let Err(err) = secure_fs::tighten_dir_permissions_fd(fd.as_raw_fd(), temp_dir) {
+        drop(fd);
+        let _ = fs::remove_dir(temp_dir);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
+    secure_fs::create_private_dir(temp_dir).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to create preview temp directory {}: {err}",
+                temp_dir.display()
+            ),
+        ))
+    })
+}
+
+#[cfg(unix)]
+fn validate_account_dir_chain(account_dir: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let parent = account_dir.parent().ok_or_else(|| {
+        Error::Config(format!(
+            "preview account path {} has no parent directory",
+            account_dir.display()
+        ))
+    })?;
+    let name = account_dir.file_name().ok_or_else(|| {
+        Error::Config(format!(
+            "preview account path {} has no file name",
+            account_dir.display()
+        ))
+    })?;
+    let parent_dir = open_dir_nofollow(parent)?;
+    let c_name = CString::new(name.as_bytes()).map_err(|_| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("preview path contains NUL byte: {}", account_dir.display()),
+        ))
+    })?;
+    let raw = unsafe {
+        libc::openat(
+            parent_dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+            return Err(Error::Config(format!(
+                "preview account directory {} is a symlink/junction/reparse point or not a directory",
+                account_dir.display()
+            )));
+        }
+        return Err(Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to open preview account directory {}: {err}",
+                account_dir.display()
+            ),
+        )));
+    }
+    // SAFETY: openat 返回本次调用新建的 fd。
+    let _fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_account_dir_chain(_account_dir: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn reject_if_link_like(path: &Path) -> Result<()> {
@@ -1046,32 +1419,49 @@ impl<'a> InlineResolver<'a> {
                 found: false,
             };
         };
-        let key = cid.to_ascii_lowercase();
-        if let Some(cached) = self.cache.get(&key) {
+        // 精确键优先：仅当没有精确 CID 附件时才回退到 ASCII 大小写不敏感的缓存/匹配，
+        // 避免仅大小写不同的两个 CID 被合并。
+        if let Some(cached) = self.cache.get(&cid) {
             return cached.clone();
         }
+        if self.find_exact_entry_index(&cid).is_none() {
+            if let Some(matched_index) = self.find_entry_index(&cid) {
+                let matched_cid = self.content.attachments[matched_index]
+                    .content_id
+                    .as_deref()
+                    .and_then(crate::html_doc::normalize_content_id);
+                if let Some(matched_cid) = matched_cid {
+                    if let Some(cached) = self.cache.get(&matched_cid) {
+                        return cached.clone();
+                    }
+                }
+            } else if let Some((_, cached)) = self
+                .cache
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(&cid))
+            {
+                return cached.clone();
+            }
+        }
         let result = self.resolve_uncached(&cid);
-        self.cache.insert(key, result.clone());
+        self.cache.insert(cid, result.clone());
         result
     }
 
     fn resolve_uncached(&mut self, cid: &str) -> ResolvedCid {
-        let entry = self.find_entry(cid).cloned();
-        let name = entry.as_ref().map(|entry| entry.name.clone());
-        if self.unique_count >= MAX_INLINE_IMAGE_COUNT {
-            self.push_warning(format!(
-                "inline image limit reached ({} unique cid); not embedding cid: {cid}",
-                MAX_INLINE_IMAGE_COUNT
-            ));
-            return ResolvedCid {
-                data_uri: None,
-                name,
-                found: entry.is_some(),
-            };
-        }
-        self.unique_count += 1;
-
-        let Some(entry) = entry else {
+        let Some(entry_index) = self.find_entry_index(cid) else {
+            if self.unique_count >= MAX_INLINE_IMAGE_COUNT {
+                self.push_warning(format!(
+                    "inline image limit reached ({} unique cid); not embedding cid: {cid}",
+                    MAX_INLINE_IMAGE_COUNT
+                ));
+                return ResolvedCid {
+                    data_uri: None,
+                    name: None,
+                    found: false,
+                };
+            }
+            self.unique_count += 1;
             self.push_warning(format!("inline image not found for cid: {cid}"));
             return ResolvedCid {
                 data_uri: None,
@@ -1079,34 +1469,64 @@ impl<'a> InlineResolver<'a> {
                 found: false,
             };
         };
+        let (name, source) = {
+            let entry = &self.content.attachments[entry_index];
+            (entry.name.clone(), entry.source)
+        };
+        if self.unique_count >= MAX_INLINE_IMAGE_COUNT {
+            self.push_warning(format!(
+                "inline image limit reached ({} unique cid); not embedding cid: {cid}",
+                MAX_INLINE_IMAGE_COUNT
+            ));
+            return ResolvedCid {
+                data_uri: None,
+                name: Some(name),
+                found: true,
+            };
+        }
+        self.unique_count += 1;
 
-        let source = entry.source;
-        let entry_clone = entry;
-        let (metadata_size, inner_mime, inner_bytes, pending_attachment) =
+        let (metadata_size, inner_mime, pending_attachment) =
             if source == crate::render::AttachmentSource::SmimeInner {
-                (
-                    Some(entry_clone.size),
-                    entry_clone.mime.clone(),
-                    Some(entry_clone.data.clone().unwrap_or_default()),
-                    None,
-                )
+                let (metadata_size, mime, data_len) = {
+                    let entry = &self.content.attachments[entry_index];
+                    (
+                        entry.size,
+                        entry.mime.clone().unwrap_or_default(),
+                        entry.data.as_ref().map_or(0, Vec::len),
+                    )
+                };
+                if data_len > MAX_INLINE_IMAGE_BYTES {
+                    self.push_warning(format!(
+                        "inline image {} exceeds single-image limit ({} bytes); not embedding",
+                        name, MAX_INLINE_IMAGE_BYTES
+                    ));
+                    return ResolvedCid {
+                        data_uri: None,
+                        name: Some(name),
+                        found: true,
+                    };
+                }
+                let metadata_size = Some(metadata_size.max(data_len as u64));
+                (metadata_size, Some(mime), None)
             } else {
+                let entry_id = self.content.attachments[entry_index].id;
                 let attachment = self
                     .content
                     .message
                     .attachments
                     .iter()
-                    .find(|attachment| Some(attachment.id) == entry_clone.id)
+                    .find(|attachment| Some(attachment.id) == entry_id)
                     .cloned();
                 let Some(attachment) = attachment else {
                     self.push_warning(format!("inline image attachment is missing for cid: {cid}"));
                     return ResolvedCid {
                         data_uri: None,
-                        name,
+                        name: Some(name),
                         found: true,
                     };
                 };
-                (attachment.size.map(u64::from), None, None, Some(attachment))
+                (attachment.size.map(u64::from), None, Some(attachment))
             };
 
         // 元数据估算超限时不 Fetch/不内嵌。
@@ -1114,11 +1534,11 @@ impl<'a> InlineResolver<'a> {
             if size > MAX_INLINE_IMAGE_BYTES as u64 {
                 self.push_warning(format!(
                     "inline image {} exceeds single-image limit ({} bytes); not embedding",
-                    entry_clone.name, MAX_INLINE_IMAGE_BYTES
+                    name, MAX_INLINE_IMAGE_BYTES
                 ));
                 return ResolvedCid {
                     data_uri: None,
-                    name,
+                    name: Some(name),
                     found: true,
                 };
             }
@@ -1126,11 +1546,11 @@ impl<'a> InlineResolver<'a> {
             if base.saturating_add(size as usize) > MAX_INLINE_IMAGE_TOTAL_BYTES {
                 self.push_warning(format!(
                     "inline image {} would exceed total inline image limit ({} bytes); not embedding",
-                    entry_clone.name, MAX_INLINE_IMAGE_TOTAL_BYTES
+                    name, MAX_INLINE_IMAGE_TOTAL_BYTES
                 ));
                 return ResolvedCid {
                     data_uri: None,
-                    name,
+                    name: Some(name),
                     found: true,
                 };
             }
@@ -1139,18 +1559,21 @@ impl<'a> InlineResolver<'a> {
         let bytes_result = if let Some(attachment) = pending_attachment {
             self.load_message_attachment(&attachment)
         } else {
-            Ok(inner_bytes.unwrap_or_default())
+            Ok(self.content.attachments[entry_index]
+                .data
+                .clone()
+                .unwrap_or_default())
         };
         let bytes = match bytes_result {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.push_warning(format!(
                     "failed to load inline image {} (cid: {cid}): {err}",
-                    entry_clone.name
+                    name
                 ));
                 return ResolvedCid {
                     data_uri: None,
-                    name,
+                    name: Some(name),
                     found: true,
                 };
             }
@@ -1159,22 +1582,22 @@ impl<'a> InlineResolver<'a> {
         if bytes.len() > MAX_INLINE_IMAGE_BYTES {
             self.push_warning(format!(
                 "inline image {} exceeds single-image limit ({} bytes); not embedding",
-                entry_clone.name, MAX_INLINE_IMAGE_BYTES
+                name, MAX_INLINE_IMAGE_BYTES
             ));
             return ResolvedCid {
                 data_uri: None,
-                name,
+                name: Some(name),
                 found: true,
             };
         }
         if self.committed_total.saturating_add(bytes.len()) > MAX_INLINE_IMAGE_TOTAL_BYTES {
             self.push_warning(format!(
                 "inline image {} would exceed total inline image limit ({} bytes); not embedding",
-                entry_clone.name, MAX_INLINE_IMAGE_TOTAL_BYTES
+                name, MAX_INLINE_IMAGE_TOTAL_BYTES
             ));
             return ResolvedCid {
                 data_uri: None,
-                name,
+                name: Some(name),
                 found: true,
             };
         }
@@ -1182,24 +1605,24 @@ impl<'a> InlineResolver<'a> {
         let Some(kind) = RasterKind::from_magic(&bytes) else {
             self.push_warning(format!(
                 "inline image {} is not a supported raster image (png/jpeg/gif/webp); showing placeholder",
-                entry_clone.name
+                name
             ));
             return ResolvedCid {
                 data_uri: None,
-                name,
+                name: Some(name),
                 found: true,
             };
         };
 
         if let Some(mime) = inner_mime.as_deref() {
-            if !kind.mime_matches(mime) {
+            if !mime.is_empty() && !kind.mime_matches(mime) {
                 self.push_warning(format!(
                     "inline image {} MIME ({}) does not match image content; showing placeholder",
-                    entry_clone.name, mime
+                    name, mime
                 ));
                 return ResolvedCid {
                     data_uri: None,
-                    name,
+                    name: Some(name),
                     found: true,
                 };
             }
@@ -1210,15 +1633,17 @@ impl<'a> InlineResolver<'a> {
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
         ResolvedCid {
             data_uri: Some(format!("data:{};base64,{encoded}", kind.mime())),
-            name,
+            name: Some(name),
             found: true,
         }
     }
 
     fn load_message_attachment(&self, attachment: &StoredAttachment) -> Result<Vec<u8>> {
         if let Some(local_path) = attachment.local_path.as_deref() {
-            if let Ok(bytes) = fs::read(local_path) {
-                return Ok(bytes);
+            match read_image_file_limited(Path::new(local_path)) {
+                Ok(bytes) => return Ok(bytes),
+                Err(Error::Config(message)) => return Err(Error::Config(message)),
+                Err(_) => {}
             }
         }
         match self.fetch_attachment {
@@ -1230,29 +1655,38 @@ impl<'a> InlineResolver<'a> {
         }
     }
 
-    fn find_entry(&self, cid: &str) -> Option<&crate::render::AttachmentEntry> {
-        let source = if self.content.authoritative_inner {
+    fn source_for_lookup(&self) -> crate::render::AttachmentSource {
+        if self.content.authoritative_inner {
             crate::render::AttachmentSource::SmimeInner
         } else {
             crate::render::AttachmentSource::Message
-        };
-        let exact = self.content.attachments.iter().find(|entry| {
+        }
+    }
+
+    fn find_exact_entry_index(&self, cid: &str) -> Option<usize> {
+        let source = self.source_for_lookup();
+        self.content.attachments.iter().position(|entry| {
             entry.source == source
                 && entry.inline
                 && entry
                     .content_id
                     .as_deref()
                     .is_some_and(|value| value == cid)
-        });
-        exact.or_else(|| {
-            self.content.attachments.iter().find(|entry| {
-                entry.source == source
-                    && entry.inline
-                    && entry
-                        .content_id
-                        .as_deref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(cid))
-            })
+        })
+    }
+
+    fn find_entry_index(&self, cid: &str) -> Option<usize> {
+        if let Some(index) = self.find_exact_entry_index(cid) {
+            return Some(index);
+        }
+        let source = self.source_for_lookup();
+        self.content.attachments.iter().position(|entry| {
+            entry.source == source
+                && entry.inline
+                && entry
+                    .content_id
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(cid))
         })
     }
 
@@ -1262,6 +1696,51 @@ impl<'a> InlineResolver<'a> {
             self.warnings.push(cleaned);
         }
     }
+}
+
+fn read_image_file_limited(path: &Path) -> Result<Vec<u8>> {
+    let file = File::open(path).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to open inline image {}: {err}", path.display()),
+        ))
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!("failed to inspect inline image {}: {err}", path.display()),
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(Error::Config(format!(
+            "inline image {} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_INLINE_IMAGE_BYTES as u64 {
+        return Err(Error::Config(format!(
+            "inline image {} exceeds single-image limit ({} bytes)",
+            path.display(),
+            MAX_INLINE_IMAGE_BYTES
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INLINE_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            Error::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to read inline image {}: {err}", path.display()),
+            ))
+        })?;
+    if bytes.len() > MAX_INLINE_IMAGE_BYTES {
+        return Err(Error::Config(format!(
+            "inline image {} exceeds single-image limit ({} bytes)",
+            path.display(),
+            MAX_INLINE_IMAGE_BYTES
+        )));
+    }
+    Ok(bytes)
 }
 
 fn push_warning_unique(warnings: &mut Vec<String>, warning: &str) {
@@ -1286,6 +1765,7 @@ struct SanitizedDocument {
     fragment: String,
     styles: Vec<String>,
     remote_blocked: usize,
+    warnings: Vec<String>,
 }
 
 struct HtmlSanitizer<'a, 'b> {
@@ -1293,6 +1773,7 @@ struct HtmlSanitizer<'a, 'b> {
     resolver: &'a mut InlineResolver<'b>,
     styles: Vec<String>,
     remote_blocked: usize,
+    warnings: Vec<String>,
 }
 
 impl<'a, 'b> HtmlSanitizer<'a, 'b> {
@@ -1302,6 +1783,7 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
             resolver,
             styles: Vec::new(),
             remote_blocked: 0,
+            warnings: Vec::new(),
         }
     }
 
@@ -1313,102 +1795,142 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
         }
         let body = find_element(root, "body").unwrap_or(root);
         let mut out = String::new();
-        self.walk_children(body, &mut out);
+        self.walk_iterative(body, &mut out);
         SanitizedDocument {
             fragment: out,
             styles: std::mem::take(&mut self.styles),
             remote_blocked: self.remote_blocked,
+            warnings: std::mem::take(&mut self.warnings),
         }
     }
 
-    fn collect_styles_from(&mut self, el: ElementRef) {
-        for child in el.children() {
-            if let Some(child_el) = ElementRef::wrap(child) {
-                let tag = child_el.value().name().to_ascii_lowercase();
-                if tag == "style" {
-                    if let Some(css) = sanitize_stylesheet(&collect_element_text(child_el)) {
-                        if !css.trim().is_empty() {
-                            self.styles.push(css);
+    fn note_traversal_limit(&mut self, reason: &str) {
+        push_warning_unique(
+            &mut self.warnings,
+            &format!("HTML sanitization degraded: {reason}; remaining content skipped"),
+        );
+    }
+
+    fn note_css_remote(&mut self, css: &str) {
+        let count = count_remote_css_resources(css);
+        if count > 0 {
+            self.remote_blocked += count;
+            push_warning_unique(
+                &mut self.warnings,
+                &format!("blocked {count} remote resource(s) referenced in CSS"),
+            );
+        }
+    }
+
+    fn collect_styles_from(&mut self, head: ElementRef) {
+        let mut stack: Vec<(ElementRef, usize)> = Vec::new();
+        push_element_children(&mut stack, head, 0);
+        let mut visited = 0usize;
+        while let Some((el, depth)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_DOM_NODES {
+                self.note_traversal_limit("node budget exceeded while collecting styles");
+                break;
+            }
+            if depth > MAX_DOM_DEPTH {
+                self.note_traversal_limit("depth limit exceeded while collecting styles");
+                continue;
+            }
+            let tag = el.value().name().to_ascii_lowercase();
+            if tag == "style" {
+                let css_text = collect_element_text(el);
+                self.note_css_remote(&css_text);
+                if let Some(css) = sanitize_stylesheet(&css_text) {
+                    if !css.trim().is_empty() {
+                        self.styles.push(css);
+                    }
+                }
+            } else if !is_drop_entire_tag(&tag) && tag != "body" {
+                push_element_children(&mut stack, el, depth);
+            }
+        }
+    }
+
+    fn walk_iterative(&mut self, root: ElementRef, out: &mut String) {
+        let mut stack: Vec<WalkTask> = Vec::new();
+        push_walk_children(&mut stack, root, 0);
+        let mut visited = 0usize;
+        while let Some(task) = stack.pop() {
+            match task {
+                WalkTask::CloseTag(tag) => {
+                    out.push_str("</");
+                    out.push_str(&tag);
+                    out.push('>');
+                }
+                WalkTask::Text(text) => {
+                    visited += 1;
+                    if visited > MAX_DOM_NODES {
+                        self.note_traversal_limit("node budget exceeded");
+                        break;
+                    }
+                    out.push_str(&text);
+                }
+                WalkTask::Element(el, depth) => {
+                    visited += 1;
+                    if visited > MAX_DOM_NODES {
+                        self.note_traversal_limit("node budget exceeded");
+                        break;
+                    }
+                    if depth > MAX_DOM_DEPTH {
+                        self.note_traversal_limit("depth limit exceeded");
+                        continue;
+                    }
+                    let tag = el.value().name().to_ascii_lowercase();
+                    if is_drop_entire_tag(&tag) {
+                        continue;
+                    }
+                    if tag == "style" {
+                        let css_text = collect_element_text(el);
+                        self.note_css_remote(&css_text);
+                        if let Some(css) = sanitize_stylesheet(&css_text) {
+                            if !css.trim().is_empty() {
+                                self.styles.push(css);
+                            }
                         }
+                        continue;
                     }
-                } else if !is_drop_entire_tag(&tag) && tag != "body" {
-                    self.collect_styles_from(child_el);
-                }
-            }
-        }
-    }
-
-    fn walk_children(&mut self, el: ElementRef, out: &mut String) {
-        for child in el.children() {
-            match child.value() {
-                Node::Text(text) => {
-                    let cleaned = crate::html_doc::sanitize_text(&text.text);
-                    out.push_str(&html_escape(&cleaned));
-                }
-                Node::Element(_) => {
-                    if let Some(child_el) = ElementRef::wrap(child) {
-                        self.walk_element(child_el, out);
+                    if is_unwrap_tag(&tag) || !is_allowed_tag(&tag) {
+                        push_walk_children(&mut stack, el, depth);
+                        continue;
                     }
+                    if tag == "img" {
+                        self.render_image(el, out);
+                        continue;
+                    }
+                    if is_void_tag(&tag) {
+                        out.push('<');
+                        out.push_str(&tag);
+                        self.render_common_attrs(el, out, &tag);
+                        if tag == "a" {
+                            self.render_anchor_attrs(el, out);
+                        }
+                        out.push('>');
+                        continue;
+                    }
+                    out.push('<');
+                    out.push_str(&tag);
+                    self.render_common_attrs(el, out, &tag);
+                    if tag == "a" {
+                        self.render_anchor_attrs(el, out);
+                    }
+                    out.push('>');
+                    stack.push(WalkTask::CloseTag(tag));
+                    push_walk_children(&mut stack, el, depth);
                 }
-                _ => {}
             }
         }
     }
 
-    fn walk_element(&mut self, el: ElementRef, out: &mut String) {
-        let tag = el.value().name().to_ascii_lowercase();
-        if is_drop_entire_tag(&tag) {
-            return;
-        }
-        if tag == "style" {
-            let css_text = collect_element_text(el);
-            if let Some(css) = sanitize_stylesheet(&css_text) {
-                if !css.trim().is_empty() {
-                    self.styles.push(css);
-                }
-            }
-            return;
-        }
-        if is_unwrap_tag(&tag) {
-            self.walk_children(el, out);
-            return;
-        }
-        if !is_allowed_tag(&tag) {
-            self.walk_children(el, out);
-            return;
-        }
-        if tag == "img" {
-            self.render_image(el, out);
-            return;
-        }
-        if is_void_tag(&tag) {
-            out.push('<');
-            out.push_str(&tag);
-            self.render_common_attrs(el, out, &tag);
-            if tag == "a" {
-                self.render_anchor_href(el, out);
-            }
-            out.push('>');
-            return;
-        }
-
-        out.push('<');
-        out.push_str(&tag);
-        self.render_common_attrs(el, out, &tag);
-        if tag == "a" {
-            self.render_anchor_href(el, out);
-        }
-        out.push('>');
-        self.walk_children(el, out);
-        out.push_str("</");
-        out.push_str(&tag);
-        out.push('>');
-    }
-
-    fn render_common_attrs(&self, el: ElementRef, out: &mut String, _tag: &str) {
+    fn render_common_attrs(&mut self, el: ElementRef, out: &mut String, _tag: &str) {
         for (name, value) in el.value().attrs() {
             let lower = name.to_ascii_lowercase();
             if lower == "style" {
+                self.note_css_remote(value);
                 if let Some(css) = sanitize_inline_style(value) {
                     if !css.is_empty() {
                         out.push_str(" style=\"");
@@ -1455,11 +1977,13 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
         }
     }
 
-    fn render_anchor_href(&self, el: ElementRef, out: &mut String) {
+    fn render_anchor_attrs(&self, el: ElementRef, out: &mut String) {
+        // 正文位于 sandbox iframe 内：不输出 href，避免点击导航 iframe 自身离开预览；
+        // 仅保留非导航的 data-eas-link 供用户查看/复制原链接。
         if let Some(href) = el.attr("href").and_then(safe_link_url) {
-            out.push_str(" href=\"");
+            out.push_str(" data-eas-link=\"");
             out.push_str(&html_escape(&href));
-            out.push_str("\" rel=\"noopener noreferrer\"");
+            out.push('"');
         }
     }
 
@@ -1520,8 +2044,8 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
         let url = sanitize_url_text(raw_src);
         let lower = url.to_ascii_lowercase();
         let is_https = lower.starts_with("https://");
-        let is_http = lower.starts_with("http://");
-        if is_http || is_https {
+        let is_remote = is_remote_resource_url(&url);
+        if is_remote {
             if self.allow_remote && is_https {
                 out.push_str("<img src=\"");
                 out.push_str(&html_escape(&url));
@@ -1667,38 +2191,317 @@ fn is_void_tag(tag: &str) -> bool {
     matches!(tag, "br" | "hr" | "col" | "wbr")
 }
 
-fn find_element<'a>(root: ElementRef<'a>, tag: &str) -> Option<ElementRef<'a>> {
-    if root.value().name() == tag {
-        return Some(root);
-    }
-    for child in root.children() {
-        if let Some(child_el) = ElementRef::wrap(child) {
-            if let Some(found) = find_element(child_el, tag) {
-                return Some(found);
-            }
-        }
-    }
-    None
+enum WalkTask<'a> {
+    Element(ElementRef<'a>, usize),
+    Text(String),
+    CloseTag(String),
 }
 
-fn collect_element_text(el: ElementRef) -> String {
-    let mut out = String::new();
+fn push_element_children<'a>(
+    stack: &mut Vec<(ElementRef<'a>, usize)>,
+    el: ElementRef<'a>,
+    depth: usize,
+) {
+    let mut children: Vec<ElementRef<'a>> = Vec::new();
+    for child in el.children() {
+        if let Some(child_el) = ElementRef::wrap(child) {
+            children.push(child_el);
+        }
+    }
+    for child_el in children.into_iter().rev() {
+        stack.push((child_el, depth + 1));
+    }
+}
+
+fn push_walk_children<'a>(stack: &mut Vec<WalkTask<'a>>, el: ElementRef<'a>, depth: usize) {
+    let mut tasks: Vec<WalkTask<'a>> = Vec::new();
     for child in el.children() {
         match child.value() {
-            Node::Text(text) => out.push_str(&text.text),
+            Node::Text(text) => {
+                let cleaned = crate::html_doc::sanitize_text(&text.text);
+                tasks.push(WalkTask::Text(html_escape(&cleaned)));
+            }
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    let tag = child_el.value().name();
-                    if tag == "style" || is_drop_entire_tag(tag) {
-                        continue;
-                    }
-                    out.push_str(&collect_element_text(child_el));
+                    tasks.push(WalkTask::Element(child_el, depth + 1));
                 }
             }
             _ => {}
         }
     }
+    for task in tasks.into_iter().rev() {
+        stack.push(task);
+    }
+}
+
+fn find_element<'a>(root: ElementRef<'a>, tag: &str) -> Option<ElementRef<'a>> {
+    let mut stack: Vec<(ElementRef<'a>, usize)> = vec![(root, 0)];
+    let mut visited = 0usize;
+    while let Some((el, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_DOM_NODES {
+            return None;
+        }
+        if el.value().name() == tag {
+            return Some(el);
+        }
+        if depth >= MAX_DOM_DEPTH {
+            continue;
+        }
+        push_element_children(&mut stack, el, depth);
+    }
+    None
+}
+
+fn collect_element_text(el: ElementRef) -> String {
+    enum Task<'a> {
+        Element(ElementRef<'a>, usize),
+        Text(String),
+    }
+    let mut out = String::new();
+    let mut stack: Vec<Task<'_>> = Vec::new();
+    let mut initial: Vec<Task<'_>> = Vec::new();
+    for child in el.children() {
+        match child.value() {
+            Node::Text(text) => initial.push(Task::Text(text.text.to_string())),
+            Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    initial.push(Task::Element(child_el, 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    for task in initial.into_iter().rev() {
+        stack.push(task);
+    }
+    let mut visited = 0usize;
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Text(text) => {
+                visited += 1;
+                if visited > MAX_DOM_NODES || out.len() > MAX_STYLE_TEXT_BYTES {
+                    break;
+                }
+                out.push_str(&text);
+            }
+            Task::Element(child_el, depth) => {
+                visited += 1;
+                if visited > MAX_DOM_NODES || depth > MAX_DOM_DEPTH {
+                    continue;
+                }
+                let tag = child_el.value().name();
+                if tag == "style" || is_drop_entire_tag(tag) {
+                    continue;
+                }
+                let mut tasks: Vec<Task<'_>> = Vec::new();
+                for child in child_el.children() {
+                    match child.value() {
+                        Node::Text(text) => tasks.push(Task::Text(text.text.to_string())),
+                        Node::Element(_) => {
+                            if let Some(grand) = ElementRef::wrap(child) {
+                                tasks.push(Task::Element(grand, depth + 1));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for task in tasks.into_iter().rev() {
+                    stack.push(task);
+                }
+            }
+        }
+    }
     out
+}
+
+fn is_remote_resource_url(raw: &str) -> bool {
+    let cleaned = sanitize_url_text(raw);
+    let lower = cleaned.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || cleaned.starts_with("//")
+}
+
+fn count_remote_css_resources(css: &str) -> usize {
+    let normalized = normalize_css(css).unwrap_or_else(|_| css.to_string());
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '@' {
+            let (name, end) = read_css_ident(&chars, index + 1);
+            if name.eq_ignore_ascii_case("import") {
+                index = end;
+                // 跳过字符串/url() 由通用扫描处理；@import 后的裸字符串需单独识别。
+                while index < chars.len() && chars[index].is_whitespace() {
+                    index += 1;
+                }
+                if index < chars.len() && (chars[index] == '"' || chars[index] == '\'') {
+                    let (value, next) = read_css_string(&chars, index);
+                    if is_remote_resource_url(&value) {
+                        count += 1;
+                    }
+                    index = next;
+                }
+                continue;
+            }
+            index = end;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let (_, next) = read_css_string(&chars, index);
+            index = next;
+            continue;
+        }
+        if is_css_ident_start(ch) {
+            let (name, ident_end) = read_css_ident(&chars, index);
+            let mut j = ident_end;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '(' {
+                if let Some(close) = find_matching_css_paren(&chars, j) {
+                    let lower = name.to_ascii_lowercase();
+                    if lower == "url" {
+                        let raw: String = chars[j + 1..close].iter().collect();
+                        let arg = strip_css_quotes(raw.trim());
+                        if is_remote_resource_url(arg) {
+                            count += 1;
+                        }
+                        index = close + 1;
+                        continue;
+                    }
+                    if lower == "image-set" || lower == "-webkit-image-set" || lower == "image" {
+                        count += count_remote_css_args(&chars[j + 1..close]);
+                        index = close + 1;
+                        continue;
+                    }
+                    // 其他函数（如 linear-gradient）继续扫描其参数，避免漏掉嵌套 url()。
+                    index = j + 1;
+                    continue;
+                }
+            }
+            index = ident_end;
+            continue;
+        }
+        index += 1;
+    }
+    count
+}
+
+fn count_remote_css_args(chars: &[char]) -> usize {
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '"' || ch == '\'' {
+            let (value, next) = read_css_string(chars, index);
+            if is_remote_resource_url(&value) {
+                count += 1;
+            }
+            index = next;
+            continue;
+        }
+        if is_css_ident_start(ch) {
+            let (name, ident_end) = read_css_ident(chars, index);
+            let mut j = ident_end;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '(' {
+                if let Some(close) = find_matching_css_paren(chars, j) {
+                    let lower = name.to_ascii_lowercase();
+                    if lower == "url" {
+                        let raw: String = chars[j + 1..close].iter().collect();
+                        if is_remote_resource_url(strip_css_quotes(raw.trim())) {
+                            count += 1;
+                        }
+                    } else if lower == "image-set"
+                        || lower == "-webkit-image-set"
+                        || lower == "image"
+                    {
+                        count += count_remote_css_args(&chars[j + 1..close]);
+                    }
+                    index = close + 1;
+                    continue;
+                }
+            }
+            index = ident_end;
+            continue;
+        }
+        index += 1;
+    }
+    count
+}
+
+fn is_css_ident_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '-' || ch == '_'
+}
+
+fn read_css_ident(chars: &[char], start: usize) -> (String, usize) {
+    let mut end = start;
+    while end < chars.len()
+        && (chars[end].is_ascii_alphanumeric() || matches!(chars[end], '-' | '_'))
+    {
+        end += 1;
+    }
+    (chars[start..end].iter().collect(), end)
+}
+
+fn read_css_string(chars: &[char], start: usize) -> (String, usize) {
+    let quote = chars[start];
+    let mut value = String::new();
+    let mut index = start + 1;
+    while index < chars.len() {
+        if chars[index] == quote {
+            index += 1;
+            break;
+        }
+        value.push(chars[index]);
+        index += 1;
+    }
+    (value, index)
+}
+
+fn find_matching_css_paren(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut index = open;
+    while index < chars.len() {
+        let ch = chars[index];
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn strip_css_quotes(raw: &str) -> &str {
+    if raw.len() >= 2 {
+        let bytes = raw.as_bytes();
+        if (bytes[0] == b'"' && bytes[raw.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[raw.len() - 1] == b'\'')
+        {
+            return &raw[1..raw.len() - 1];
+        }
+    }
+    raw
 }
 
 fn sanitize_url_text(raw: &str) -> String {
@@ -2193,7 +2996,7 @@ fn build_body_document(fragment: &str, styles: &[String], allow_remote: bool) ->
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\n",
         csp
     ));
-    out.push_str("<style>html,body{margin:0;padding:16px;}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;line-height:1.45;word-break:break-word;}img{max-width:100%;height:auto;}pre{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;}.eas-image-placeholder{display:inline-block;padding:2px 6px;border:1px solid #c9c9c9;border-radius:4px;color:#666;background:#f6f6f6;font-size:0.9em;}</style>\n");
+    out.push_str("<style>html,body{margin:0;padding:16px;}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;line-height:1.45;word-break:break-word;}img{max-width:100%;height:auto;}pre{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;}.eas-image-placeholder{display:inline-block;padding:2px 6px;border:1px solid #c9c9c9;border-radius:4px;color:#666;background:#f6f6f6;font-size:0.9em;}a[data-eas-link]{color:#1d4ed8;text-decoration:underline;cursor:default;}</style>\n");
     for style in styles {
         out.push_str("<style>");
         out.push_str(style);
@@ -2366,12 +3169,39 @@ fn build_index_document(
 /// 把预览目录内的本地文件转为 `file://` URL（保留 `/`，转义空格等非安全字符）。
 fn file_url_for(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    let raw = if cfg!(windows) && !raw.starts_with('/') {
+    let raw = if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("//?/UNC/"))
+    {
+        format!("//{}", &raw[8..])
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    if let Some(host_and_path) = raw.strip_prefix("//") {
+        if !host_and_path.is_empty() && !host_and_path.starts_with('/') {
+            return encode_file_url(host_and_path, "file://");
+        }
+    }
+    let raw = if !raw.starts_with('/') || looks_like_windows_drive(&raw) {
         format!("/{raw}")
     } else {
         raw
     };
-    let mut out = String::from("file://");
+    encode_file_url(&raw, "file://")
+}
+
+fn looks_like_windows_drive(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn encode_file_url(raw: &str, prefix: &str) -> String {
+    let mut out = String::from(prefix);
     for byte in raw.as_bytes() {
         let ch = *byte as char;
         if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '.' | '_' | '~' | ':') {
@@ -2610,11 +3440,10 @@ mod tests {
         }
         assert!(body.contains("<p style=\"color: red; width: 10px\">Hello"));
         assert!(body.contains("bad"));
-        assert!(
-            body.contains("<a href=\"https://example.com/x\" rel=\"noopener noreferrer\">good</a>")
-        );
-        assert!(body
-            .contains("<a href=\"mailto:user@example.com\" rel=\"noopener noreferrer\">mail</a>"));
+        assert!(body.contains("<a data-eas-link=\"https://example.com/x\">good</a>"));
+        assert!(body.contains("<a data-eas-link=\"mailto:user@example.com\">mail</a>"));
+        assert!(!body.contains("href="), "body={body}");
+        assert!(!body.contains("data-eas-link=\"javascript:"), "body={body}");
         assert!(body.contains("data-eas-remote-src=\"https://tracker.example/pixel.png\""));
         assert!(body.contains("data-eas-remote-src=\"http://insecure.example/pixel.png\""));
         assert!(!body.contains("<img src=\"https://tracker.example/pixel.png\""));
@@ -2628,13 +3457,13 @@ mod tests {
         assert!(!body.contains(".bad"));
         assert!(body.contains(BODY_CSP));
         assert!(!body.contains("img-src data: https:"));
-        assert_eq!(preview.remote_blocked, 2);
+        assert_eq!(preview.remote_blocked, 3);
 
         assert!(index.contains(&format!(
             "<meta http-equiv=\"Content-Security-Policy\" content=\"{SHELL_CSP}\">"
         )));
         assert!(index.contains(IFRAME_TAG));
-        assert!(index.contains("已阻止 2 张远程图片"));
+        assert!(index.contains("已阻止 3 张远程图片"));
         assert!(index.contains("&lt;img src=x onerror=alert(1)&gt; &amp; &quot;quote&quot;"));
         assert!(!index.contains("<img src=x onerror=alert(1)>"));
         assert!(index.contains("inline image not found for cid: missing-cid"));
@@ -2642,6 +3471,10 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("missing-cid")));
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("referenced in CSS") && warning.contains("blocked 1")));
     }
 
     #[test]
@@ -3322,6 +4155,64 @@ mod tests {
     }
 
     #[test]
+    fn old_backup_marker_field_mismatches_are_not_restored() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-05T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let account_hash = stable_hash("sender@example.com");
+        let message_id = 301i64;
+        let server_id = "1:MISMATCH";
+        let key = format!("{message_id}-{}", stable_hash(server_id));
+        type Mutation = (&'static str, fn(&mut PreviewMarker));
+        let mutations: Vec<Mutation> = vec![
+            ("version", |m| m.version = 99),
+            ("tool", |m| m.tool = "other-tool".to_string()),
+            ("account_hash", |m| {
+                m.account_hash = stable_hash("other@example.com")
+            }),
+            ("folder_id", |m| m.folder_id = 0),
+            ("message_id", |m| m.message_id += 1),
+            ("server_id", |m| m.server_id = "1:OTHER".to_string()),
+            ("server_id_hash", |m| {
+                m.server_id_hash = stable_hash("1:OTHER")
+            }),
+            ("created_at", |m| m.created_at = "not-a-date".to_string()),
+        ];
+        for (label, mutate) in mutations {
+            let dir = TempDir::new(&format!("old-marker-{label}"));
+            let account_dir = dir.path.join("preview").join(&account_hash);
+            let final_dir = write_preview_dir(
+                &account_dir,
+                &account_hash,
+                message_id,
+                server_id,
+                "2026-01-04T00:00:00Z",
+            );
+            let mut marker: PreviewMarker =
+                serde_json::from_slice(&fs::read(final_dir.join(PREVIEW_MARKER_FILE)).unwrap())
+                    .unwrap();
+            mutate(&mut marker);
+            let old_dir = account_dir.join(format!(".old-{key}-mismatch"));
+            fs::rename(&final_dir, &old_dir).unwrap();
+            fs::write(
+                old_dir.join(PREVIEW_MARKER_FILE),
+                serde_json::to_vec_pretty(&marker).unwrap(),
+            )
+            .unwrap();
+            let warnings = cleanup_previews(&account_dir, &account_hash, now).unwrap();
+            assert!(warnings.is_empty(), "{label}: warnings={warnings:?}");
+            assert!(
+                old_dir.exists(),
+                "{label}: mismatched .old must not be deleted"
+            );
+            assert!(
+                !final_dir.exists(),
+                "{label}: mismatched .old must not be restored"
+            );
+        }
+    }
+
+    #[test]
     fn cleanup_skips_entries_with_active_lock() {
         let dir = TempDir::new("lock-skip");
         let content = content_with_html(Some("<p>lock</p>"), None, stored_message());
@@ -3433,6 +4324,61 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains("symlink"), "err={err}");
             assert_eq!(fs::read(&victim).unwrap(), b"keep");
+            let entries: Vec<String> = fs::read_dir(&account_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !entries.iter().any(|name| name.starts_with(".tmp-")),
+                "post-build error left temp dirs: {entries:?}"
+            );
+            assert!(
+                !entries.iter().any(|name| name.starts_with(".old-")),
+                "post-build error left backup dirs: {entries:?}"
+            );
+        }
+
+        // preview 祖先目录为符号链接。
+        {
+            let dir = TempDir::new("symlink-preview-root");
+            let outside = TempDir::new("symlink-preview-outside");
+            symlink(&outside.path, dir.path.join("preview")).unwrap();
+            let content = content_with_html(Some("<p>x</p>"), None, stored_message());
+            let err = generate_preview(&PreviewRequest {
+                content: &content,
+                data_dir: &dir.path,
+                account_email: "sender@example.com",
+                allow_remote: false,
+                fetch_attachment: None,
+                now: None,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("symlink"), "err={err}");
+            let entries: Vec<_> = fs::read_dir(&outside.path).unwrap().collect();
+            assert!(entries.is_empty());
+        }
+
+        // .locks 目录为符号链接。
+        {
+            let dir = TempDir::new("symlink-locks");
+            let outside = TempDir::new("symlink-locks-outside");
+            let account_hash = stable_hash("sender@example.com");
+            let account_dir = dir.path.join("preview").join(&account_hash);
+            fs::create_dir_all(&account_dir).unwrap();
+            symlink(&outside.path, account_dir.join(".locks")).unwrap();
+            let content = content_with_html(Some("<p>x</p>"), None, stored_message());
+            let err = generate_preview(&PreviewRequest {
+                content: &content,
+                data_dir: &dir.path,
+                account_email: "sender@example.com",
+                allow_remote: false,
+                fetch_attachment: None,
+                now: None,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("symlink"), "err={err}");
+            let entries: Vec<_> = fs::read_dir(&outside.path).unwrap().collect();
+            assert!(entries.is_empty());
         }
 
         // 锁文件为符号链接。
@@ -3489,6 +4435,107 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_must_be_regular_zero_byte_and_rejects_fifo_nonzero_and_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let content = content_with_html(Some("<p>x</p>"), None, stored_message());
+        let account_hash = stable_hash("sender@example.com");
+        let server_hash = stable_hash("1:EXAMPLE");
+        let key = format!("101-{server_hash}");
+
+        // 非零长度普通文件。
+        {
+            let data_dir = TempDir::new("lock-nonzero");
+            let account_dir = data_dir.path.join("preview").join(&account_hash);
+            let locks_dir = account_dir.join(".locks");
+            fs::create_dir_all(&locks_dir).unwrap();
+            let lock_path = locks_dir.join(format!("{key}.lock"));
+            fs::write(&lock_path, b"x").unwrap();
+            let err = generate_preview(&PreviewRequest {
+                content: &content,
+                data_dir: &data_dir.path,
+                account_email: "sender@example.com",
+                allow_remote: false,
+                fetch_attachment: None,
+                now: None,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("zero bytes"), "err={err}");
+            assert!(!account_dir.join(&key).exists());
+        }
+
+        // 目录占用锁路径。
+        {
+            let data_dir = TempDir::new("lock-dir");
+            let account_dir = data_dir.path.join("preview").join(&account_hash);
+            let locks_dir = account_dir.join(".locks");
+            fs::create_dir_all(locks_dir.join(format!("{key}.lock"))).unwrap();
+            let err = generate_preview(&PreviewRequest {
+                content: &content,
+                data_dir: &data_dir.path,
+                account_email: "sender@example.com",
+                allow_remote: false,
+                fetch_attachment: None,
+                now: None,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("not a regular file")
+                    || err.to_string().contains("directory"),
+                "err={err}"
+            );
+            assert!(!account_dir.join(&key).exists());
+        }
+
+        // FIFO 占用锁路径（O_NONBLOCK 打开后按非普通文件 fail-closed）。
+        {
+            let data_dir = TempDir::new("lock-fifo");
+            let account_dir = data_dir.path.join("preview").join(&account_hash);
+            let locks_dir = account_dir.join(".locks");
+            fs::create_dir_all(&locks_dir).unwrap();
+            let lock_path = locks_dir.join(format!("{key}.lock"));
+            let status = std::process::Command::new("mkfifo")
+                .arg(&lock_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let err = generate_preview(&PreviewRequest {
+                content: &content,
+                data_dir: &data_dir.path,
+                account_email: "sender@example.com",
+                allow_remote: false,
+                fetch_attachment: None,
+                now: None,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("not a regular file"), "err={err}");
+            assert!(!account_dir.join(&key).exists());
+        }
+
+        // 通过句柄收紧权限，且异常锁文件不被修改。
+        {
+            let data_dir = TempDir::new("lock-perm");
+            let account_dir = data_dir.path.join("preview").join(&account_hash);
+            let locks_dir = account_dir.join(".locks");
+            fs::create_dir_all(&locks_dir).unwrap();
+            let ok = generate_preview(&PreviewRequest {
+                content: &content,
+                data_dir: &data_dir.path,
+                account_email: "sender@example.com",
+                allow_remote: false,
+                fetch_attachment: None,
+                now: None,
+            });
+            assert!(ok.is_ok());
+            let lock_path = locks_dir.join(format!("{key}.lock"));
+            assert_eq!(
+                fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
     #[test]
     fn injectable_launcher_receives_absolute_index_path_and_reports_failure() {
         struct MockLauncher {
@@ -3518,6 +4565,160 @@ mod tests {
         };
         assert!(!launch_with_launcher(&path, &bad));
         assert_eq!(bad.seen.borrow().as_deref(), Some(path.as_path()));
+    }
+
+    #[test]
+    fn protocol_relative_and_css_remote_resources_are_blocked_and_counted() {
+        let dir = TempDir::new("remote-proto-css");
+        let html = r#"<p>
+            <img src="//tracker.example/proto.png" alt="proto">
+            <span style="background: url(//cdn.example/inline.png)">inline</span>
+            <style>
+              @import "https://evil.example/import.css";
+              .a { background-image: url(https://cdn.example/a.png); }
+              .b { background-image: image-set("http://cdn.example/b.png" 1x, url(//cdn.example/c.png) 2x); }
+            </style>
+            <b>visible</b>
+        </p>"#;
+        let content = content_with_html(Some(html), None, stored_message());
+        for allow_remote in [false, true] {
+            let preview = generate(&content, &dir.path, allow_remote, None);
+            let body = body_html(&preview);
+            assert!(body.contains("data-eas-remote-src=\"//tracker.example/proto.png\""));
+            assert!(!body.contains("<img src=\"//tracker.example/proto.png\""));
+            assert!(!body.contains("url("), "body={body}");
+            assert!(!body.contains("image-set"), "body={body}");
+            assert!(!body.contains("@import"), "body={body}");
+            assert!(!body.contains("evil.example"), "body={body}");
+            assert!(body.contains("<b>visible</b>"));
+            // 1 img + 1 inline + 1 @import + 1 url() + 1 image-set string + 1 image-set url()
+            assert_eq!(preview.remote_blocked, 6, "allow_remote={allow_remote}");
+            let index = index_html(&preview);
+            assert!(index.contains("已阻止 6 张远程图片"));
+            assert!(preview
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("referenced in CSS")));
+        }
+    }
+
+    #[test]
+    fn deep_and_large_dom_traversal_degrades_with_warning() {
+        let dir = TempDir::new("deep-dom");
+        let depth = MAX_DOM_DEPTH + 20;
+        let mut html = String::from("<html><body>");
+        for _ in 0..depth {
+            html.push_str("<div>");
+        }
+        html.push_str("deep-text");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        let content = content_with_html(Some(&html), None, stored_message());
+        let preview = generate(&content, &dir.path, false, None);
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("depth limit exceeded")));
+        assert!(!body_html(&preview).contains("deep-text"));
+    }
+
+    #[test]
+    fn file_url_for_handles_unc_extended_and_local_paths() {
+        assert_eq!(
+            file_url_for(Path::new("/tmp/a b#c.txt")),
+            "file:///tmp/a%20b%23c.txt"
+        );
+        assert_eq!(
+            file_url_for(Path::new(r"\\server\share\dir\a b.txt")),
+            "file://server/share/dir/a%20b.txt"
+        );
+        assert_eq!(
+            file_url_for(Path::new(r"\\?\UNC\server\share\a.txt")),
+            "file://server/share/a.txt"
+        );
+        assert_eq!(
+            file_url_for(Path::new(r"\\?\C:\dir\a.txt")),
+            "file:///C:/dir/a.txt"
+        );
+    }
+
+    #[test]
+    fn cid_exact_match_wins_over_ascii_case_fallback() {
+        let dir = TempDir::new("cid-exact");
+        let mut message = stored_message();
+        message.attachments = vec![
+            attachment(
+                1,
+                "lower.png",
+                Some(PNG_BYTES.len() as u32),
+                true,
+                Some("cidX"),
+                None,
+            ),
+            attachment(
+                2,
+                "upper.gif",
+                Some(GIF_BYTES.len() as u32),
+                true,
+                Some("CIDX"),
+                None,
+            ),
+        ];
+        let html = r#"<p><img src="cid:cidX"><img src="cid:CIDX"><img src="cid:Cidx"></p>"#;
+        let content = content_with_html(Some(html), None, message);
+        let png = base64::engine::general_purpose::STANDARD.encode(PNG_BYTES);
+        let gif = base64::engine::general_purpose::STANDARD.encode(GIF_BYTES);
+        let fetch = |attachment: &StoredAttachment| -> Result<Vec<u8>> {
+            if attachment.file_reference == "ref-1" {
+                Ok(PNG_BYTES.to_vec())
+            } else {
+                Ok(GIF_BYTES.to_vec())
+            }
+        };
+        let preview = generate(&content, &dir.path, false, Some(&fetch));
+        let body = body_html(&preview);
+        assert!(body.contains(&format!("data:image/png;base64,{png}")));
+        assert!(body.contains(&format!("data:image/gif;base64,{gif}")));
+        let png_pos = body.find(&format!("data:image/png;base64,{png}")).unwrap();
+        let gif_pos = body.find(&format!("data:image/gif;base64,{gif}")).unwrap();
+        assert!(png_pos < gif_pos, "exact cid order must be preserved");
+        assert_eq!(body.matches("data:image/").count(), 3);
+        // 第三个仅大小写不同的 CID 走回退，命中首个附件（png）。
+        assert_eq!(body.matches("data:image/png;base64,").count(), 2);
+        assert_eq!(body.matches("data:image/gif;base64,").count(), 1);
+    }
+
+    #[test]
+    fn local_cid_image_oversize_is_rejected_without_full_read() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = TempDir::new("cid-local-oversize");
+        let files = TempDir::new("cid-local-oversize-files");
+        let path = files.path.join("huge.bin");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+        file.set_len(MAX_INLINE_IMAGE_BYTES as u64 + 1).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.flush().unwrap();
+        let mut message = stored_message();
+        // 数据库元数据低报，但本地文件真实大小超限，应按限长读取拒绝。
+        message.attachments = vec![attachment(
+            1,
+            "huge-local.png",
+            Some(1),
+            true,
+            Some("huge"),
+            Some(&path),
+        )];
+        let content = content_with_html(Some("<p><img src=\"cid:huge\"></p>"), None, message);
+        let preview = generate(&content, &dir.path, false, None);
+        assert!(body_html(&preview).contains("[内嵌图片: huge-local.png]"));
+        assert!(!body_html(&preview).contains("data:image/"));
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("exceeds single-image limit")));
     }
 
     #[test]
