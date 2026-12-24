@@ -23,11 +23,11 @@
 | P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
 | P11 | 草稿功能（创建/编辑/发送/删除） | ✅ 已完成（macOS 2026-12-23；Windows 4090-1wt 2026-12-24） | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
 | P12 | EML 导出（原始 MIME） | ✅ **完整验收通过**（macOS 2026-12-23；Windows 4090-1wt 2026-12-24） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
-| P13 | EML 导入（评估） | ✅ 已完成（2026-12-24；13a 结论：暂不实现，不立项 13b/13c） | 13a 全部实测并清理；保留 P12 只读导出 |
+| P13 | EML 导入（`draft import` / `send --eml`） | 🔄 13a 已完成（2026-12-24）；按用户要求重启并实现 13b/13c | 两命令强制校验 From（不符拒绝，`--fix-from` 显式修正）；`draft import` 原始 MIME 建草稿，`send --eml` 原始 MIME 单次 SendMail |
 | P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | ✅ 已完成（P14a/P14b/P14c + Windows 兼容验收，2026-12-24） | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，S/MIME 签名/加密保留线程头，测试邮件清理无残留 |
 | P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 🔄 设计已定并经七轮 Codex 审查（2026-12-23）；15a/15b 开始实现 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
 
-> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）且先做 13a spike 再决定是否出 13b/13c；13a 中「用真实 `draft edit/send` 评估重建 MIME 影响」一项依赖 P11b 完成，P11b 未完成前该子项记为待验证，其余 13a 项可先行。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P14 依赖 P5（发信）、P8（S/MIME）与 P11（草稿基线，尤其 `draft edit/send` 与 P11b 修复）；P14a（只读协议确认）已完成，P14b（开发 worker 离线实现）在 P11b 基线就绪后开始，P14c（主控真实验收）在集成后执行。P15 依赖 P3/P4/P8（读信/附件/S/MIME 管线），不依赖 P11/P12/P14：15a（`smime.rs` 内层 MIME）与 15b（`html_doc.rs` 独立模块）可并行；涉及 `cli.rs`/`main.rs`/`service/read.rs` 的 15c–15f 基于当前 main 串行合入冲突文件；P15 不新增 SQLite schema（沿用当前 main schema）。
+> 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）与 P11（复用草稿 Add/本地缓存流程）；13a 已完成，13b（开发 worker 离线实现）基于当前 main，13c（主控联网验收）在 13b 审核通过后执行。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P14 依赖 P5（发信）、P8（S/MIME）与 P11（草稿基线，尤其 `draft edit/send` 与 P11b 修复）；P14a（只读协议确认）已完成，P14b（开发 worker 离线实现）在 P11b 基线就绪后开始，P14c（主控真实验收）在集成后执行。P15 依赖 P3/P4/P8（读信/附件/S/MIME 管线），不依赖 P11/P12/P14：15a（`smime.rs` 内层 MIME）与 15b（`html_doc.rs` 独立模块）可并行；涉及 `cli.rs`/`main.rs`/`service/read.rs` 的 15c–15f 基于当前 main 串行合入冲突文件；P15 不新增 SQLite schema（沿用当前 main schema）。
 
 ---
 
@@ -842,13 +842,13 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 
 ---
 
-## P13 · EML 导入（评估；13a 已完成，结论暂不实现）
+## P13 · EML 导入（`draft import` / `send --eml`）
 
-设计依据：[DESIGN.md](DESIGN.md) §7.2「EML 导入（P13 候选，先 spike 再决定）」。
+设计依据：[DESIGN.md](DESIGN.md) §7.2「EML 导入（P13：`draft import` / `send --eml`）」。
 
-状态：**已完成**（2026-12-24，主控）。13a 实测结论：**暂不实现导入，不立项 13b/13c**；保留 P12 只读导出。实测记录见 `docs/eas-notes.md`「P13a EML 导入协议 spike」，设计已回填 DESIGN.md §7.2/§10。
+状态：**13a 已完成（2026-12-24）；按用户要求重启 P13，13b 实现中，13c 待验收**。13a 曾决定暂不实现；用户明确指出需要导入 EML 来验证实际发出信件的格式兼容性，故实现两条命令，并统一加入强制 From 校验：顶层 From 与当前登录用户不符（含缺失/多个/非法）默认明确拒绝；用户显式接受建议修正（`--fix-from`）后才仅重写 From 继续导入/发送。实测记录见 `docs/eas-notes.md`「P13a EML 导入协议 spike」，设计已更新 DESIGN.md §7.2/§10。
 
-结论先行：P12 只做导出。导入会写邮件（发信不可逆 / 草稿落到服务器），且服务器对 From/收件人/签名信的处理未验证，**13a 前不提供导入命令，也不写 13b/13c**。
+依赖：13b 复用 P11 草稿 Add/本地缓存与 P5/P8 raw SendMail transport；13b 为离线实现，13c 由主控联网验收。P11b 已完成，13a 已实测。
 
 依赖：13a 中「用真实 `draft edit`/`draft send` 评估重建 MIME 的影响」依赖 P11b 可用；P11b 已完成，本项已实测。
 
@@ -866,7 +866,30 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 
 **验收（spike）**：上述问题逐项有实测结论（含响应/命令/日志摘要，已脱敏），测试数据清理干净；未验证前不在代码里加入口。
 
-**实测记录（2026-12-24）**：详细样本字节数、响应/命令/错误摘要与清理记录见 `docs/eas-notes.md`「P13a EML 导入协议 spike」；**Bcc 独立性未验证**（单账号，无可区分自有别名）；**决策：暂不实现导入，不立项 13b/13c**，保留 P12 只读导出。
+**实测记录（2026-12-24）**：详细样本字节数、响应/命令/错误摘要与清理记录见 `docs/eas-notes.md`「P13a EML 导入协议 spike」；**Bcc 独立性未验证**（单账号，无可区分自有别名）。
+
+### 13b 实现（开发 worker；离线；待审核）
+
+任务书：按 DESIGN.md §7.2「13b 实现」完整实现，用合成 `.eml` 夹具与 mock transport 做离线单测；不得联网、不用真实凭据、不提交真实邮件/合成密钥/响应/日志。只改代码与测试，不改文档、不 commit/push、不切分支。
+
+- [ ] 共享原始 EML 预处理纯函数（新模块或 `mime.rs` 内）：普通文件读取上限 64 MiB、非空、UTF-8/ASCII、CRLF-only、`\r\n\r\n` 分隔、头块 ≤256 KiB；顶层 From 解析（折叠/大小写/重复头、共享地址解析、恰好一个合法裸地址、与 `config.account.email` 大小写不敏感比较）；返回 matched/mismatch/missing/invalid；错误含当前账号/检测到的 From/`--fix-from` 提示，不含正文/Bcc。
+- [ ] `--fix-from` 纯函数：仅在未匹配时删除所有顶层 From（含折叠续行）并在首个原位置写 `From: <account>\r\n`（无则头块最前插入）；断言除 From 段外逐字节不变（含 Date/Message-ID/Bcc/Sender/DKIM-Signature/正文/附件/内层 MIME/S/MIME CMS 实体、CRLF）；已匹配时不改字节且 `from_corrected=false`。
+- [ ] `draft import <FILE> [--fix-from] [--json]`：clap 子命令；校验/修正后走现有 P11 Sync Add（`Body.Type=4` 最终 MIME）建 Drafts 草稿、复用本地行插入与部分失败 warning；非幂等单次不重试；错误/超时提示结果未知；成功输出 id/server_id/bytes/`from_corrected`/`from_original`/`from_final`/warning，不含正文与 Bcc 地址；输出提示 `draft edit`/`draft send` 重建 MIME 限制。
+- [ ] `send --eml <FILE> [--fix-from] [--dry-run] [--no-save-sent]`：`--eml` 与所有内容/收件人/S/MIME 参数冲突，subject/body 必填豁免；收件人仅从最终 MIME 顶层 To/Cc/Bcc 解析（任一非法或空拒绝 1）；文件/结构/From/收件人校验全在取凭据/联网/写库前；dry-run 零网络/零凭据/零 DB/缓存写入；正式发送经 `Transport::send_mail` 单次不重试，网络错误 4 并提示可能已受理；输出沿用 send 结构并加 `from_corrected`/`from_original`/`from_final`（仅 `--eml`），不输出正文/Bcc 地址；warning/文档提示 13a 服务器行为（Message-ID 改写、重复 Message-ID 可能静默丢弃、Bcc 投递剥离、DKIM 不保证有效、大邮件耗时、HTTP 200 无送达确认）。
+- [ ] 测试覆盖：From 全部状态（匹配/不匹配/缺失/多 From/多地址/非法/显示名/折叠/大小写）；`--fix-from` 字节级保留与 S/MIME 实体不变；结构/超限/非 UTF-8/裸 LF 拒绝；draft import mock Add 请求字节、拒绝无调用、Add 失败不重试、本地失败 warning、JSON/输出无 Bcc；send `--eml` clap 冲突/必填、dry-run 无网络、拒绝无 SendMail、修正后发送字节、收件人非法/空、mock 失败不重试、输出无 Bcc；全部既有测试通过；`cargo fmt --all -- --check`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked` 全绿。
+- [ ] 报告：改动文件、命令与实际结果、未解决点；不自评审查通过。
+
+**验收（13b）**：Codex 审查通过离线 diff/测试；无真实网络调用；无文档改动；无敏感数据入库。
+
+### 13c 真实验收（主控；联网；待 13b 审核通过）
+
+- [ ] 准备合成 `.eml`（唯一测试前缀）：From 匹配/不匹配/缺失/多个、普通带附件、S/MIME 签名或加密至少一类；使用临时 HOME/DB 副本，只自发自收。
+- [ ] 两条命令验证默认拒绝（From 不符/缺失/多个）且服务器/本地零副作用；`--fix-from` 后验证输出 `from_corrected=true`、`from_original`/`from_final`，确认只改 From 字节。
+- [ ] `draft import`：成功建草稿，P12 `export`/raw Fetch 回读与最终 MIME 逐字节一致（非 From 字节不变），清理草稿。
+- [ ] `send --eml`：自发自收，回读核对 From 为当前账号、正文/附件/签名或加密实体保留（服务器已知 Message-ID 改写在预期内）；确认输出/日志不含 Bcc 地址；清理收件邮件。
+- [ ] 清理测试前缀残留，恢复 Inbox/Drafts/Sent/Trash 基线计数；记录到 docs/eas-notes.md 与 DESIGN/PLAN；结果回填前不标记完成。
+
+**验收（13c）**：上述实测全部通过并清理；13b/13c 完成后更新 P13 状态与风险表。
 
 ---
 
