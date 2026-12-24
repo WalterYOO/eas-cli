@@ -129,8 +129,9 @@
 `eas-cli list [-f/--folder <NAME>] [--unread] [-n/--limit <N>] [--search <TEXT>] [--reverse]`
 
 - 仅本地（不发网络请求）；需本地 DB 与当前账号数据（先 `sync`）。默认收件箱（type=2 解析，不硬编码
-  server_id 1）。空 `HOME`/无本地库时会先创建/打开 SQLite（可能初始化或迁移 schema），再因缺当前
-  账号数据退出 1。`list` 无目标位置参数（`list 1` 为 clap 用法错误，退出 2）。
+  server_id 1）。配置有效但无本地库时会先创建/打开 SQLite（可能初始化或迁移 schema），再因缺当前
+  账号数据退出 1（无配置时在配置加载阶段退出，不建 DB）。`list` 无目标位置参数（`list 1` 为 clap
+  用法错误，退出 2）。
 - `--limit` 默认 20；`--unread` 仅未读；`--search TEXT` 对 subject/from/body 做子串过滤
   （`%`/`_`/`\` 按字面匹配，ASCII 大小写不敏感）；`--id` 兼容保留为无操作（id 列已始终显示）；
   `--reverse` 按旧→新展示（`reversed` 时 `LIMIT` 取最旧的 N 条），但 seq 仍按由新到旧排名。
@@ -505,14 +506,16 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
   提示改用 `draft send --bcc`。`--bcc` 仅 `draft send` 本次发送生效，输出只显示数量。
 - 外部 S/MIME 草稿（`smime` 标记 signed/encrypted 或含 `smime.p7m`/`smime.p7s` 等特征）不支持
   `draft edit`/`draft send`，直接拒绝并提示（`draft delete` 仍可删除）。导入的原始 EML 草稿
-  （本地 `body_state=import-incomplete`）同样始终拒绝 `draft edit`/`draft send`（见 `draft import`）。
+  （本地 `body_state=import-incomplete`）检测到该 sentinel 时同样拒绝 `draft edit`/`draft send`
+  （见 `draft import`）。
 - 草稿附件发送/保留时始终按当前 `FileReference` 经 ItemOperations Fetch 取字节（不信任/reuse
   `local_path` 缓存）；取不到则拒绝操作，绝不静默按 0 附件继续。
 - 所有失败/校验错误不包含正文、Bcc 或凭据（含 HTTP 服务端回显与 clap 参数错误脱敏）；发信、草稿
   Sync Add/Delete 等承载正文/收件人的请求出错时不回显服务端响应体摘要，3xx 也不回显 `Location` 头（只保留 HTTP 状态与错误分类），
   服务层脱敏另覆盖控制字符归一化、长串截断前缀与 HTML 实体转义；若服务端 reason 命中少于 4 字符的
-  短敏感串，整段 reason 会退化为 `[redacted]`（调用方的本地上下文与恢复指引仍保留）。草稿命令
-  都会打开本地 DB（可能需要迁移 schema）。
+  短敏感串，整段 reason 会退化为 `[redacted]`（调用方的本地上下文与恢复指引仍保留）。草稿命令在
+  前置校验通过后都会打开本地 DB（可能需要迁移 schema）；`draft import` 的文件/From 校验失败发生在
+  打开 DB 之前。
 
 ### `draft new [...]`
 
@@ -547,10 +550,11 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
   不写库）；`--fix-from` 仅重写顶层 From、其余字节不变。无 `--dry-run`。
 - `Sync Add Body.Type=4` 把原始 MIME 原样存入草稿箱（非幂等、不重试；网络/协议错误附带「结果可能
   未知，检查草稿箱」提示）；Drafts SyncKey/bootstrap 规则同 `draft new`；Add 成功后执行一次读回。
-- 本地投影行带持久 sentinel `body_state=import-incomplete`（`sync`/读信/回复回填不会清除），并保留
-  `has_attachments`/`smime` 等元数据；`draft edit`/`draft send` 检测到该 sentinel 始终拒绝
-  （`configuration error` 退出 1，提示用 `send --eml`/`export`/其它客户端，`sync` 不会解除保护）；
-  `draft delete`/`read`/`show`/`export` 可用。本地投影缺失（如重新全量同步后）按普通外部草稿处理。
+- 本地投影行带持久 sentinel `body_state=import-incomplete`（对已有本地行，`sync`/读信/回复回填不会清除），并保留
+  `has_attachments`/`smime` 等元数据；`draft edit`/`draft send` 检测到该 sentinel 时拒绝
+  （`configuration error` 退出 1，提示用 `send --eml`/`export`/其它客户端；已有本地行的 `sync` 不会解除保护）；
+  `draft delete`/`read`/`show`/`export` 可用。本地投影缺失（如换机/新 DB 或 `draft delete --local` 后重新
+  同步）按普通外部草稿处理，不在保护范围。
 - 远端 Add 成功但本地插入/读回失败：退出码 0，`id=null`（human `(not saved locally)`）或 `server_id`
   + warning，不重试 `draft import`；用 `sync -f 草稿箱` 核对。
 - human：首行 `draft imported: id <id>, server_id <server_id>, bytes <n>`，随后 `from_corrected:`、

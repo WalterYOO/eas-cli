@@ -45,7 +45,7 @@ description: >-
      Windows 依赖当前用户 profile ACL。
 3. 默认数据目录：macOS `~/Library/Application Support/eas-cli`；Windows `%LOCALAPPDATA%\eas-cli`；
    其他 Unix（Linux 等，仅有限支持）为 `dirs::data_dir()/eas-cli`（Linux 下取 `XDG_DATA_HOME` 或
-   `$HOME/.local/share`）。`eas.db` 与 `attachments/` 均在其下（不是所有路径都只跟随 `HOME`；
+   `$HOME/.local/share`）。`eas.db`、`attachments/`、`eml/`、`preview/` 均在其下（不是所有路径都只跟随 `HOME`；
    Windows 可能需要 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`，Linux 数据目录还可能继承
    `XDG_DATA_HOME`，非 Windows 配置依赖 `HOME`）。
 4. 演练隔离：Unix 用 `HOME=/tmp/eas-cli-sandbox eas-cli --config /tmp/eas-cli-sandbox/config.toml ...`；
@@ -61,7 +61,8 @@ description: >-
 
 - **先 `sync` 再本地读**：`list`/`search`/`show`/`attachments` 仅访问本地数据、不发网络请求；未同步过会报
   `no local mailbox data ... run eas-cli sync first`。它们会打开本地 DB，可能创建父目录/数据库并初始化
-  或迁移 schema；空 `HOME` 下也会先创建 SQLite 再退出 1。`whoami`/`version` 不依赖 DB。
+  或迁移 schema；配置有效但无本地数据时会先建 DB 再退出 1（无配置时在配置加载阶段退出，不建 DB）。
+  `whoami`/`version` 不依赖 DB。
 - **文件夹**：默认收件箱按文件夹类型 type=2 解析（`1` 只是常见 server_id 示例，不保证固定）；
   默认不带 `-f` 即是收件箱，不要硬编码 `-f 1`。`-f/--folder` 接受显示名（如 `收件箱`、
   `垃圾邮件`）、实际 server_id（以 `folders`/本地库为准）或类型名（`inbox`/`收件箱` 无同名
@@ -73,8 +74,9 @@ description: >-
   （`Sync Add` 新 MIME 草稿 + `Sync Delete` 旧草稿），成功后 ServerId 会变化；详情见下方配方与
   `references/commands.md`。
 - **EML 导入（P13）**：`draft import <FILE> [--fix-from]` 把原始 `.eml` 经 `Sync Add Body.Type=4`
-  存入草稿箱（本地行带持久 `body_state=import-incomplete`，`draft edit`/`draft send` 永远拒绝；
-  `read`/`show`/`export`/`draft delete` 可用）；`send --eml <FILE> [--fix-from] [--dry-run]
+  存入草稿箱（本地行带持久 `body_state=import-incomplete`，检测到该 sentinel 时 `draft edit`/`draft send`
+  拒绝；`read`/`show`/`export`/`draft delete` 可用；本地投影缺失时按普通外部草稿处理）；
+  `send --eml <FILE> [--fix-from] [--dry-run]
   [--no-save-sent]` 原样 raw MIME 发信（不重建/不重签/不加密）。两条路径都强制校验顶层 `From`
   与当前账号一致：不符/缺失/多个/非法默认 `invalid input` 退出 1（不联网/不取凭据/不建草稿/不写库）；
   `--fix-from` 是显式接受仅重写顶层 From 的修正（其余字节不变），绝不静默或交互修正。
@@ -143,10 +145,10 @@ description: >-
 - `reply --dry-run` / `send --reply-to ... --dry-run`：不联网、不取密码、不 Fetch 原邮件 MIME/正文、不写缓存；无缓存线程头时输出 `threading_unavailable=true` 与 warning，仍可基于本地数据构造计划（可能不完整）。`draft new --reply-to` 无 dry-run，会按需 Fetch 线程头/正文后 Sync Add。
 - `send --eml --dry-run`：不联网、不取密码、不写 DB/缓存，但仍需已配置账号，会读取并校验 EML 文件
   （结构/From/顶层收件人）并构造发送计划。`draft import` 没有 dry-run。
-- `draft send --dry-run`：不联网、不取密码、不读 pfx/证书、不 Fetch 服务器正文/附件；仍需已配置
-  账号和本地草稿行（输出基于本地缓存字段）。`draft new/import/edit/send`（以及非 `--local` 的
-  `draft delete`）与控制面一样需先有草稿箱本地 SyncKey（缺失时先做 Sync bootstrap（`SyncKey=0`）
-  取新 key；失败不改本地）；`draft delete --local` 仅本地清理，不联网、不取密码、不改 SyncKey。
+- `draft send --dry-run`：不联网、不取密码、不构造 Transport、不读 pfx/证书、不读 SyncKey、不 Fetch
+  服务器正文/附件；仍需已配置账号和本地草稿行（输出基于本地缓存字段）。`draft new/import/edit` 与
+  正式 `draft send`（以及非 `--local` 的 `draft delete`）与控制面一样需先有草稿箱本地 SyncKey（缺失时
+  先做 Sync bootstrap（`SyncKey=0`）取新 key；失败不改本地）；`draft delete --local` 仅本地清理，不联网、不取密码、不改 SyncKey。
 
 ## 常用配方
 
@@ -289,8 +291,8 @@ eas-cli draft delete 1
 ```
 
 - 草稿箱按类型 type=3 解析（不写死 server_id）；`TARGET` 默认草稿箱内顺序序号（1=最新），`--id`
-  走本地 id / ServerId 唯一前缀。草稿修改/发送/删除会联网并需要本地 SyncKey（缺失时先做 Sync
-  bootstrap（`SyncKey=0`）取新 key，失败不改本地）；Drafts 同步固定 `FilterType=0`（`sync -f 草稿箱`/`sync --all` 都看得到
+  走本地 id / ServerId 唯一前缀。除 `draft send --dry-run` 外，草稿修改/正式发送/删除会联网并需要本地
+  SyncKey（缺失时先做 Sync bootstrap（`SyncKey=0`）取新 key，失败不改本地）；Drafts 同步固定 `FilterType=0`（`sync -f 草稿箱`/`sync --all` 都看得到
   旧草稿）。
 - 外部 S/MIME 草稿（signed/encrypted 或含 `smime.p7m`/`smime.p7s` 特征）与导入的原始 EML 草稿
   （本地 `body_state=import-incomplete`）`draft edit`/`draft send` 直接拒绝（`draft delete` 可删，
@@ -342,8 +344,10 @@ eas-cli send --eml /tmp/mail.eml                       # 原样 raw SendMail，�
   成功后读回）；草稿箱 SyncKey/bootstrap 规则同 `draft new`。成功输出 `operation="draft_import"`、
   `id`（可为 null）、`server_id`、`bytes`、`from_corrected`、`from_original`、`from_final`、`note`、
   可选 `warning`；不输出正文与 Bcc 地址。本地行带持久 sentinel `body_state=import-incomplete`
-  （`sync`/读信/回复回填不会清除）：`draft edit`/`draft send` 始终拒绝（会重建 MIME、非字节保真），
-  请用 `send --eml`/`export`/其它客户端；`draft delete`/`read`/`show`/`export` 可用。没有 dry-run。
+  （对已有本地行，`sync`/读信/回复回填不会清除）：检测到该 sentinel 时 `draft edit`/`draft send`
+  拒绝（会重建 MIME、非字节保真），请用 `send --eml`/`export`/其它客户端；`draft delete`/`read`/`show`/
+  `export` 可用；本地投影缺失（换机/新 DB、`draft delete --local` 后）按普通外部草稿处理，不在保护范围。
+  没有 dry-run。
 - `send --eml <FILE> [--fix-from] [--dry-run] [--no-save-sent]`：`--eml` 与 `--to/--cc/--bcc/
   --subject/--reply-to/--all/--no-quote/--body/--body-file/--html/--attach/--sign/--encrypt/--pfx/
   --pfx-pass-stdin` 冲突（clap 退出 2）；`--fix-from` 仅配 `--eml` 可用（否则 clap 退出 2）。收件人
@@ -514,8 +518,9 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
 - **EML 导入（P13）**：`draft import` / `send --eml` 都强制顶层 From 与当前账号一致（不符/缺失/
   多个/非法 `invalid input` 退出 1；`--fix-from` 才仅重写顶层 From，其余字节不变）；文件须普通
   文件、非空、≤64 MiB、UTF-8/ASCII、CRLF-only、含 `\r\n\r\n`、头块 ≤256 KiB，不支持 `-` stdin。
-  导入草稿带持久 `body_state=import-incomplete`，`draft edit`/`draft send` 始终拒绝；检查原始
-  存储用 `export`，发原文件用 `send --eml`。raw SendMail 的服务器行为（Message-ID 改写、缺失
+  导入草稿带持久 `body_state=import-incomplete`，检测到该 sentinel 时 `draft edit`/`draft send`
+  拒绝（本地投影缺失时按普通外部草稿处理）；检查原始存储用 `export`，发原文件用 `send --eml`。
+  raw SendMail 的服务器行为（Message-ID 改写、缺失
   Date 补全、重复 Message-ID 可能静默不送达、投递剥 Bcc、DKIM 不保证、大邮件耗时、HTTP 200 不
   保证送达）仅 warning 提示；Bcc 独立性未验证，非 UTF-8/8bit 历史 MIME 拒绝；不规范签名 MIME
   经服务器可能被规范化而破坏验签。

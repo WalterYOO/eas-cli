@@ -79,10 +79,13 @@
     `draft ...`/`smime show`/`send --reply-to`/`draft new --reply-to` 等等找不到本地账号
     数据时都会在进入网络阶段前因 `configuration error` 退出 1；本地数据缺失只是提前失败，不改变
     命令本身是否联网（`download`/`mark`/`move`/`delete` 等仍是联网命令）。
-  - 本地邮件命令中真正完全不联网的只有 `list`/`search`/`show`/`attachments`（`read` 可在满足
-    条件时纯本地；`draft delete --local`、`send --eml --dry-run`、`draft send --dry-run` 也为离线
-    路径）；空 `HOME` 下这几个本地命令会先创建 SQLite 数据库（打开 DB 也可能初始化/迁移
-    schema），再因无当前账号数据退出 1。`whoami`/`version` 不联网且不依赖 DB。
+  - 本地邮件命令中完全不联网的包括 `list`/`search`/`show`/`attachments`，以及 `send --dry-run`、
+    `send --eml --dry-run`、`reply --dry-run`、`send --reply-to ... --dry-run`、`draft send --dry-run`、
+    `draft delete --local` 等离线路径（`read` 可在满足条件时纯本地）；`whoami`/`version` 不联网且不依赖 DB。
+    需要本地 DB 的离线路径（`list`/`search`/`show`/`attachments`、`reply`/`send --reply-to`/`draft send`
+    的 dry-run、`draft delete --local`）会打开 DB，可能创建父目录/数据库并初始化或迁移 schema：配置有效
+    但无本地数据时会先建 DB 再因无当前账号数据退出 1；无配置时在配置加载阶段退出 1，不建 DB。
+    `send --dry-run`、`send --eml --dry-run` 不打开 DB；`draft import` 的文件/From 校验失败也在打开 DB 之前。
 - `configuration error: no local SyncKey for folder "<name>" (server_id <id>); run \`eas-cli sync\` first`
   - `mark`/`delete` 需要源文件夹的本地 SyncKey；先对该文件夹 `sync`。
 - `configuration error: folder not found: <query>; available folders: ... (run \`eas-cli sync\` to
@@ -238,9 +241,10 @@
   - Add 非幂等、不重试；网络/协议错误附带
     `draft import is not retried automatically; the server result may be unknown, check the Drafts folder before retrying`
     （退出 4/5）。SyncKey 失效等规则同 `draft new`（先 `sync -f 草稿箱`）。
-  - 导入草稿本地 `body_state=import-incomplete`：`draft edit`/`draft send` 返回
+  - 导入草稿本地 `body_state=import-incomplete`：`draft edit`/`draft send` 检测到该 sentinel 时返回
     `configuration error: draft <id> was imported from raw EML and cannot be used with \`draft edit\` or \`draft send\` ...`
-    （退出 1）；`draft delete`/`read`/`show`/`export` 可用；`sync` 不会解除保护。
+    （退出 1）；`draft delete`/`read`/`show`/`export` 可用；已有本地行的 `sync` 不会解除保护；本地投影
+    缺失（换机/新 DB 或 `draft delete --local` 后重新同步）按普通外部草稿处理，不在保护范围。
   - Add 成功但本地插入/读回失败：退出码 0，`id=null`（human `(not saved locally)`）+ `server_id` +
     warning；不要重跑 `draft import`，用 `sync -f 草稿箱` 核对。
 - `send --eml`：
@@ -352,8 +356,8 @@
   - 本地库来自更新版本，不要删除；升级 eas-cli。
 - 当前 schema v4，旧库打开时自动迁移且旧数据保留：v1→v2 新增 `body_html`/`html_state`；v2→v3
   新增 `body_is_html`；v3→v4 新增 4 个可空线程头缓存列（`internet_message_id`/`in_reply_to`/
-  `references_header`/`reply_to_addr`）。空 `HOME` 下打开本地命令会先创建/初始化 SQLite 后再因
-  无账号数据失败（见上）。
+  `references_header`/`reply_to_addr`）。配置有效但无本地数据时，需要本地 DB 的命令会先创建/初始化
+  SQLite 后再因无账号数据失败（无配置时在配置加载阶段失败，不建 DB；见上）。
 - 默认路径：配置见“配置与账号”；数据目录 macOS 为 `~/Library/Application Support/eas-cli`
   （其他 Unix，含 Linux 等仅有限支持平台，为 `dirs::data_dir()/eas-cli`；Linux 下 `dirs` 可能读取
   继承的 `XDG_DATA_HOME`，未设置时随 `HOME` 到 `~/.local/share`），Windows 为 `%LOCALAPPDATA%\eas-cli`
@@ -374,8 +378,9 @@
 - **EML 导入（P13）**：`draft import` / `send --eml` 都强制顶层 From 与当前账号一致（不符/缺失/
   多个/非法 `invalid input` 退出 1；只有 `--fix-from` 才仅重写顶层 From，其余字节不变）；文件须
   普通文件、非空、≤64 MiB、UTF-8/ASCII、CRLF-only、含 `\r\n\r\n`、头块 ≤256 KiB，不支持 `-` stdin。
-  导入草稿带持久 `body_state=import-incomplete`，`draft edit`/`draft send` 始终拒绝（`sync` 不会
-  解除保护）；检查原始存储用 `export`，发原文件用 `send --eml`。raw SendMail 的服务器行为
+  导入草稿带持久 `body_state=import-incomplete`，检测到该 sentinel 时 `draft edit`/`draft send` 拒绝
+  （已有本地行的 `sync` 不会解除保护；换机/新 DB 或 `draft delete --local` 后投影缺失时按普通外部草稿
+  处理，不在保护范围）；检查原始存储用 `export`，发原文件用 `send --eml`。raw SendMail 的服务器行为
   （Message-ID 改写、缺失 Date 补全、重复 Message-ID 可能静默不送达、投递剥 Bcc、原 DKIM 不保证、
   大邮件耗时、HTTP 200 不保证送达）仅以 warning 提示；Bcc 独立性未验证，非 UTF-8/8bit 历史 MIME
   拒绝；不规范（子部件无 MIME 头）的签名 MIME 经服务器可能被规范化而破坏验签。
