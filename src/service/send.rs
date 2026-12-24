@@ -117,6 +117,22 @@ pub fn dry_run(params: &SendParams) -> Result<PreparedMail> {
     build_outgoing(params)
 }
 
+/// 发送原始 EML（`send --eml`）：原样经 [`RawMailTransport`] 单次发出，不重试。
+///
+/// 网络错误/超时映射为 [`Error::Network`]（退出码 4），并提示未自动重试、服务器可能已受理。
+pub fn send_raw_eml(
+    transport: &dyn RawMailTransport,
+    mime: &[u8],
+    save_in_sent_items: bool,
+) -> Result<()> {
+    crate::eas::send::send_raw_mail(transport, mime, save_in_sent_items).map_err(|err| match err {
+        Error::Network(message) => Error::Network(format!(
+            "{message}; SendMail was not retried automatically and the server may already have accepted the message"
+        )),
+        other => other,
+    })
+}
+
 /// 构造并发送邮件；附件读取或 MIME 校验失败时不会调用 transport。
 pub fn send_message(
     transport: &dyn RawMailTransport,
@@ -373,6 +389,16 @@ fn long_echo_prefix(needle: &str) -> String {
 /// - 其余情况按最长优先替换长敏感串；Bcc 地址继续做边界脱敏。
 ///   （错误枚举分类与调用方拼装的本地上下文/恢复指引由上层保留。）
 pub(crate) fn redact_sensitive_text(reason: &str, mail: &OutgoingMail) -> String {
+    redact_sensitive_text_with_bodies(reason, mail, &[])
+}
+
+/// 与 [`redact_sensitive_text`] 相同，但额外把 `additional_bodies` 作为正文敏感源
+/// （用于 `draft import` 的原始/可读正文候选、HTML 分支等）。
+pub(crate) fn redact_sensitive_text_with_bodies(
+    reason: &str,
+    mail: &OutgoingMail,
+    additional_bodies: &[String],
+) -> String {
     let mut needles: Vec<(String, bool, bool)> = Vec::new();
     let mut add_source = |source: &str, prefix_check: bool| {
         if source.is_empty() {
@@ -384,12 +410,18 @@ pub(crate) fn redact_sensitive_text(reason: &str, mail: &OutgoingMail) -> String
             needles.push((variant, short, prefix_check));
         }
     };
-    add_source(&mail.body, true);
-    add_source(mail.body.trim(), true);
-    for line in mail.body.lines() {
-        if !line.trim().is_empty() {
-            add_source(line, true);
+    let mut add_body = |body: &str| {
+        add_source(body, true);
+        add_source(body.trim(), true);
+        for line in body.lines() {
+            if !line.trim().is_empty() {
+                add_source(line, true);
+            }
         }
+    };
+    add_body(&mail.body);
+    for body in additional_bodies {
+        add_body(body);
     }
     for raw in &mail.bcc {
         let trimmed = raw.trim();
@@ -445,17 +477,17 @@ pub(crate) fn redact_sensitive_text(reason: &str, mail: &OutgoingMail) -> String
     redacted
 }
 
-pub(crate) fn redact_sensitive_mail_error(err: Error, mail: &OutgoingMail) -> Error {
+fn redact_error_with(err: Error, redact_text: &dyn Fn(&str) -> String) -> Error {
     match err {
-        Error::Config(message) => Error::Config(redact_sensitive_text(&message, mail)),
-        Error::InvalidInput(message) => Error::InvalidInput(redact_sensitive_text(&message, mail)),
-        Error::Auth(message) => Error::Auth(redact_sensitive_text(&message, mail)),
-        Error::Network(message) => Error::Network(redact_sensitive_text(&message, mail)),
-        Error::Protocol(message) => Error::Protocol(redact_sensitive_text(&message, mail)),
-        Error::Db(message) => Error::Db(redact_sensitive_text(&message, mail)),
+        Error::Config(message) => Error::Config(redact_text(&message)),
+        Error::InvalidInput(message) => Error::InvalidInput(redact_text(&message)),
+        Error::Auth(message) => Error::Auth(redact_text(&message)),
+        Error::Network(message) => Error::Network(redact_text(&message)),
+        Error::Protocol(message) => Error::Protocol(redact_text(&message)),
+        Error::Db(message) => Error::Db(redact_text(&message)),
         Error::Wbxml(err) => {
             let original = err.to_string();
-            let redacted = redact_sensitive_text(&original, mail);
+            let redacted = redact_text(&original);
             if redacted == original {
                 Error::Wbxml(err)
             } else {
@@ -464,7 +496,7 @@ pub(crate) fn redact_sensitive_mail_error(err: Error, mail: &OutgoingMail) -> Er
         }
         Error::Io(err) => {
             let original = err.to_string();
-            let redacted = redact_sensitive_text(&original, mail);
+            let redacted = redact_text(&original);
             if redacted == original {
                 Error::Io(err)
             } else {
@@ -472,6 +504,20 @@ pub(crate) fn redact_sensitive_mail_error(err: Error, mail: &OutgoingMail) -> Er
             }
         }
     }
+}
+
+pub(crate) fn redact_sensitive_mail_error(err: Error, mail: &OutgoingMail) -> Error {
+    redact_error_with(err, &|text| redact_sensitive_text(text, mail))
+}
+
+pub(crate) fn redact_sensitive_mail_error_with_bodies(
+    err: Error,
+    mail: &OutgoingMail,
+    additional_bodies: &[String],
+) -> Error {
+    redact_error_with(err, &|text| {
+        redact_sensitive_text_with_bodies(text, mail, additional_bodies)
+    })
 }
 
 fn missing_cert_error_mail(outcome: &CertLookupOutcome, mail: &OutgoingMail) -> Error {

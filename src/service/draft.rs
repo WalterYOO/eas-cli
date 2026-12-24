@@ -20,6 +20,7 @@ use crate::eas::item_ops;
 use crate::eas::models::PresentFields;
 use crate::eas::sync::{self as eas_sync, SyncRequestParams};
 use crate::eas::transport::{CommandTransport, RawMailTransport};
+use crate::eml_import;
 use crate::error::{Error, Result};
 use crate::html_text::html_to_text;
 use crate::mime::{self, MimeAttachment, OutgoingMail};
@@ -30,7 +31,8 @@ use crate::service::sync::{self as sync_service, SyncOptions};
 use crate::smime::{CommandRunner, SignMode};
 use crate::store::{
     self, is_non_whitespace_html, HtmlUpdateOutcome, MessageIdentity, NewMessage, Store,
-    StoredAttachment, StoredFolder, StoredMessage, BODY_STATE_FULL, BODY_STATE_MISSING,
+    StoredAttachment, StoredFolder, StoredMessage, BODY_STATE_FULL, BODY_STATE_IMPORT_INCOMPLETE,
+    BODY_STATE_MISSING,
 };
 
 /// 草稿箱 Folder Type。
@@ -108,6 +110,21 @@ pub struct PreparedDraftNew {
     in_reply_to: Option<String>,
     references: Vec<String>,
     mime: Vec<u8>,
+    /// `draft import` 的本地行投影（普通 `draft new` 为 `None`）。
+    import_projection: Option<ImportLocalProjection>,
+    /// 仅用于错误脱敏的顶层 Bcc 原始值/显示名/地址/非法项（`draft import`；普通 `draft new` 为空）。
+    redaction_bcc: Vec<String>,
+}
+
+/// 从原始 MIME 提取的导入本地投影（不完整，用于 `draft show`/警告/拒绝重建）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportLocalProjection {
+    body_text: Option<String>,
+    body_is_html: bool,
+    has_attachments: bool,
+    smime: Option<String>,
+    /// 最终 MIME 的全部正文候选（原始 plain/HTML 与可读文本），仅用于错误脱敏。
+    redaction_bodies: Vec<String>,
 }
 
 /// 已校验/读取本地替换附件后的编辑计划（尚不触碰网络与凭据）。
@@ -168,6 +185,28 @@ pub struct DraftNewOutcome {
     pub body_is_html: bool,
     pub attachments: Vec<DraftAttachmentInfo>,
     pub sync_key: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// 已校验/读取原始 EML 后的导入计划（尚不触碰网络与凭据）。
+#[derive(Debug)]
+pub struct PreparedDraftImport {
+    new: PreparedDraftNew,
+    bytes: usize,
+    from_corrected: bool,
+    from_original: Option<String>,
+    from_final: String,
+}
+
+/// 原始 EML 导入草稿结果（部分失败时仍为 `Ok`，沿用 `draft new` 的 warning 语义）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftImportOutcome {
+    pub message_id: Option<i64>,
+    pub server_id: String,
+    pub bytes: usize,
+    pub from_corrected: bool,
+    pub from_original: Option<String>,
+    pub from_final: String,
     pub warning: Option<String>,
 }
 
@@ -551,6 +590,30 @@ fn fallback_new_message(draft: &FallbackDraft<'_>) -> NewMessage {
     }
 }
 
+fn import_projection_message(
+    prepared: &PreparedDraftNew,
+    server_id: &str,
+    projection: &ImportLocalProjection,
+) -> NewMessage {
+    NewMessage {
+        server_id: server_id.to_string(),
+        subject: Some(prepared.subject.clone()),
+        from_addr: Some(prepared.from.clone()),
+        to_addrs: prepared.to.clone(),
+        cc_addrs: prepared.cc.clone(),
+        received_at: Some(store::now_utc_iso()),
+        read: true,
+        importance: 1,
+        message_class: Some("IPM.Note".to_string()),
+        body_text: projection.body_text.clone(),
+        body_state: BODY_STATE_IMPORT_INCOMPLETE.to_string(),
+        has_attachments: projection.has_attachments,
+        smime: projection.smime.clone(),
+        attachments: Vec::new(),
+        present: PresentFields::all(),
+    }
+}
+
 fn stored_or_request_attachment_infos(
     stored: Option<&StoredMessage>,
     fallback: &[MimeAttachment],
@@ -579,8 +642,24 @@ fn combine_warnings(first: Option<String>, second: Option<String>) -> Option<Str
 
 fn pending_attachment_warning(message: &StoredMessage) -> Option<String> {
     (message.has_attachments && message.attachments.is_empty()).then(|| {
-        "draft attachment metadata is not available locally yet; run `eas-cli sync -f 草稿箱` before `draft send` or `draft edit`".to_string()
+        if message.body_state == BODY_STATE_IMPORT_INCOMPLETE {
+            "draft attachment metadata is not available locally yet; run `eas-cli sync -f 草稿箱` to refresh attachment metadata for read/show/export; imported raw drafts remain protected from `draft edit`/`draft send` (use `send --eml` or `export`)".to_string()
+        } else {
+            "draft attachment metadata is not available locally yet; run `eas-cli sync -f 草稿箱` before `draft send` or `draft edit`".to_string()
+        }
     })
+}
+
+fn ensure_import_projection_ready(message: &StoredMessage, _operation: &str) -> Result<()> {
+    if message.body_state == BODY_STATE_IMPORT_INCOMPLETE {
+        return Err(Error::Config(format!(
+            "draft {} was imported from raw EML and cannot be used with `draft edit` or `draft send` \
+             (they rebuild the MIME and are not byte-preserving); use `eas-cli send --eml <FILE>`, \
+             `eas-cli export`, or another mail client instead; `sync` will not clear this protection",
+            message.id
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_attachment_metadata_ready(message: &StoredMessage, operation: &str) -> Result<()> {
@@ -652,8 +731,8 @@ fn attachment_infos_from_mime(attachments: &[MimeAttachment]) -> Vec<DraftAttach
         .collect()
 }
 
-fn redact_draft_error(err: Error, mail: &OutgoingMail) -> Error {
-    send_service::redact_sensitive_mail_error(err, mail)
+fn redact_draft_error(err: Error, mail: &OutgoingMail, additional_bodies: &[String]) -> Error {
+    send_service::redact_sensitive_mail_error_with_bodies(err, mail, additional_bodies)
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +984,8 @@ pub fn prepare_new(
         in_reply_to: params.in_reply_to.clone(),
         references: params.references.clone(),
         mime,
+        import_projection: None,
+        redaction_bcc: Vec::new(),
     })
 }
 
@@ -915,19 +996,43 @@ pub fn execute_new(
     prepared: &PreparedDraftNew,
     options: &SyncOptions,
 ) -> Result<DraftNewOutcome> {
+    execute_new_inner(store, transport, prepared, options, true)
+}
+
+fn execute_new_inner(
+    store: &Store,
+    transport: &dyn CommandTransport,
+    prepared: &PreparedDraftNew,
+    options: &SyncOptions,
+    restore_known_body_type: bool,
+) -> Result<DraftNewOutcome> {
+    let import_projection = prepared.import_projection.as_ref();
     let redaction_mail = OutgoingMail {
         from: prepared.from.clone(),
         to: prepared.to.clone(),
         cc: prepared.cc.clone(),
-        bcc: Vec::new(),
+        bcc: prepared.redaction_bcc.clone(),
         subject: prepared.subject.clone(),
-        body: prepared.body.clone(),
+        body: import_projection
+            .and_then(|projection| projection.body_text.clone())
+            .unwrap_or_else(|| prepared.body.clone()),
         html: prepared.html,
         attachments: Vec::new(),
         in_reply_to: prepared.in_reply_to.clone(),
         references: prepared.references.clone(),
     };
-    let redact = |err: Error| redact_draft_error(err, &redaction_mail);
+    let redaction_bodies = import_projection
+        .map(|projection| projection.redaction_bodies.as_slice())
+        .unwrap_or(&[]);
+    let redact = |err: Error| redact_draft_error(err, &redaction_mail, redaction_bodies);
+    let operation = if import_projection.is_some() {
+        "draft import"
+    } else {
+        "draft new"
+    };
+    let projection_html = import_projection
+        .map(|projection| projection.body_is_html)
+        .unwrap_or(prepared.html);
     let add = post_draft_add(
         store,
         transport,
@@ -942,7 +1047,7 @@ pub fn execute_new(
         folder: prepared.folder.name.clone(),
         folder_server_id: prepared.folder.server_id.clone(),
         subject: prepared.subject.clone(),
-        body_is_html: prepared.html,
+        body_is_html: projection_html,
         attachments: attachment_infos_from_mime(&prepared.attachments),
         sync_key: Some(add.sync_key.clone()),
         warning: Some(warning),
@@ -952,7 +1057,7 @@ pub fn execute_new(
         Ok(Some(_)) => {
             return Ok(partial_new(format!(
                 "draft {} was created on server, but the returned ServerId already exists locally; \
-                 refusing to overwrite the local draft. Do not retry `draft new` (it would create another draft). \
+                 refusing to overwrite the local draft. Do not retry `{operation}` (it would create another draft). \
                  Run `eas-cli sync -f 草稿箱` first to reconcile local state; if a local row is stale, purge it with \
                  `eas-cli draft delete {} --id --local` after confirming the remote draft.",
                 add.server_id, add.server_id
@@ -961,7 +1066,7 @@ pub fn execute_new(
         Err(err) => {
             return Ok(partial_new(format!(
                 "draft {} was created on server, but checking local rows failed: {err}; the local row was not written. \
-                 Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to import the draft \
+                 Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to import the draft \
                  and its attachment metadata; if a stale local row needs cleanup, use `--local` recovery \
                  (`eas-cli draft delete {} --id --local`).",
                 add.server_id, add.server_id
@@ -969,24 +1074,32 @@ pub fn execute_new(
         }
         Ok(None) => {}
     }
-    let new_message = fallback_new_message(&FallbackDraft {
-        server_id: &add.server_id,
-        from: &prepared.from,
-        to: &prepared.to,
-        cc: &prepared.cc,
-        subject: &prepared.subject,
-        body: &prepared.body,
-        html: prepared.html,
-        has_attachments: !prepared.attachments.is_empty(),
-    });
-    let body_html = prepared.html.then_some(prepared.body.as_str());
+    let new_message = if let Some(projection) = import_projection {
+        import_projection_message(prepared, &add.server_id, projection)
+    } else {
+        fallback_new_message(&FallbackDraft {
+            server_id: &add.server_id,
+            from: &prepared.from,
+            to: &prepared.to,
+            cc: &prepared.cc,
+            subject: &prepared.subject,
+            body: &prepared.body,
+            html: prepared.html,
+            has_attachments: !prepared.attachments.is_empty(),
+        })
+    };
+    let body_html = if import_projection.is_some() {
+        None
+    } else {
+        prepared.html.then_some(prepared.body.as_str())
+    };
     let references_header =
         (!prepared.references.is_empty()).then(|| prepared.references.join(" "));
     let fallback_id = match store.apply_draft_insert_with_headers(
         prepared.folder.id,
         &add.sync_key,
         &new_message,
-        prepared.html,
+        projection_html,
         body_html,
         prepared.in_reply_to.as_deref(),
         references_header.as_deref(),
@@ -1000,12 +1113,12 @@ pub fn execute_new(
                 folder: prepared.folder.name.clone(),
                 folder_server_id: prepared.folder.server_id.clone(),
                 subject: prepared.subject.clone(),
-                body_is_html: prepared.html,
+                body_is_html: projection_html,
                 attachments: attachment_infos_from_mime(&prepared.attachments),
                 sync_key: Some(add.sync_key.clone()),
                 warning: Some(format!(
                     "draft {} was created on server, but saving it locally failed: {err}; the local row was not written. \
-                     Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to import the draft and its attachment metadata, then verify attachments before sending.",
+                     Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to import the draft and its attachment metadata, then verify attachments before sending.",
                     add.server_id
                 )),
             });
@@ -1024,18 +1137,22 @@ pub fn execute_new(
         });
     // 读回增量 Sync 会以 Add 事件返回新草稿并携带 body，触发 B1 清空
     // body_is_html/HTML 缓存；在读取最终本地行前恢复本次请求已知的原生类型。
-    let body_type_warning = match restore_draft_body_is_html(
-        store,
-        prepared.folder.id,
-        prepared.folder.account_id,
-        &add.server_id,
-        prepared.html,
-    ) {
-        Ok(()) => None,
-        Err(detail) => Some(format!(
-            "draft {} was created on server (local insert id {}) but restoring its native body type (body_is_html={}) locally failed: {detail}; the local row may have a stale type marker. Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`).",
-            add.server_id, fallback_id, prepared.html, add.server_id
-        )),
+    let body_type_warning = if restore_known_body_type {
+        match restore_draft_body_is_html(
+            store,
+            prepared.folder.id,
+            prepared.folder.account_id,
+            &add.server_id,
+            prepared.html,
+        ) {
+            Ok(()) => None,
+            Err(detail) => Some(format!(
+                "draft {} was created on server (local insert id {}) but restoring its native body type (body_is_html={}) locally failed: {detail}; the local row may have a stale type marker. Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`).",
+                add.server_id, fallback_id, prepared.html, add.server_id
+            )),
+        }
+    } else {
+        None
     };
     let (stored, stored_read_warning) =
         match store.get_message_by_server_id(prepared.folder.id, &add.server_id) {
@@ -1044,7 +1161,7 @@ pub fn execute_new(
                 None,
                 Some(format!(
                     "draft {} was created on server and saved locally as id {}, but reading the new local row failed: {err}. \
-                     Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; \
+                     Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; \
                      if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`) after confirming the remote draft.",
                     add.server_id, fallback_id, add.server_id
                 )),
@@ -1070,7 +1187,7 @@ pub fn execute_new(
         None => (
             Some(fallback_id),
             prepared.subject.clone(),
-            prepared.html,
+            projection_html,
             stored_or_request_attachment_infos(None, &prepared.attachments),
         ),
     };
@@ -1080,7 +1197,7 @@ pub fn execute_new(
             Some(add.sync_key.clone()).filter(|key| !key.is_empty()),
             Some(format!(
                 "draft {} was created on server, but reading the local sync key failed: {err}; using the Add response SyncKey. \
-                 Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; \
+                 Do not retry `{operation}` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; \
                  if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`).",
                 add.server_id, add.server_id
             )),
@@ -1098,6 +1215,92 @@ pub fn execute_new(
         sync_key,
         warning,
     })
+}
+
+// ---------------------------------------------------------------------------
+// draft import（P13b：原始 EML → Sync Add Body.Type=4；字节保真）
+// ---------------------------------------------------------------------------
+
+/// 校验并构造导入草稿计划（只读本地 DB；不联网、不需要凭据）。
+///
+/// 最终 MIME 原样进入 `AirSyncBase:Body{Type=4, Data}`；本地行元数据（subject/from/to/cc）
+/// 从顶层头提取，供部分失败回退与后续展示参考。
+pub fn prepare_import(
+    store: &Store,
+    account_id: i64,
+    account_email: &str,
+    prepared: eml_import::PreparedRawEml,
+) -> Result<PreparedDraftImport> {
+    let folder = resolve_drafts_folder(store, account_id)?;
+    let subject = eml_import::top_level_subject(&prepared.mime)?;
+    let (to, cc) = eml_import::top_level_to_cc_addresses(&prepared.mime)?;
+    let redaction_bcc = eml_import::top_level_bcc_redaction_terms(&prepared.mime)?;
+    let metadata = eml_import::inspect_raw_mime(&prepared.mime)?;
+    let projection = ImportLocalProjection {
+        body_text: metadata.body_text,
+        body_is_html: metadata.body_is_html,
+        has_attachments: !metadata.attachments.is_empty() || metadata.attachments_unknown,
+        smime: metadata.smime,
+        redaction_bodies: metadata.body_candidates,
+    };
+    let bytes = prepared.mime.len();
+    let from_corrected = prepared.from_corrected;
+    let from_original = prepared.from_original.clone();
+    let from_final = prepared.from_final.clone();
+    let new = PreparedDraftNew {
+        folder,
+        from: account_email.to_string(),
+        to,
+        cc,
+        subject,
+        body: String::new(),
+        html: false,
+        attachments: Vec::new(),
+        in_reply_to: None,
+        references: Vec::new(),
+        mime: prepared.mime,
+        import_projection: Some(projection),
+        redaction_bcc,
+    };
+    Ok(PreparedDraftImport {
+        new,
+        bytes,
+        from_corrected,
+        from_original,
+        from_final,
+    })
+}
+
+/// 执行导入草稿的 Sync Add、本地行插入与增量读回。
+///
+/// Sync Add 非幂等：请求错误/超时不自动重试；网络/协议错误附带「结果可能未知，检查草稿箱」提示。
+/// 远端 Add 成功后的本地失败沿用 `draft new` 的 warning 语义（不返回 Err）。
+pub fn execute_import(
+    store: &Store,
+    transport: &dyn CommandTransport,
+    prepared: &PreparedDraftImport,
+    options: &SyncOptions,
+) -> Result<DraftImportOutcome> {
+    let outcome = execute_new_inner(store, transport, &prepared.new, options, false)
+        .map_err(add_unknown_result_hint)?;
+    Ok(DraftImportOutcome {
+        message_id: outcome.message_id,
+        server_id: outcome.server_id,
+        bytes: prepared.bytes,
+        from_corrected: prepared.from_corrected,
+        from_original: prepared.from_original.clone(),
+        from_final: prepared.from_final.clone(),
+        warning: outcome.warning,
+    })
+}
+
+fn add_unknown_result_hint(err: Error) -> Error {
+    const HINT: &str = "draft import is not retried automatically; the server result may be unknown, check the Drafts folder before retrying";
+    match err {
+        Error::Network(message) => Error::Network(format!("{message}; {HINT}")),
+        Error::Protocol(message) => Error::Protocol(format!("{message}; {HINT}")),
+        other => other,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,6 +1326,7 @@ pub fn prepare_edit(
     let resolved = resolve_draft_target(store, account_id, &folder, target, by_id)?;
     let identity = resolved.identity();
     let message = resolved.message;
+    ensure_import_projection_ready(&message, "edit")?;
     reject_smime_draft(&message, "edit")?;
     if matches!(params.attachments, DraftAttachmentEdit::Keep) {
         ensure_attachment_metadata_ready(&message, "edit")?;
@@ -1254,6 +1458,7 @@ pub fn execute_edit(
                 prepared.identity.message_id
             ))
         })?;
+    ensure_import_projection_ready(&refreshed, "edit")?;
     reject_smime_draft(&refreshed, "edit")?;
 
     // 仅在未提供新正文（或需要沿旧正文保留）时 Fetch 旧正文；显式替换正文时
@@ -1575,6 +1780,7 @@ pub fn prepare_send(
     let resolved = resolve_draft_target(store, account_id, &folder, target, by_id)?;
     let identity = resolved.identity();
     let message = resolved.message;
+    ensure_import_projection_ready(&message, "send")?;
     reject_smime_draft(&message, "send")?;
     ensure_attachment_metadata_ready(&message, "send")?;
     if message.to_addrs.is_empty() && message.cc_addrs.is_empty() && bcc.is_empty() {
@@ -1632,6 +1838,7 @@ pub fn execute_send(
                 plan.identity.message_id
             ))
         })?;
+    ensure_import_projection_ready(&message, "send")?;
     reject_smime_draft(&message, "send")?;
     ensure_attachment_metadata_ready(&message, "send")?;
     let content = load_draft_content(store, command_transport, plan.account_id, &message)?;
@@ -2572,6 +2779,74 @@ mod tests {
         store.get_message(id).unwrap().unwrap()
     }
 
+    fn assert_import_guard_blocks_edit_and_send(store: &Store, account_id: i64, id: i64) {
+        let edit_err = prepare_edit(
+            store,
+            account_id,
+            "alice@example.com",
+            &id.to_string(),
+            true,
+            &plain_draft_params(Some("edited"), None),
+        )
+        .expect_err("imported draft must reject edit");
+        let edit_text = edit_err.to_string();
+        assert!(edit_text.contains("draft edit"), "{edit_text}");
+        assert!(edit_text.contains("draft send"), "{edit_text}");
+        assert!(edit_text.contains("send --eml"), "{edit_text}");
+        assert!(edit_text.contains("export"), "{edit_text}");
+        assert!(
+            edit_text.contains("`sync` will not clear this protection"),
+            "{edit_text}"
+        );
+        assert!(!edit_text.contains("sync -f 草稿箱"), "{edit_text}");
+
+        let send_err = prepare_send(
+            store,
+            account_id,
+            "alice@example.com",
+            &id.to_string(),
+            true,
+            Vec::new(),
+        )
+        .expect_err("imported draft must reject send");
+        let send_text = send_err.to_string();
+        assert!(send_text.contains("draft edit"), "{send_text}");
+        assert!(send_text.contains("draft send"), "{send_text}");
+        assert!(send_text.contains("send --eml"), "{send_text}");
+        assert!(send_text.contains("export"), "{send_text}");
+        assert!(
+            send_text.contains("`sync` will not clear this protection"),
+            "{send_text}"
+        );
+        assert!(!send_text.contains("sync -f 草稿箱"), "{send_text}");
+    }
+
+    fn reply_context_for(
+        store: &Store,
+        account_id: i64,
+        message: &StoredMessage,
+    ) -> crate::service::reply::ReplyContext {
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        crate::service::reply::ReplyContext {
+            reply_to_id: message.id,
+            original_server_id: message.server_id.clone(),
+            original_message_id: message.internet_message_id.clone(),
+            in_reply_to: message.internet_message_id.clone(),
+            references: message.references_tokens(),
+            threading_unavailable: false,
+            warnings: Vec::new(),
+            resolved_from: Some("alice@example.com".to_string()),
+            reply_to_addr: message.reply_to_addr.clone(),
+            original_received_at: message.received_at.clone(),
+            original_subject: message.subject.clone(),
+            original_to: message.to_addrs.clone(),
+            original_cc: message.cc_addrs.clone(),
+            identity: MessageIdentity::new(account_id, message),
+            folder_server_id: folder.server_id,
+            original: message.clone(),
+        }
+    }
+
     fn plain_draft_params(subject: Option<&str>, body: Option<&str>) -> DraftEditParams {
         DraftEditParams {
             to: None,
@@ -2801,6 +3076,1251 @@ mod tests {
             store.get_sync_key(folder.id).unwrap().as_deref(),
             Some("10")
         );
+    }
+
+    #[test]
+    fn import_add_request_carries_final_mime_bytes_and_reports_from_fields() {
+        let (_db, store, account_id, folder) = setup_drafts("import_success", Some("10"));
+        let raw = concat!(
+            "From: Bob\r\n",
+            "  <bob@example.com>\r\n",
+            "To: bob@example.com\r\n",
+            "Cc: carol@example.com\r\n",
+            "Bcc: hidden@example.com\r\n",
+            "Subject: imported subject\r\n",
+            "Date: Mon, 24 Dec 2026 00:00:00 +0000\r\n",
+            "Message-ID: <import-1@example.com>\r\n",
+            "\r\n",
+            "import body\r\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let prepared_eml =
+            eml_import::prepare_raw_eml(&raw, "alice@example.com", true).expect("prepare eml");
+        assert!(prepared_eml.from_corrected);
+        let expected_mime = String::from_utf8(prepared_eml.mime.clone()).unwrap();
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:imp", "10", 1),
+            MockReply::Ok(sync_readback_response("201", Vec::new())),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("execute import");
+        assert_eq!(outcome.server_id, "2:imp");
+        assert_eq!(outcome.bytes, expected_mime.len());
+        assert!(outcome.from_corrected);
+        assert_eq!(outcome.from_original.as_deref(), Some("bob@example.com"));
+        assert_eq!(outcome.from_final, "alice@example.com");
+        assert!(outcome.warning.is_none(), "{:?}", outcome.warning);
+        assert!(outcome.message_id.is_some());
+
+        let sync = transport.sync_requests();
+        assert_eq!(sync.len(), 2);
+        assert!(!sync[0].1, "Add must not be retried");
+        let added_mime = request_add_mime(&sync[0].0);
+        assert_eq!(added_mime, expected_mime);
+        assert!(added_mime.contains("From: alice@example.com\r\n"));
+        assert!(added_mime.contains("Bcc: hidden@example.com\r\n"));
+        assert!(added_mime.contains("import body\r\n"));
+        assert!(added_mime.contains("Message-ID: <import-1@example.com>\r\n"));
+
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:imp")
+            .unwrap()
+            .expect("local imported draft row");
+        assert_eq!(stored.subject.as_deref(), Some("imported subject"));
+        assert_eq!(stored.from_addr.as_deref(), Some("alice@example.com"));
+        assert_eq!(stored.to_addrs, vec!["bob@example.com".to_string()]);
+        assert_eq!(stored.cc_addrs, vec!["carol@example.com".to_string()]);
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_ne!(stored.body_state, BODY_STATE_FULL);
+        assert_eq!(stored.body_text.as_deref(), Some("import body\r\n"));
+        assert!(!stored.body_is_html);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
+        assert!(!stored.has_attachments);
+        assert!(stored.attachments.is_empty());
+
+        // 未 sync 刷新的导入投影不允许 edit/send 按不完整内容重建。
+        let edit_params = plain_draft_params(Some("edited"), None);
+        let edit_err = prepare_edit(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            &edit_params,
+        )
+        .expect_err("imported incomplete projection must reject edit");
+        let edit_message = edit_err.to_string();
+        assert!(
+            edit_message.contains("imported from raw EML"),
+            "{edit_message}"
+        );
+        assert!(
+            edit_message.contains("`sync` will not clear this protection"),
+            "{edit_message}"
+        );
+        assert!(edit_message.contains("send --eml"), "{edit_message}");
+        assert!(edit_message.contains("export"), "{edit_message}");
+
+        let send_err = prepare_send(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            Vec::new(),
+        )
+        .expect_err("imported incomplete projection must reject send");
+        let send_message = send_err.to_string();
+        assert!(
+            send_message.contains("imported from raw EML"),
+            "{send_message}"
+        );
+        assert!(
+            send_message.contains("not byte-preserving"),
+            "{send_message}"
+        );
+        assert!(
+            send_message.contains("`sync` will not clear this protection"),
+            "{send_message}"
+        );
+    }
+
+    #[test]
+    fn import_matched_from_sends_original_bytes_and_failure_is_not_retried() {
+        let mime_text =
+            "From: Alice <alice@example.com>\r\nTo: bob@example.com\r\nSubject: s\r\n\r\nbody\r\n";
+        let raw = mime_text.as_bytes().to_vec();
+        let prepared_eml =
+            eml_import::prepare_raw_eml(&raw, "alice@example.com", false).expect("prepare eml");
+        assert!(!prepared_eml.from_corrected);
+        assert_eq!(prepared_eml.mime, raw);
+        assert_eq!(
+            prepared_eml.from_original.as_deref(),
+            Some("alice@example.com")
+        );
+
+        let (_db, store, account_id, folder) = setup_drafts("import_add_fail", Some("10"));
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = MockTransport::new(vec![add_echo("2:ignored", "10", 5)]);
+        let err = execute_import(&store, &transport, &prepared, &default_options())
+            .expect_err("Add failure should error");
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("not retried automatically"), "{message}");
+        assert!(message.contains("Drafts folder"), "{message}");
+        let sync = transport.sync_requests();
+        assert_eq!(sync.len(), 1);
+        assert!(!sync[0].1);
+        assert_eq!(store.message_count(folder.id).unwrap(), 0);
+
+        let (_db2, store2, account_id2, folder2) = setup_drafts("import_add_timeout", Some("10"));
+        let raw2 = mime_text.as_bytes().to_vec();
+        let prepared_eml2 =
+            eml_import::prepare_raw_eml(&raw2, "alice@example.com", false).expect("prepare eml");
+        let prepared2 = prepare_import(&store2, account_id2, "alice@example.com", prepared_eml2)
+            .expect("prepare import");
+        let transport2 = MockTransport::new(vec![MockReply::Err("request timed out".to_string())]);
+        let err = execute_import(&store2, &transport2, &prepared2, &default_options())
+            .expect_err("timeout should error");
+        assert!(matches!(err, Error::Network(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("may be unknown"), "{message}");
+        assert!(message.contains("Drafts folder"), "{message}");
+        assert_eq!(transport2.sync_requests().len(), 1);
+        assert_eq!(store2.message_count(folder2.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn import_local_failure_returns_server_id_with_warning_and_from_fields() {
+        let (_db, store, account_id, folder) = setup_drafts("import_local_conflict", Some("10"));
+        seed_draft(
+            &store,
+            account_id,
+            folder.id,
+            "2:dup",
+            "existing",
+            &[],
+            &[],
+            Some("existing body"),
+            BODY_STATE_FULL,
+            false,
+            None,
+            Vec::new(),
+        );
+        let raw =
+            b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: imported\r\n\r\nbody\r\n";
+        let prepared_eml =
+            eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = MockTransport::new(vec![add_echo("2:dup", "10", 1)]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("partial local failure is warning");
+        assert_eq!(outcome.message_id, None);
+        assert_eq!(outcome.server_id, "2:dup");
+        assert_eq!(outcome.from_final, "alice@example.com");
+        assert!(!outcome.from_corrected);
+        let warning = outcome.warning.expect("warning");
+        assert!(warning.contains("already exists locally"), "{warning}");
+        assert!(warning.contains("Do not retry `draft import`"), "{warning}");
+        assert!(!warning.contains("draft new"), "{warning}");
+        assert_eq!(transport.sync_requests().len(), 1);
+    }
+
+    #[test]
+    fn import_readback_failure_keeps_incomplete_projection_and_blocks_edit_send() {
+        let (_db, store, account_id, folder) = setup_drafts("import_readback_fail", Some("10"));
+        let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: readback\r\n\r\nimport plain body\r\n";
+        let prepared_eml =
+            eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = MockTransport::new(vec![
+            add_echo("2:imp", "10", 1),
+            MockReply::Err("readback network down".to_string()),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("partial readback is Ok");
+        assert_eq!(outcome.server_id, "2:imp");
+        let warning = outcome.warning.expect("readback warning");
+        assert!(warning.contains("sync -f 草稿箱"), "{warning}");
+        assert_eq!(transport.sync_requests().len(), 2);
+
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:imp")
+            .unwrap()
+            .expect("fallback import row");
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_eq!(stored.body_text.as_deref(), Some("import plain body\r\n"));
+        assert!(!stored.has_attachments);
+        assert!(stored.attachments.is_empty());
+
+        // edit/send 对整个 import sentinel 始终拒绝；不提示先 sync。
+        let edit_err = prepare_edit(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            &plain_draft_params(Some("edited"), None),
+        )
+        .expect_err("edit must reject import projection");
+        let edit_message = edit_err.to_string();
+        assert!(edit_message.contains("send --eml"), "{edit_message}");
+        assert!(edit_message.contains("export"), "{edit_message}");
+        assert!(
+            edit_message.contains("`sync` will not clear this protection"),
+            "{edit_message}"
+        );
+        assert!(!edit_message.contains("sync -f 草稿箱"), "{edit_message}");
+        let send_err = prepare_send(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            Vec::new(),
+        )
+        .expect_err("send must reject import projection");
+        let send_message = send_err.to_string();
+        assert!(send_message.contains("send --eml"), "{send_message}");
+        assert!(
+            send_message.contains("`sync` will not clear this protection"),
+            "{send_message}"
+        );
+        assert!(!send_message.contains("sync -f 草稿箱"), "{send_message}");
+    }
+
+    #[test]
+    fn import_readback_never_clears_guard_even_when_fields_complete() {
+        // 读回 Add 事件只带正文/Subject/From/To，缺 Cc 与 Attachments：guard 必须保留。
+        {
+            let (_db, store, account_id, folder) =
+                setup_drafts("import_partial_readback", Some("10"));
+            let raw = concat!(
+                "From: alice@example.com\r\n",
+                "To: bob@example.com\r\n",
+                "Cc: carol@example.com\r\n",
+                "Subject: guarded\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+                "\r\n",
+                "--mix\r\n",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "\r\n",
+                "<p>html body</p>\r\n",
+                "--mix\r\n",
+                "Content-Type: image/png\r\n",
+                "Content-Disposition: attachment; filename=\"pic.png\"\r\n",
+                "\r\n",
+                "png\r\n",
+                "--mix--\r\n"
+            );
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+                    .expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let readback = sync_readback_response(
+                "201",
+                vec![readback_add(
+                    "2:partial",
+                    "guarded",
+                    "bob@example.com",
+                    "server text body",
+                    None,
+                )],
+            );
+            let transport = configure_reply(vec![
+                add_echo("2:partial", "10", 1),
+                MockReply::Ok(readback),
+            ]);
+            execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:partial")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert_eq!(stored.body_text.as_deref(), Some("server text body"));
+            assert!(
+                !stored.body_is_html,
+                "sync body updates projection normally"
+            );
+            assert_eq!(stored.html_state, BODY_STATE_MISSING);
+            assert!(
+                stored.has_attachments,
+                "missing Attachments must keep has_attachments state"
+            );
+            assert!(stored.attachments.is_empty());
+            assert_eq!(stored.cc_addrs, vec!["carol@example.com".to_string()]);
+
+            let send_err = prepare_send(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                Vec::new(),
+            )
+            .expect_err("partial readback must not clear import guard");
+            assert!(
+                send_err.to_string().contains("imported from raw EML"),
+                "{send_err}"
+            );
+            let edit_err = prepare_edit(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                &plain_draft_params(Some("edited"), None),
+            )
+            .expect_err("partial readback must block edit");
+            assert!(
+                edit_err.to_string().contains("imported from raw EML"),
+                "{edit_err}"
+            );
+        }
+
+        // 读回包含完整投影字段且正文 full：sentinel 仍然持久保留，edit/send 继续拒绝。
+        {
+            let (_db, store, account_id, folder) =
+                setup_drafts("import_complete_readback", Some("10"));
+            let raw = concat!(
+                "From: alice@example.com\r\n",
+                "To: bob@example.com\r\n",
+                "Subject: complete\r\n",
+                "\r\n",
+                "original plain body\r\n"
+            );
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+                    .expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let readback = sync_readback_response(
+                "201",
+                vec![readback_add(
+                    "2:complete",
+                    "complete",
+                    "bob@example.com",
+                    "server full body",
+                    None,
+                )],
+            );
+            let transport = configure_reply(vec![
+                add_echo("2:complete", "10", 1),
+                MockReply::Ok(readback),
+            ]);
+            execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:complete")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert_eq!(stored.body_text.as_deref(), Some("server full body"));
+            assert!(!stored.has_attachments);
+            let send_err = prepare_send(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                Vec::new(),
+            )
+            .expect_err("complete readback must not clear import guard");
+            assert!(
+                send_err
+                    .to_string()
+                    .contains("`sync` will not clear this protection"),
+                "{send_err}"
+            );
+            let edit_err = prepare_edit(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                &plain_draft_params(Some("edited"), None),
+            )
+            .expect_err("complete readback must not clear import guard");
+            assert!(
+                edit_err
+                    .to_string()
+                    .contains("`sync` will not clear this protection"),
+                "{edit_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn import_guard_persists_across_repeated_sync_read_html_and_reply_backfill() {
+        let (_db, store, account_id, folder) = setup_drafts("import_guard_persist", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Cc: carol@example.com\r\n",
+            "Subject: guarded sync\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+            "\r\n",
+            "--mix\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "original imported body\r\n",
+            "--mix\r\n",
+            "Content-Type: application/pdf; name=\"doc.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"doc.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "aGVsbG8=\r\n",
+            "--mix--\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:old", "10", 1),
+            MockReply::Ok(sync_readback_response(
+                "101",
+                vec![readback_add(
+                    "2:old",
+                    "guarded sync",
+                    "bob@example.com",
+                    "first sync body",
+                    None,
+                )],
+            )),
+            MockReply::Ok(sync_readback_response(
+                "102",
+                vec![readback_add(
+                    "2:old",
+                    "guarded sync",
+                    "bob@example.com",
+                    "second sync body",
+                    None,
+                )],
+            )),
+            MockReply::Ok(sync_readback_response(
+                "103",
+                vec![readback_add(
+                    "2:old",
+                    "guarded sync",
+                    "bob@example.com",
+                    "third sync body",
+                    None,
+                )],
+            )),
+            MockReply::Ok(fetch_body_response("read plain body", 1, false, "1")),
+            MockReply::Ok(fetch_body_response("<p>read html body</p>", 2, false, "1")),
+            MockReply::Ok(fetch_body_response("reply fetched body", 1, false, "1")),
+        ]);
+        execute_import(&store, &transport, &prepared, &default_options()).expect("execute import");
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:old")
+            .unwrap()
+            .expect("import row");
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_eq!(stored.body_text.as_deref(), Some("first sync body"));
+        assert!(stored.has_attachments);
+        assert_eq!(stored.cc_addrs, vec!["carol@example.com".to_string()]);
+        assert_import_guard_blocks_edit_and_send(&store, account_id, stored.id);
+
+        // 连续两次额外增量 Sync 均不解除 sentinel，正文照常更新。
+        assert!(readback_draft_folder(&store, &transport, &folder, &default_options()).is_none());
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:old")
+            .unwrap()
+            .expect("import row");
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_eq!(stored.body_text.as_deref(), Some("second sync body"));
+        assert!(stored.has_attachments);
+        assert_eq!(stored.cc_addrs, vec!["carol@example.com".to_string()]);
+        assert_import_guard_blocks_edit_and_send(&store, account_id, stored.id);
+
+        assert!(readback_draft_folder(&store, &transport, &folder, &default_options()).is_none());
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:old")
+            .unwrap()
+            .expect("import row");
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_eq!(stored.body_text.as_deref(), Some("third sync body"));
+        assert!(stored.has_attachments);
+        assert_import_guard_blocks_edit_and_send(&store, account_id, stored.id);
+
+        // read 正文回填：正文更新，sentinel 保留。
+        let identity = MessageIdentity::new(account_id, &stored);
+        let mut current = stored.clone();
+        let read_outcome = crate::service::read::ensure_read_body(
+            &store,
+            &identity,
+            &transport,
+            &mut current,
+            false,
+        )
+        .expect("read imported draft");
+        assert!(read_outcome.warning.is_none(), "{:?}", read_outcome.warning);
+        assert_eq!(current.body_text.as_deref(), Some("read plain body"));
+        assert_eq!(current.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:old")
+            .unwrap()
+            .expect("import row");
+        assert_eq!(stored.body_text.as_deref(), Some("read plain body"));
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_import_guard_blocks_edit_and_send(&store, account_id, stored.id);
+
+        // read --html：HTML 缓存照常写入，sentinel 保留。
+        let mut current = stored.clone();
+        let html_outcome = crate::service::read::ensure_html_read(
+            &store,
+            &identity,
+            &transport,
+            &mut current,
+            false,
+        )
+        .expect("read html imported draft");
+        assert!(html_outcome.warning.is_none(), "{:?}", html_outcome.warning);
+        assert_eq!(current.body_html.as_deref(), Some("<p>read html body</p>"));
+        assert_eq!(current.html_state, BODY_STATE_FULL);
+        assert_eq!(current.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:old")
+            .unwrap()
+            .expect("import row");
+        assert_eq!(stored.body_html.as_deref(), Some("<p>read html body</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_import_guard_blocks_edit_and_send(&store, account_id, stored.id);
+
+        // reply 引用正文回填：正文更新，sentinel 保留。
+        let ctx = reply_context_for(&store, account_id, &stored);
+        let quote = crate::service::reply::fetch_quote_body(&store, &transport, &ctx, false)
+            .expect("reply quote body");
+        assert_eq!(quote.body.as_deref(), Some("reply fetched body"));
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:old")
+            .unwrap()
+            .expect("import row");
+        assert_eq!(stored.body_text.as_deref(), Some("reply fetched body"));
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_import_guard_blocks_edit_and_send(&store, account_id, stored.id);
+    }
+
+    #[test]
+    fn import_empty_body_and_attachment_only_drafts_remain_readable_and_deletable() {
+        // 空正文导入：read/show 可读，delete 可用。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("import_empty_body", Some("10"));
+            let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: empty\r\n\r\n";
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:old", "10", 1),
+                MockReply::Ok(sync_readback_response("11", Vec::new())),
+                MockReply::Ok(fetch_body_response("read empty body", 1, false, "1")),
+                delete_echo("2:old", "12", 1),
+            ]);
+            execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:old")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert_eq!(stored.subject.as_deref(), Some("empty"));
+            assert_eq!(stored.body_text, None);
+            assert!(!stored.has_attachments);
+            // show 只读取本地行，不因 sentinel 拒绝。
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            let identity = MessageIdentity::new(account_id, &stored);
+            let mut current = stored.clone();
+            crate::service::read::ensure_read_body(
+                &store,
+                &identity,
+                &transport,
+                &mut current,
+                false,
+            )
+            .expect("read empty imported draft");
+            assert_eq!(current.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            let stored = store.get_message(stored.id).unwrap().unwrap();
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert_eq!(stored.body_text.as_deref(), Some("read empty body"));
+            assert_import_guard_blocks_edit_and_send(&store, account_id, stored.id);
+
+            let prepared_delete = prepare_delete(&store, account_id, &stored.id.to_string(), true)
+                .expect("delete prep");
+            let outcome = execute_delete(&store, &transport, &prepared_delete, &default_options())
+                .expect("delete imported draft");
+            assert!(outcome.deleted);
+            assert!(outcome.local_removed);
+            assert!(store
+                .get_message_by_server_id(folder.id, "2:old")
+                .unwrap()
+                .is_none());
+        }
+
+        // 纯附件导入：无正文但附件标记/保护保留，read/show 可读，delete 可用。
+        {
+            let (_db, store, account_id, folder) =
+                setup_drafts("import_attachment_only", Some("10"));
+            let raw = concat!(
+                "From: alice@example.com\r\n",
+                "To: bob@example.com\r\n",
+                "Subject: attachment only\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+                "\r\n",
+                "--mix\r\n",
+                "Content-Type: application/pdf; name=\"only.pdf\"\r\n",
+                "Content-Disposition: attachment; filename=\"only.pdf\"\r\n",
+                "Content-Transfer-Encoding: base64\r\n",
+                "\r\n",
+                "aGVsbG8=\r\n",
+                "--mix--\r\n"
+            );
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+                    .expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:old", "10", 1),
+                MockReply::Ok(sync_readback_response("11", Vec::new())),
+                MockReply::Ok(fetch_body_response(
+                    "attachment-only read body",
+                    1,
+                    false,
+                    "1",
+                )),
+                delete_echo("2:old", "12", 1),
+            ]);
+            let outcome = execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let warning = outcome.warning.expect("pending attachment warning");
+            assert!(
+                warning.contains("attachment metadata is not available locally yet"),
+                "{warning}"
+            );
+            assert!(
+                warning.contains("remain protected from `draft edit`/`draft send`"),
+                "{warning}"
+            );
+            assert!(
+                !warning.contains("before `draft send` or `draft edit`"),
+                "{warning}"
+            );
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:old")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert_eq!(stored.subject.as_deref(), Some("attachment only"));
+            assert_eq!(stored.body_text, None);
+            assert!(stored.has_attachments);
+            assert!(stored.attachments.is_empty());
+            let identity = MessageIdentity::new(account_id, &stored);
+            let mut current = stored.clone();
+            crate::service::read::ensure_read_body(
+                &store,
+                &identity,
+                &transport,
+                &mut current,
+                false,
+            )
+            .expect("read attachment-only imported draft");
+            assert_eq!(current.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            let stored = store.get_message(stored.id).unwrap().unwrap();
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert_eq!(
+                stored.body_text.as_deref(),
+                Some("attachment-only read body")
+            );
+            assert!(stored.has_attachments);
+            assert_import_guard_blocks_edit_and_send(&store, account_id, stored.id);
+
+            let prepared_delete = prepare_delete(&store, account_id, &stored.id.to_string(), true)
+                .expect("delete prep");
+            let outcome = execute_delete(&store, &transport, &prepared_delete, &default_options())
+                .expect("delete attachment-only imported draft");
+            assert!(outcome.deleted);
+            assert!(outcome.local_removed);
+            assert!(store
+                .get_message_by_server_id(folder.id, "2:old")
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn import_readback_error_redacts_import_body_and_top_level_bcc() {
+        let (_db, store, account_id, _folder) = setup_drafts("import_redact", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: hidden-import-bcc@example.com\r\n",
+            "Subject: redact\r\n",
+            "\r\n",
+            "super-secret-import-body-value\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:redact", "10", 1),
+            MockReply::Err(
+                "readback echoed body super-secret-import-body-value and bcc hidden-import-bcc@example.com"
+                    .to_string(),
+            ),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(
+            !warning.contains("super-secret-import-body-value"),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("hidden-import-bcc@example.com"),
+            "{warning}"
+        );
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
+    fn import_smime_draft_reports_import_protection_before_smime_rejection() {
+        let (_db, store, account_id, folder) = setup_drafts("import_smime_order", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: signed import\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=\"sig\"\r\n",
+            "\r\n",
+            "--sig\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "signed body\r\n",
+            "--sig\r\n",
+            "Content-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\n",
+            "\r\n",
+            "c2lnbmF0dXJl\r\n",
+            "--sig--\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:smime", "10", 1),
+            MockReply::Ok(sync_readback_response("11", Vec::new())),
+        ]);
+        execute_import(&store, &transport, &prepared, &default_options()).expect("execute import");
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:smime")
+            .unwrap()
+            .expect("import row");
+        assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+        assert_eq!(stored.smime.as_deref(), Some("signed"));
+
+        let assert_import_error = |message: &str| {
+            assert!(message.contains("imported from raw EML"), "{message}");
+            assert!(message.contains("draft edit"), "{message}");
+            assert!(message.contains("draft send"), "{message}");
+            assert!(message.contains("send --eml"), "{message}");
+            assert!(message.contains("export"), "{message}");
+            assert!(
+                message.contains("`sync` will not clear this protection"),
+                "{message}"
+            );
+            assert!(!message.contains("S/MIME signed or encrypted"), "{message}");
+        };
+
+        let edit_err = prepare_edit(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            &plain_draft_params(Some("edited"), None),
+        )
+        .expect_err("prepare edit must reject imported S/MIME draft as import");
+        assert_import_error(&edit_err.to_string());
+
+        let identity = MessageIdentity::new(account_id, &stored);
+        let prepared_edit = PreparedDraftEdit {
+            account_id,
+            folder: folder.clone(),
+            identity: identity.clone(),
+            from: "alice@example.com".to_string(),
+            to: None,
+            cc: None,
+            subject: Some("edited".to_string()),
+            body: Some("edited body".to_string()),
+            html: Some(false),
+            attachments: PreparedEditAttachments::Clear,
+        };
+        let edit_transport = MockTransport::new(vec![]);
+        let edit_exec_err =
+            execute_edit(&store, &edit_transport, &prepared_edit, &default_options())
+                .expect_err("execute edit must reject imported S/MIME draft as import");
+        assert_import_error(&edit_exec_err.to_string());
+
+        let send_err = prepare_send(
+            &store,
+            account_id,
+            "alice@example.com",
+            &stored.id.to_string(),
+            true,
+            Vec::new(),
+        )
+        .expect_err("prepare send must reject imported S/MIME draft as import");
+        assert_import_error(&send_err.to_string());
+
+        let plan = DraftSendPlan {
+            account_id,
+            folder: folder.clone(),
+            identity,
+            message: stored.clone(),
+            from: "alice@example.com".to_string(),
+            bcc: Vec::new(),
+        };
+        let send_transport = MockTransport::new(vec![]);
+        let send_exec_err = execute_send(
+            &store,
+            &send_transport,
+            &send_transport,
+            &SystemRunner,
+            &plan,
+            SignMode::Plain,
+            &SmimeConfig::default(),
+            None,
+            Utc::now(),
+            true,
+            &default_options(),
+        )
+        .expect_err("execute send must reject imported S/MIME draft as import");
+        assert_import_error(&send_exec_err.to_string());
+        assert!(send_transport.item_ops_requests().is_empty());
+        assert!(send_transport.sent_mail().is_empty());
+    }
+
+    #[test]
+    fn import_readback_error_redacts_unselected_html_body_candidate() {
+        let (_db, store, account_id, _folder) = setup_drafts("import_redact_html", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: alternate\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"alt\"\r\n",
+            "\r\n",
+            "--alt\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "visible plain body\r\n",
+            "--alt\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>HTML-ONLY-SECRET-42</p>\r\n",
+            "--alt--\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:alt", "10", 1),
+            MockReply::Err(
+                "readback echoed body HTML-ONLY-SECRET-42 and raw <p>HTML-ONLY-SECRET-42</p>"
+                    .to_string(),
+            ),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(!warning.contains("HTML-ONLY-SECRET-42"), "{warning}");
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
+    fn import_readback_error_redacts_bcc_display_name_and_invalid_item() {
+        let (_db, store, account_id, _folder) = setup_drafts("import_redact_bcc_terms", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: Secret Display <hidden-bcc@example.com>, broken-bcc-item\r\n",
+            "Subject: bcc terms\r\n",
+            "\r\n",
+            "body\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:bcc", "10", 1),
+            MockReply::Err(
+                "readback display Secret Display; address hidden-bcc@example.com; invalid broken-bcc-item"
+                    .to_string(),
+            ),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(!warning.contains("Secret Display"), "{warning}");
+        assert!(!warning.contains("hidden-bcc@example.com"), "{warning}");
+        assert!(!warning.contains("broken-bcc-item"), "{warning}");
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
+    fn import_readback_error_redacts_adjacent_encoded_word_bcc_display_name() {
+        let (_db, store, account_id, _folder) =
+            setup_drafts("import_redact_bcc_encoded_words", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: =?UTF-8?Q?Hidden?= =?UTF-8?Q?Name?= <hidden-bcc@example.com>\r\n",
+            "Subject: encoded bcc\r\n",
+            "\r\n",
+            "body\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:encbcc", "10", 1),
+            MockReply::Err(
+                "readback display HiddenName and Hidden Name; address hidden-bcc@example.com"
+                    .to_string(),
+            ),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(!warning.contains("HiddenName"), "{warning}");
+        assert!(!warning.contains("Hidden Name"), "{warning}");
+        assert!(!warning.contains("hidden-bcc@example.com"), "{warning}");
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
+    fn import_readback_error_redacts_folded_crlf_bcc_display_name() {
+        let (_db, store, account_id, _folder) =
+            setup_drafts("import_redact_folded_bcc", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: =?UTF-8?Q?Hidden?=\r\n =?UTF-8?Q?Name?= <hidden-bcc@example.com>\r\n",
+            "Subject: folded bcc\r\n",
+            "\r\n",
+            "body\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:foldedbcc", "10", 1),
+            MockReply::Err(
+                "readback echoed folded Bcc Hidden   Name and HiddenName; address hidden-bcc@example.com"
+                    .to_string(),
+            ),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(!warning.contains("Hidden   Name"), "{warning}");
+        assert!(!warning.contains("HiddenName"), "{warning}");
+        assert!(!warning.contains("Hidden Name"), "{warning}");
+        assert!(!warning.contains("hidden-bcc@example.com"), "{warning}");
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
+    fn import_readback_error_redacts_second_plain_body_part() {
+        let (_db, store, account_id, _folder) =
+            setup_drafts("import_redact_second_plain", Some("10"));
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: multiple text parts\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+            "\r\n",
+            "--mix\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "visible first body\r\n",
+            "--mix\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "SECOND-PLAIN-SECRET-99\r\n",
+            "--mix--\r\n"
+        );
+        let prepared_eml = eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+            .expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:multipart", "10", 1),
+            MockReply::Err("readback echoed body SECOND-PLAIN-SECRET-99".to_string()),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("readback failure is partial Ok");
+        let warning = outcome.warning.expect("warning");
+        assert!(!warning.contains("SECOND-PLAIN-SECRET-99"), "{warning}");
+        assert!(warning.contains("[redacted]"), "{warning}");
+    }
+
+    #[test]
+    fn import_attachment_and_html_samples_populate_partial_projection() {
+        // 带附件样本：has_attachments 必须为 true（元数据不可用），提示 sync，禁止 edit/send。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("import_attach", Some("10"));
+            let raw = concat!(
+                "From: alice@example.com\r\n",
+                "To: bob@example.com\r\n",
+                "Subject: with attachment\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+                "\r\n",
+                "--mix\r\n",
+                "Content-Type: text/plain; charset=utf-8\r\n",
+                "\r\n",
+                "attachment body\r\n",
+                "--mix\r\n",
+                "Content-Type: application/pdf; name=\"doc.pdf\"\r\n",
+                "Content-Disposition: attachment; filename=\"doc.pdf\"\r\n",
+                "Content-Transfer-Encoding: base64\r\n",
+                "\r\n",
+                "aGVsbG8=\r\n",
+                "--mix--\r\n"
+            );
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+                    .expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:att", "10", 1),
+                MockReply::Ok(sync_readback_response("201", Vec::new())),
+            ]);
+            let outcome = execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let warning = outcome.warning.expect("pending attachment warning");
+            assert!(
+                warning.contains("attachment metadata is not available locally yet"),
+                "{warning}"
+            );
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:att")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert_eq!(stored.body_text.as_deref(), Some("attachment body"));
+            assert!(stored.has_attachments);
+            assert!(stored.attachments.is_empty());
+            let send_err = prepare_send(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                Vec::new(),
+            )
+            .expect_err("attachment import projection rejected");
+            assert!(
+                send_err.to_string().contains("imported from raw EML"),
+                "{send_err}"
+            );
+            let edit_err = prepare_edit(
+                &store,
+                account_id,
+                "alice@example.com",
+                &stored.id.to_string(),
+                true,
+                &DraftEditParams {
+                    to: None,
+                    cc: None,
+                    subject: None,
+                    body: None,
+                    html: None,
+                    attachments: DraftAttachmentEdit::Clear,
+                },
+            )
+            .expect_err("clear-attachment edit still rejects incomplete projection");
+            assert!(edit_err.to_string().contains("send --eml"), "{edit_err}");
+        }
+
+        // HTML 样本：正文提取为文本、body_is_html 标记但不伪造 full/HTML 缓存。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("import_html", Some("10"));
+            let raw = concat!(
+                "From: alice@example.com\r\n",
+                "To: bob@example.com\r\n",
+                "Subject: html\r\n",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "\r\n",
+                "<p>HTML only body</p>\r\n"
+            );
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw.as_bytes(), "alice@example.com", false)
+                    .expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:html", "10", 1),
+                MockReply::Ok(sync_readback_response("201", Vec::new())),
+            ]);
+            execute_import(&store, &transport, &prepared, &default_options())
+                .expect("execute import");
+            let stored = store
+                .get_message_by_server_id(folder.id, "2:html")
+                .unwrap()
+                .expect("import row");
+            assert_eq!(stored.body_state, BODY_STATE_IMPORT_INCOMPLETE);
+            assert!(stored.body_is_html);
+            assert_eq!(stored.html_state, BODY_STATE_MISSING);
+            assert_eq!(stored.body_html, None);
+            let body = stored.body_text.expect("html text");
+            assert!(body.contains("HTML only body"), "{body}");
+        }
+    }
+
+    #[test]
+    fn import_partial_db_warnings_reference_draft_import_operation() {
+        // (1) 本地插入失败。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("import_insert_fail", Some("10"));
+            store
+                .execute_batch_for_test(
+                    "CREATE TRIGGER fail_import_insert BEFORE INSERT ON message
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected import insert failure');
+                     END;",
+                )
+                .unwrap();
+            let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: s\r\n\r\nb\r\n";
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![add_echo("2:ins", "10", 1)]);
+            let outcome = execute_import(&store, &transport, &prepared, &default_options())
+                .expect("insert failure must be partial Ok");
+            assert_eq!(outcome.message_id, None);
+            let warning = outcome.warning.expect("warning");
+            assert!(warning.contains("saving it locally failed"), "{warning}");
+            assert!(warning.contains("Do not retry `draft import`"), "{warning}");
+            assert!(!warning.contains("draft new"), "{warning}");
+            assert_eq!(store.message_count(folder.id).unwrap(), 0);
+        }
+
+        // (2) 最终读取新行失败。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("import_read_row_fail", Some("10"));
+            let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: s\r\n\r\nb\r\n";
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:read", "10", 1),
+                MockReply::Ok(sync_readback_response("11", Vec::new())),
+            ]);
+            store.fail_get_message_by_server_id_after(1);
+            let outcome = execute_import(&store, &transport, &prepared, &default_options())
+                .expect("read failure must be partial Ok");
+            store.fail_get_message_by_server_id_after(u32::MAX);
+            let warning = outcome.warning.expect("warning");
+            assert!(
+                warning.contains("reading the new local row failed"),
+                "{warning}"
+            );
+            assert!(warning.contains("Do not retry `draft import`"), "{warning}");
+            assert!(!warning.contains("draft new"), "{warning}");
+            assert_eq!(store.message_count(folder.id).unwrap(), 1);
+        }
+
+        // (3) 最终读取 SyncKey 失败。
+        {
+            let (_db, store, account_id, _folder) =
+                setup_drafts("import_read_key_fail", Some("10"));
+            let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: s\r\n\r\nb\r\n";
+            let prepared_eml =
+                eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+            let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+                .expect("prepare import");
+            let transport = configure_reply(vec![
+                add_echo("2:key", "10", 1),
+                MockReply::Ok(sync_readback_response("11", Vec::new())),
+            ]);
+            store.fail_get_sync_key_after(2);
+            let outcome = execute_import(&store, &transport, &prepared, &default_options())
+                .expect("sync key failure must be partial Ok");
+            store.fail_get_sync_key_after(u32::MAX);
+            let warning = outcome.warning.expect("warning");
+            assert!(
+                warning.contains("reading the local sync key failed"),
+                "{warning}"
+            );
+            assert!(warning.contains("Do not retry `draft import`"), "{warning}");
+            assert!(!warning.contains("draft new"), "{warning}");
+        }
     }
 
     #[test]
