@@ -232,3 +232,20 @@
 - **Bcc/正文脱敏探针**：样本 `Bcc: HiddenBccName <own>` + 正文哨兵 `BODY_SECRET_P13B_MARKER`，`send --eml --dry-run` JSON 与 human 均 exit 0，输出不含 `HiddenBccName` 与正文哨兵；JSON `bcc_count=1`、headers 中 Bcc 为 `(1 recipients)`，human 为 `Bcc: (1 recipients)`。
 - **清理与基线**：每轮/收尾 `sync` 并删除所有测试草稿与收件邮件（草稿 `draft delete --id`、邮件 `delete --id --permanent`）；测试前缀残留为空；最终计数 Inbox 3343 / Draft 8 / Sent 147 / Trash 0（与基线一致），真实 DB mtime/大小未变。临时样本、合成密钥、脚本与结果仅存 `~/scratch/2026-12-24-p13b-live/`，验收记录后删除。
 - **仍限**：Bcc 独立性未验证（单账号无第二自有地址）；非 UTF-8 8bit MIME 不支持；不规范/无子部件头的签名 MIME 可能被服务器规范化而破坏验签（正常 S/MIME 客户端生成的规范 `multipart/signed` 验签通过）；服务器 Message-ID 改写、重复 Message-ID 静默丢弃、Bcc 投递剥离、DKIM 不保证有效、HTTP 200 无送达确认等 13a 已知行为仍按 warning/文档提示。
+
+## P13 Windows 兼容验收（2026-12-24）
+
+目的：在 4090-1wt（Windows 11 Pro，Rust 1.98.1 MSVC，离线 vendor）上验证 P13（`draft import` / `send --eml`）与当前 `main`（`e09f2bc`，含 P13b `3774ef7`）的 Windows 兼容性。凭据仅经 stdin 读入并注入子进程 `EAS_PASSWORD` 环境变量，不写文件/日志；仅向当前账号自身发信；测试前后启动临时配置/DB 副本，真实 Windows DB/配置 mtime/大小未变。
+
+- **离线**：源码经 tar 传输到 4090-1wt，使用本机离线 vendor 构建。`cargo fmt --all -- --check` 通过；`cargo build --offline --locked` 通过；`cargo build --release --offline --locked` 通过（16.98s，`release\eas-cli.exe` 生成）；P13 单元测试 `cargo test --offline --locked eml_import` 20 passed，P13 CLI 集成测试 `send_eml_and_draft_import_validate_from_recipients_conflicts_and_dry_run` 1 passed。
+  - 整仓 `cargo test --offline --locked`：945 passed / 26 failed；失败全部集中在既有 P15 Windows 代码：`render::preview` 25 项（`private DACL verification failed for ...\preview`）与 `service::read_modes::tests::detached_fetch_reverifies_with_real_verify_signed_bytes_using_html_candidate` 1 项（`VerificationFailed` vs `Verified`）。本次未修改 P15 代码。
+  - 整仓 `cargo clippy --offline --locked --all-targets -- -D warnings`：1 项既有 P15 Windows 警告（`src/render/preview.rs:2357` `needless_return`，`-D clippy::needless-return`）。
+  - 全量 CLI 集成 `cargo test --offline --locked --test cli`：28 passed / 1 failed（`read_p15_human_agent_and_open_print_path_offline`，同 `private DACL verification failed`）。P13 相关测试无 Windows 失败。
+- **真实联网验收**（前缀 `EAS-P13WIN-20261224-140434`；Windows 基线 Inbox 186 / Draft 8 / Sent 12 / Trash 0）：
+  - `draft import` From 不符/缺失/多个（2 个 From 头）均 exit 1、stdout 空，stderr 含当前账号与 `--fix-from` 建议。
+  - `draft import --fix-from`：成功，`from_corrected=true`、`from_original`/`from_final` 正确、672B；Windows 路径（含用户目录空格）下 raw `export -o` 与预期修正字节**逐字节一致**（672B）；`draft edit`/`draft send` 对导入草稿均 exit 1 并返回持久保护提示。
+  - From 匹配导入：成功，`from_corrected=false`、678B，raw `export` 逐字节一致。
+  - Bcc/正文脱敏：含 `Bcc: HiddenBccName <own>` 与正文哨兵 `BODY_SECRET_P13WIN_MARKER` 的 dry-run JSON/human 均 exit 0，输出不含 `HiddenBccName` 与正文哨兵；JSON `bcc_count=1`，human `Bcc: (1 recipients)`。
+  - `send --eml` From 不符：exit 1、stdout 空、stderr 含建议；`send --eml --fix-from` 自发自收：`sent=true`、`from_corrected=true`、`bcc_count=1`、附件 `["hello.txt"]`，输出不含 Bcc 显示名/正文；收件箱回读 raw MIME 1106B：From 为当前账号、无其它 From、正文保留、附件 base64 保留、无 `Bcc` 头、无 `HiddenBccName`。
+  - 清理：测试草稿/收件邮件逐封永久删除，sync 后前缀残留为空；计数恢复 Inbox 186 / Draft 8 / Sent 12 / Trash 0；真实 Windows DB/配置 mtime/大小未变；临时脚本、样本、结果目录与构建日志已删除。未使用交互式桌面会话。
+- **结论**：P13 在 Windows 上的功能与 P13 测试通过；整仓全量测试/clippy 的失败项属于既有 P15 Windows 兼容问题，需在 P15 Windows 验收/修复中处理，不属于 P13 代码路径。
