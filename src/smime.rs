@@ -1543,19 +1543,9 @@ fn pkcs7_bytes_look_like_plain_text(bytes: &[u8]) -> bool {
     })
 }
 
-/// 兼容以 ASCII `'0'` 开头、其后紧跟完整合法 PKCS#7 DER 的纯文本（既有行为要求
-/// 整体按文本展示）；真正的 DER 顶层 SEQUENCE 不会带这个额外前缀字节。
-fn is_ascii_zero_prefixed_pkcs7(bytes: &[u8]) -> bool {
-    bytes.first() == Some(&b'0')
-        && bytes.len() > 1
-        && bytes[1] == 0x30
-        && matches!(
-            classify_raw_pkcs7(&bytes[1..], usize::MAX),
-            RawPkcs7Classification::Valid(_)
-        )
-}
-
-fn classify_raw_pkcs7(bytes: &[u8], max_bytes: usize) -> RawPkcs7Classification<'_> {
+/// 原始 PKCS#7 载荷核心分类：不做 ASCII `'0'` 前缀兼容，也不调用外层包装器，
+/// 对任意二进制/文本输入都只执行单趟有界解析（无递归分类调用）。
+fn classify_raw_pkcs7_core(bytes: &[u8], max_bytes: usize) -> RawPkcs7Classification<'_> {
     // PKCS#7 ContentInfo 顶层必须是 DER SEQUENCE（0x30）。
     if bytes.first() != Some(&0x30) {
         return RawPkcs7Classification::NotCms;
@@ -1563,7 +1553,7 @@ fn classify_raw_pkcs7(bytes: &[u8], max_bytes: usize) -> RawPkcs7Classification<
     let top = match ber_tlv(bytes, 0, 0) {
         Some(top) => top,
         None => {
-            if pkcs7_bytes_look_like_plain_text(bytes) || is_ascii_zero_prefixed_pkcs7(bytes) {
+            if pkcs7_bytes_look_like_plain_text(bytes) {
                 return RawPkcs7Classification::NotCms;
             }
             return RawPkcs7Classification::Invalid(
@@ -1572,7 +1562,7 @@ fn classify_raw_pkcs7(bytes: &[u8], max_bytes: usize) -> RawPkcs7Classification<
         }
     };
     if top.tag != 0x30 || top.next != bytes.len() {
-        if pkcs7_bytes_look_like_plain_text(bytes) || is_ascii_zero_prefixed_pkcs7(bytes) {
+        if pkcs7_bytes_look_like_plain_text(bytes) {
             return RawPkcs7Classification::NotCms;
         }
         return RawPkcs7Classification::Invalid(
@@ -1644,6 +1634,28 @@ fn classify_raw_pkcs7(bytes: &[u8], max_bytes: usize) -> RawPkcs7Classification<
         );
     }
     RawPkcs7Classification::NotCms
+}
+
+/// 外层分类：先跑核心分类；仅当核心返回 `Invalid` 时做一次跳过首个 ASCII `'0'`
+/// 前缀的检查（兼容 `'0' + 合法 PKCS#7 DER` 文本，使用原始 `max_bytes`）。
+///
+/// 只调用核心函数一次、绝不递归调用包装器，避免大量 `0x30` 字节触发递归或
+/// 近似 O(n²) 路径；`0x30` 同时是 ASCII `'0'` 与 DER SEQUENCE tag，合法 DER
+/// 在核心阶段即返回 `Valid`，不会被前缀检查误伤。
+fn classify_raw_pkcs7(bytes: &[u8], max_bytes: usize) -> RawPkcs7Classification<'_> {
+    let core = classify_raw_pkcs7_core(bytes, max_bytes);
+    if matches!(core, RawPkcs7Classification::Invalid(_))
+        && bytes.first() == Some(&b'0')
+        && bytes.len() > 1
+        && bytes[1] == 0x30
+        && matches!(
+            classify_raw_pkcs7_core(&bytes[1..], max_bytes),
+            RawPkcs7Classification::Valid(_)
+        )
+    {
+        return RawPkcs7Classification::NotCms;
+    }
+    core
 }
 
 fn classify_normalized_der(der: Vec<u8>) -> Pkcs7PayloadKind {
@@ -9388,6 +9400,47 @@ Content-Transfer-Encoding: base64\r\n\r\n\
 
         let _ = fs::remove_dir_all(&dir);
         std::env::remove_var(env_name);
+    }
+
+    #[test]
+    fn raw_pkcs7_classifier_is_bounded_for_long_ascii_zero_prefix() {
+        // 0x30 同时是 ASCII '0' 与 DER SEQUENCE tag；大量 0x30 后接非文本字节
+        // 必须一次有界返回 Invalid，不能因前缀递归/重复分类而栈溢出或 O(n²)。
+        for tail in [0xffu8, 0x01] {
+            let mut bytes = vec![0x30u8; 128 * 1024];
+            bytes.push(tail);
+            let classification = classify_raw_pkcs7(&bytes, MAX_MIME_TOTAL_BYTES);
+            assert!(
+                matches!(classification, RawPkcs7Classification::Invalid(_)),
+                "tail={tail:#x} classification={classification:?}"
+            );
+        }
+
+        // 回归：合法 DER、'0' 前缀 + 合法 DER（文本兼容）、普通纯文本语义不变。
+        let der = signed_data_content_info_der();
+        assert!(matches!(
+            classify_raw_pkcs7(&der, MAX_MIME_TOTAL_BYTES),
+            RawPkcs7Classification::Valid(RawPkcs7Kind::Detached)
+        ));
+        let mut prefixed = vec![b'0'];
+        prefixed.extend_from_slice(&der);
+        assert!(matches!(
+            classify_raw_pkcs7(&prefixed, MAX_MIME_TOTAL_BYTES),
+            RawPkcs7Classification::NotCms
+        ));
+        // 前缀兼容同样使用传入的原始 max_bytes；合法 DER 自身尺寸分类保持 Oversized。
+        assert!(matches!(
+            classify_raw_pkcs7(&der, 1),
+            RawPkcs7Classification::Valid(RawPkcs7Kind::Oversized)
+        ));
+        assert!(matches!(
+            classify_raw_pkcs7(&prefixed, 1),
+            RawPkcs7Classification::NotCms
+        ));
+        assert!(matches!(
+            classify_raw_pkcs7(b"0 plain text\r\nwith lines", MAX_MIME_TOTAL_BYTES),
+            RawPkcs7Classification::NotCms
+        ));
     }
 
     #[test]
