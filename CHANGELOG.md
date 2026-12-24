@@ -33,6 +33,7 @@
 
 ### 验证
 
+- 2026-12-24 Windows 兼容验收（P14，4090-1wt Windows 11 Pro）：离线 `cargo fmt --all -- --check`、`cargo test --offline --locked`（838 单元 + 25 CLI）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked`、`cargo build --release --offline --locked` 全通过；真实自发自收验证 `reply --dry-run`、`send --reply-to`、`draft new --reply-to` → `draft edit` → `draft send`、`reply` 真发（显式 Bcc 自身）的 MIME 线程头均正确，测试邮件清理无残留；同时修复既有 Windows 调试构建栈溢出（`build.rs` 设置 8 MiB 主线程栈）、测试夹具 `/tmp` 绝对路径与 `smime_windows` 未使用函数告警。
 - 2026-12-24 真实环境验收（P14c，自发自收）：`reply --dry-run`（未缓存/已缓存线程头）通过；`send --reply-to` / `draft new --reply-to` → `draft edit` → `draft send` 回读原始 MIME 确认 `In-Reply-To`/`References` 符合算法；`--sign`/`--encrypt` S/MIME 路径外层与内层均保留线程头；测试邮件永久清理、草稿箱基线不变、无 `P14c` 残留；`reply` 真发未执行（无第二个自有地址）。
 - 2026-12-24 离线（P14b，合并 main 后）：Codex 六轮只读审查通过；`cargo fmt --all -- --check`、`cargo test --offline --locked`（851 passed）、`cargo clippy --offline --locked --all-targets -- -D warnings`（既有 unused dependency 提示）通过；分支阶段 `cargo build --offline --locked`、`cargo build --release --offline --locked` 通过。P14c 真实环境自发自收验收已通过（见下方 2026-12-24 P14c 行）。
 - 2026-12-23 真实环境验收（P11c，自发自收）：`draft new` 纯文本/HTML、替换式 `draft edit`、`draft send`（收件箱收到、草稿删除、永久清理测试信）、`draft delete`（含短正文 `"x"` 与 HTML 草稿）全链通过；草稿箱基线 7 封且 server_id 集合不变，Drafts/Inbox/Sent/Trash 无 `P11c` 测试残留；`draft` 子命令帮助与 `skills/eas-cli/SKILL.md`、`skills/eas-cli/references/commands.md` 一致。可选 `--sign/--encrypt` 未实测（未配置 S/MIME 身份），详见 `docs/eas-notes.md`。

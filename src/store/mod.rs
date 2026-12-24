@@ -2210,6 +2210,15 @@ fn escape_like(term: &str) -> String {
 }
 
 #[cfg(test)]
+fn test_abs_path(name: &str) -> String {
+    std::env::temp_dir()
+        .join("eas-cli-store-path-tests")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -2591,11 +2600,12 @@ mod tests {
         assert!(stored.has_attachments);
 
         // 模拟已下载的 local_path。
+        let existing_local_path = test_abs_path("eas-attachments/x/ref-a");
         store
             .conn
             .execute(
-                "UPDATE attachment SET local_path = '/tmp/eas-attachments/x/ref-a' WHERE file_reference = 'ref-a'",
-                [],
+                "UPDATE attachment SET local_path = ?1 WHERE file_reference = 'ref-a'",
+                [&existing_local_path],
             )
             .unwrap();
 
@@ -2627,7 +2637,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ref_a.local_path.as_deref(),
-            Some("/tmp/eas-attachments/x/ref-a")
+            Some(existing_local_path.as_str())
         );
         assert_eq!(ref_a.size, Some(12));
         assert!(stored
@@ -4405,12 +4415,13 @@ mod mutation_tests {
         assert_eq!(original.attachments.len(), 1);
         let att_id = original.attachments[0].id;
         let expected = MessageIdentity::new(folders.inbox.account_id, &original);
+        let local_path = test_abs_path("attachments/report.pdf");
         assert!(store
             .update_attachment_local_path(
                 &expected,
                 att_id,
                 &original.attachments[0].file_reference,
-                "/tmp/attachments/report.pdf"
+                &local_path
             )
             .unwrap());
 
@@ -4449,7 +4460,7 @@ mod mutation_tests {
         );
         assert_eq!(
             moved.attachments[0].local_path.as_deref(),
-            Some("/tmp/attachments/report.pdf")
+            Some(local_path.as_str())
         );
     }
 
@@ -4723,20 +4734,21 @@ mod mutation_tests {
             )
             .unwrap());
         assert!(!store.update_message_read(&expected_a, true).unwrap());
+        let stale_path = test_abs_path("stale.pdf");
         assert!(matches!(
             store
                 .update_attachment_local_path(
                     &expected_a,
                     att_a_id,
                     &original_a.attachments[0].file_reference,
-                    "/tmp/stale.pdf",
+                    &stale_path,
                 )
                 .unwrap_err(),
             Error::Config(_)
         ));
         assert!(matches!(
             store
-                .update_attachment_local_path(&expected_a, att_b_id, &att_b_ref, "/tmp/stale.pdf")
+                .update_attachment_local_path(&expected_a, att_b_id, &att_b_ref, &stale_path)
                 .unwrap_err(),
             Error::Config(_)
         ));
@@ -4780,8 +4792,9 @@ mod mutation_tests {
         // B 的完整身份仍可正常操作。
         let expected_b = identity_for(&store, id_a);
         assert!(store.update_message_body(&expected_b, "B updated").unwrap());
+        let b_pdf = test_abs_path("b.pdf");
         assert!(store
-            .update_attachment_local_path(&expected_b, att_b_id, &att_b_ref, "/tmp/b.pdf")
+            .update_attachment_local_path(&expected_b, att_b_id, &att_b_ref, &b_pdf)
             .unwrap());
         store
             .apply_mark_local_update(&expected_b, "K-b2", true)
@@ -4791,7 +4804,7 @@ mod mutation_tests {
         assert!(updated_b.read);
         assert_eq!(
             updated_b.attachments[0].local_path.as_deref(),
-            Some("/tmp/b.pdf")
+            Some(b_pdf.as_str())
         );
     }
 
@@ -4845,9 +4858,10 @@ mod mutation_tests {
         };
         assert_ne!(folders.inbox.account_id, account2);
         assert!(store.get_message_exact(&forged).unwrap().is_none());
+        let forged_pdf = test_abs_path("forged.pdf");
         assert!(matches!(
             store
-                .update_attachment_local_path(&forged, att_a_id, &ref_b, "/tmp/forged.pdf")
+                .update_attachment_local_path(&forged, att_a_id, &ref_b, &forged_pdf)
                 .unwrap_err(),
             Error::Config(_)
         ));
@@ -4885,8 +4899,9 @@ mod mutation_tests {
         assert_eq!(store.get_sync_key(folders.inbox.id).unwrap(), None);
 
         // 正确账号身份可更新。
+        let b_pdf = test_abs_path("b.pdf");
         assert!(store
-            .update_attachment_local_path(&expected_b, att_a_id, &ref_b, "/tmp/b.pdf")
+            .update_attachment_local_path(&expected_b, att_a_id, &ref_b, &b_pdf)
             .unwrap());
         assert_eq!(
             store
@@ -4896,7 +4911,7 @@ mod mutation_tests {
                 .attachments[0]
                 .local_path
                 .as_deref(),
-            Some("/tmp/b.pdf")
+            Some(b_pdf.as_str())
         );
     }
 

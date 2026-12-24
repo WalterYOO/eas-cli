@@ -450,6 +450,7 @@ pub(crate) fn identity_cert_der_with_backend(
     Ok(der)
 }
 
+#[cfg(test)]
 pub(crate) fn verify_detached_with_backend(
     backend: &dyn WindowsStoreBackend,
     sig_der: &[u8],
@@ -2096,7 +2097,7 @@ pub(crate) fn encrypt_native(content: &[u8], recipient_certs_der: &[Vec<u8>]) ->
     )
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn verify_detached_native(
     sig_der: &[u8],
     candidates: &[Vec<u8>],

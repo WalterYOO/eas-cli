@@ -475,6 +475,11 @@ fn with_context(err: Error, context: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    const LOCAL_ATTACHMENT_PATH: &str = r"C:\tmp\attachments\report.pdf";
+    #[cfg(not(windows))]
+    const LOCAL_ATTACHMENT_PATH: &str = "/tmp/attachments/report.pdf";
     use crate::eas::models::{Folder, PresentFields};
     use crate::store::{
         derive_deleted_server_id, MessageLookup, NewAttachment, NewMessage, Store, StoredFolder,
@@ -665,7 +670,7 @@ mod tests {
                 &identity,
                 att_id,
                 &message.attachments[0].file_reference,
-                "/tmp/attachments/report.pdf",
+                LOCAL_ATTACHMENT_PATH,
             )
             .unwrap();
         (id, att_id)
@@ -984,7 +989,7 @@ mod tests {
         assert_eq!(moved.attachments[0].id, att_id);
         assert_eq!(
             moved.attachments[0].local_path.as_deref(),
-            Some("/tmp/attachments/report.pdf")
+            Some(LOCAL_ATTACHMENT_PATH)
         );
 
         // 用本地 id + 数字 server_id 目标（"1"）移回收件箱。
@@ -1052,7 +1057,7 @@ mod tests {
             assert_eq!(unchanged.server_id, "1:abc");
             assert_eq!(
                 unchanged.attachments[0].local_path.as_deref(),
-                Some("/tmp/attachments/report.pdf")
+                Some(LOCAL_ATTACHMENT_PATH)
             );
             assert_eq!(unchanged.attachments[0].id, att_id);
         }
@@ -1136,7 +1141,7 @@ mod tests {
         assert_eq!(moved.attachments[0].id, att_id);
         assert_eq!(
             moved.attachments[0].local_path.as_deref(),
-            Some("/tmp/attachments/report.pdf")
+            Some(LOCAL_ATTACHMENT_PATH)
         );
     }
 
@@ -1245,7 +1250,7 @@ mod tests {
         assert_eq!(unchanged.server_id, "1:abc");
         assert_eq!(
             unchanged.attachments[0].local_path.as_deref(),
-            Some("/tmp/attachments/report.pdf")
+            Some(LOCAL_ATTACHMENT_PATH)
         );
 
         let mock = MockTransport::new(vec![MockReply::Ok(mutation_response(
@@ -1427,7 +1432,7 @@ mod tests {
         assert_eq!(unchanged.attachments[0].id, att_id);
         assert_eq!(
             unchanged.attachments[0].local_path.as_deref(),
-            Some("/tmp/attachments/report.pdf")
+            Some(LOCAL_ATTACHMENT_PATH)
         );
 
         let mock = MockTransport::new(vec![MockReply::Err("connection reset".to_string())]);

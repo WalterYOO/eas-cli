@@ -24,7 +24,7 @@
 | P11 | 草稿功能（创建/编辑/发送/删除） | ✅ 已完成（2026-12-23） | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
 | P12 | EML 导出（原始 MIME） | ✅ **完整验收通过**（macOS 2026-12-23；Windows 4090-1wt 2026-12-24） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
-| P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | ✅ 已完成（P14a/P14b/P14c，2026-12-24） | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，S/MIME 签名/加密保留线程头，测试邮件清理无残留 |
+| P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | ✅ 已完成（P14a/P14b/P14c + Windows 兼容验收，2026-12-24） | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，S/MIME 签名/加密保留线程头，测试邮件清理无残留 |
 | P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 🔄 设计已定并经七轮 Codex 审查（2026-12-23）；15a/15b 开始实现 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）且先做 13a spike 再决定是否出 13b/13c；13a 中「用真实 `draft edit/send` 评估重建 MIME 影响」一项依赖 P11b 完成，P11b 未完成前该子项记为待验证，其余 13a 项可先行。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P14 依赖 P5（发信）、P8（S/MIME）与 P11（草稿基线，尤其 `draft edit/send` 与 P11b 修复）；P14a（只读协议确认）已完成，P14b（开发 worker 离线实现）在 P11b 基线就绪后开始，P14c（主控真实验收）在集成后执行。P15 依赖 P3/P4/P8（读信/附件/S/MIME 管线），不依赖 P11/P12/P14：15a（`smime.rs` 内层 MIME）与 15b（`html_doc.rs` 独立模块）可并行；涉及 `cli.rs`/`main.rs`/`service/read.rs` 的 15c–15f 基于当前 main 串行合入冲突文件；P15 不新增 SQLite schema（沿用当前 main schema）。
@@ -897,6 +897,15 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 - 清理所有测试草稿/测试邮件并确认无残留；记录到 `docs/eas-notes.md` 与 CHANGELOG；独立审查通过。
 
 **验收记录（2026-12-24）**：`reply --dry-run`（未缓存/已缓存线程头两种分支，plain/html）通过；自发原邮件 + `send --reply-to` 回读 MIME 确认 `In-Reply-To` 与原 Message-ID 一致、`References` 符合算法（含原 References 非空链）；`draft new --reply-to` Add 后、`draft edit` 后、`draft send` 后 MIME 均保留线程头；`--sign`（临时合成 pfx，stdin 密码）外层/内层与 `--encrypt`（`security cms` 解密内层）均保留线程头；6 封测试邮件已永久删除，Drafts 基线 8 封 server_id 不变，Inbox/Drafts/Sent/Trash 无 `P14c` 残留，临时 pfx 已删除；`reply` 真发因无第二个自有地址未执行（发送路径由 `send --reply-to` 共管与离线 mock 覆盖）。
+
+**Windows 兼容验收记录**（2026-12-24，主控，4090-1wt Windows 11 Pro）：
+- 离线：将当前 main 源码放到独立目录、使用本机离线 vendor 构建；`cargo fmt --all -- --check`、`cargo test --offline --locked`（838 单元 + 25 CLI）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked`、`cargo build --release --offline --locked` 全通过；`target\debug\eas-cli.exe --version` 与 `reply --help` 正常。
+- 修复的 Windows 兼容问题（均为既有跨平台问题）：
+  - 调试构建主线程默认 1 MiB 栈在 CLI 解析阶段 overflow（`--version` 即触发），导致 25 个 CLI 集成测试全部失败；新增 `build.rs` 对 Windows MSVC 目标设置 `/STACK:8388608`（8 MiB），所有 CLI 集成测试恢复通过（release 构建本身不受影响）。
+  - `src/service/mutate.rs`、`src/store/mod.rs`、`src/service/smime.rs` 的若干测试硬编码 `/tmp/...`、`/nonexistent/...` 作为附件 `local_path`，在 Windows 上不满足绝对路径校验导致 25 个既有单元测试失败；改为使用平台 `temp_dir()` 绝对路径测试夹具（仅测试改动）。
+  - `src/smime_windows.rs` 两个仅测试使用的 detached 验签包装函数在非测试构建触发 `dead_code` 警告，导致 Windows `clippy -D warnings` 失败；按 `#[cfg(test)]` 收敛。
+- 真实环境（仅自发自收，`EAS_PASSWORD` 经 stdin 注入脚本、不写文件/日志）：Windows release 执行 `reply <orig> --id --bcc <自身> --dry-run --json`（未缓存线程头：`threading_unavailable=true`）通过；自发原邮件后 `send --reply-to`、`draft new --reply-to` → `export` 草稿 MIME → `draft edit` → `export` → `draft send` → 收件箱回读、以及 `reply <orig> --id --bcc <自身>` 真发（原发件人为自身时以显式 Bcc 发往自身）全部 exit 0；导出原邮件与原回复/草稿/发送后邮件的原始 MIME，逐项断言 `In-Reply-To` 等于原 Message-ID、`References` 等于 `[原 Message-ID]`（草稿 Add、edit、send 后均保留；`reply` 输出 `to=[]`、`bcc_count=1`、线程头正确）。
+- 清理：4 封测试邮件（原邮件、`send --reply-to` 回复、`draft send` 邮件、`reply` 真发邮件）均 `--permanent` 删除，`item_status=1`、`local_update=deleted`；sync 后 Inbox/Drafts/Sent/Trash 搜索 `P14win` 均为 0。基线 8 封草稿 server_id 仍在（测试期间另一并行任务新增 1 封 `EAS-SPIKE-P13-*` 测试草稿，非本次创建，未触碰）；Inbox 187→187、Sent 12、Trash 0。Windows 临时源码/构建/导出目录与测试脚本已清理。
 
 ---
 
