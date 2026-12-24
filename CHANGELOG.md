@@ -62,7 +62,7 @@
 
 ### 修复
 
-- S/MIME 内层附件文件名 RFC 2047 解码：解析 `Content-Disposition` 的 `filename`/`filename*` 与 `Content-Type` 的 `name` 时解码 encoded-word（B/Q 编码、相邻 encoded-word 间线性空白按 RFC 2047 忽略、UTF-8/Latin-1）；非法或未知编码保持原值，`--agent` 与 `--open` 使用解码后的文件名（预览扩展名/三校验判定同步生效）；补内层 MIME 单测并验证真实加密邮件中文附件名。
+- S/MIME 内层附件文件名 RFC 2047 解码：解析 `Content-Disposition` 的 `filename`/`filename*` 与 `Content-Type` 的 `name` 时解码 encoded-word（B/Q 编码、相邻 encoded-word 间线性空白按 RFC 2047 忽略、UTF-8/Latin-1）；非法或未知编码保持原值，`--agent` 与 `--open` 使用解码后的文件名（预览扩展名/三校验判定同步生效）；补内层 MIME 单测并验证真实加密邮件中文附件名，`--open` 头栏显示/预览文件命名复验通过。
 - Windows 预览与测试兼容（P15，`609d9fa`）：受保护 DACL 校验归一化 `D:PAI`（仍要求 `P`）、临时文件句柄改用 `FILE_READ_ATTRIBUTES`、清理检查补 `SYNCHRONIZE`、相对根句柄重命名改用 `NtSetInformationFile`；detached 验签测试在 Windows 支持注入测试 `pfx_path`。
 - 账号与本地状态加固：`--id` 仅当前账号范围解析（共享 DB 仍按账号隔离）；隐藏 Bcc 邮件头输出 `[redacted]`；附件下载增加并发锁、备份/回滚与完整消息身份复查；本地状态变更使用原子事务；修正部分错误提示。
 - S/MIME 收信：opaque attached `smime.p7s`（`signed-data` 内嵌 eContent，含 BER 不定长编码）始终以内嵌内容验签并提取正文，不再因服务器提供外部 `body_text` 而跳过 opaque 验签；内嵌正文为空/仅附件时也不再回退展示缓存的外部正文或 `read --html` 的缓存 HTML；解密后的内层载荷（含内层 opaque signedData，即使正文为空/仅附件）同样作为权威正文来源。
