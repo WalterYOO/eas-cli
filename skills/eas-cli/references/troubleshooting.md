@@ -234,41 +234,75 @@
     （`relocated` 为原消息 id、`merged` 为保留消息 id、`deleted` 为 null），human 输出对应附加
     `(message <id>)`。
 
-### 读信 Fetch 与 HTML
+### 读信 Fetch、HTML 与 P15 模式
 
-- 默认纯文本读信的 Fetch 条件：`--fetch` 或 `body_state != full` 时才需要取纯文本；若已有非空
-  `body_text` 且无需 Fetch，直接本地返回。纯文本为空/缺失、无需取纯文本、但已有完整 HTML 缓存
-  （`body_html` 非空且 `html_state == full`）时直接本地 HTML→文本转换（`html_fallback_used=true`），
-  **不联网、不取凭据**。
-- `--html` 在 `--fetch` 或 `html_state != full` 时需要 Fetch HTML；`--html --fetch` 会先强制取纯文本
-  再强制取 HTML。已知 S/MIME 加密邮件的自动路径（非 `--fetch`）跳过相应 Fetch：默认路径写
-  `fetch_warning`（或 `html_fetch_warning` 若 HTML 阶段），`--html` 自动路径写
-  `html_fetch_warning`（不是普通 `fetch_warning`）。
-- 正文/HTML Fetch 失败（网络、协议/解析，以及 Fetch 期间 HTTP 401/403 映射的 `Error::Auth`）：
-  不论本地有无内容，都只在 stderr 写 `eas-cli: warning: ...` 并退出 0，JSON 中为 `fetch_warning` /
-  `html_fetch_warning`；本地无内容时可能展示空正文或回退到已缓存 HTML。`--fetch` 强制 Fetch 与自动
-  Fetch 走同一降级逻辑。这不是一般命令的 HTTP 401/403 → 退出 3。
+- **P15 模式（默认 human / `--agent` / `--open`）的 Fetch 条件**：
+  - 非 S/MIME 与顶层 detached 签名：`body_html` 缺失/为空或 `html_state != full` 时，即使
+    `body_text` 非空也会 ItemOperations Fetch HTML（`BodyPreference Type=2`）并缓存；纯文本邮件走
+    文本路径（`--fetch` 或 `body_state != full`）。
+  - 顶层加密或顶层 opaque signedData 使用权威内层 MIME（`InnerMime`），绝不发外层 Type=2，也不
+    回退外层缓存正文/HTML；顶层 detached 签名走外层正文并展示验签状态。
+  - `--fetch`：非 S/MIME/顶层 detached 强制重取外层 Type=2（detached 重新验签）；顶层加密/opaque
+    绕过本地 S/MIME 附件缓存，重新 Fetch `smime.p7m`/opaque `smime.p7s` 并重新解密/验签。重取或
+    解密失败时保留旧附件结果 + warning，否则输出 S/MIME 错误/warning（均退出 0），且绝不回退外层
+    缓存正文/HTML。
+  - Fetch 失败（网络、协议/解析、Fetch 期间 HTTP 401/403）或凭据解析失败：本地有可展示内容则
+    warning + 退出 0 展示本地内容；本地无内容按认证错误退出。`--fetch` 与自动 Fetch 同一降级逻辑。
+- **旧模式（`--html` / `--json` / `--html --json`）保持旧 Fetch 语义**：
+  - 默认纯文本读信仅在 `--fetch` 或 `body_state != full` 时取纯文本；已有非空 `body_text` 且无需
+    Fetch 直接本地返回。纯文本为空/缺失、无需取纯文本、但已有完整 HTML 缓存（`body_html` 非空且
+    `html_state == full`）时本地 HTML→文本（`html_fallback_used=true`），不联网、不取凭据。
+  - `--html` 在 `--fetch` 或 `html_state != full` 时 Fetch HTML；`--html --fetch` 先强制取纯文本再
+    强制取 HTML。已知 S/MIME 加密邮件的自动路径（非 `--fetch`）跳过相应 Fetch：默认路径写
+    `fetch_warning`（HTML 阶段写 `html_fetch_warning`），`--html` 自动路径写 `html_fetch_warning`。
+  - Fetch 失败（网络、协议/解析、HTTP 401/403）不论本地有无内容都 stderr warning + 退出 0，JSON 为
+    `fetch_warning` / `html_fetch_warning`；实际上 P15 新路径也沿用同一降级思路。
 - 凭据解析阶段 Auth 失败（解析密码/系统凭据库）：本地有可展示内容（非空正文、已缓存 HTML 或本地
   可读 S/MIME 附件）时降级为 warning + 退出 0 并展示本地内容；本地**无**任何可展示内容时返回错误
   （退出 3）。
-- **S/MIME 阶段在正文阶段之后**：`read`/`smime show` 先执行正文 Fetch；若正文阶段直接返回错误
+- **S/MIME 阶段在正文阶段之后**：`read`/`smime show` 先执行正文获取；若正文阶段直接返回错误
   （例如凭据解析 Auth 失败且无本地可展示内容，退出 3；或目标解析/正文阶段身份复查失败，退出 1），
   不会进入 S/MIME 附件降级。只有正文阶段通过后，S/MIME 附件的凭据解析失败、Fetch 失败（含 Fetch
   期间 HTTP 401/403）或身份复查错误才会降级为 `smime.status=unverified` + `smime.error`、退出 0。
-  S/MIME 附件本地已有可读 `smime.p7m`/`p7s` 时不解析凭据、不联网。严格离线只用
-  `show`/`list`/`search`/`attachments`（或确认正文/HTML 无需 Fetch 且本地已有可读 S/MIME 附件时用
-  `smime show`）。
+  S/MIME 附件本地已有可读 `smime.p7m`/`p7s` 时不解析凭据、不联网；解密后的 `InnerMime` 仅内存
+  持有（`MAX_MIME_DEPTH=16`、`MAX_MIME_PARTS=1000`、`MAX_MIME_TOTAL_BYTES=64 MiB`）。严格离线只用
+  `show`/`list`/`search`/`attachments`（或确认正文/HTML 无需 Fetch、本地已有可读 S/MIME 附件且
+  `--open` 无需取 CID 图片时用 `read`/`smime show`）。
+- **`--agent` 看起来没有格式化/缺 HTML**：这是预期，输出 `eas-blocks-v1` 结构化 blocks，不放原始
+  HTML/ANSI；`smime` 是独立投影（不含 `body_text`，正文在 `body.blocks`）。需要旧 JSON 字段用
+  `--json`（或 `--html --json`）。
+- **内嵌图不显示 `[内嵌图片: ...]` 或 `--open` 出现占位**：默认 human 不联网取图；`--open` 优先
+  本地缓存，否则 Fetch CID 图片并需通过魔数识别（PNG/JPEG/GIF/WebP），S/MIME 内层还要与
+  `InnerPart.mime` 一致。超过 100 张、单张 10 MiB、总计 50 MiB 或取回/识别失败显示占位 + warning，
+  不阻断页面（退出 0）。`--allow-remote` 仅恢复 HTTPS 远程图片；普通 HTTP/`file:` 永不加载。
+- **`--open` 远程图片被拦截**：默认远程图片保留为 `data-eas-remote-src` 占位并 warning；需要加载
+  HTTPS 图片才加 `--allow-remote`（仍禁脚本/外部 CSS/字体）。
+- **`--open` 附件链接不可点击**：普通 DB 附件 fail-closed 不生成 `a href`，按清单提示
+  `eas-cli download --id <message_id> <attach-id>`；S/MIME 内层附件仅 MIME/扩展名/魔数三者一致的
+  raster 图片可点击，其余写 `attachment-<n>.bin` 无链接。`download` 不寻址内层附件（从预览目录取）。
+- **`timed out waiting for preview lock ... after 30s`**：另一个进程正在刷新同一账号/消息预览，或
+  上次异常留下锁；锁为 `.locks/<key>.lock` 的 OS 锁，进程退出会自动释放，等待 30 秒超时后退出 1，
+  不会破坏已有预览目录。稍后重试即可。
+- **`--open` 没弹出浏览器但命令退出 0**：stdout 为 `preview: <绝对路径>`（含 `failed to open
+  browser` warning），表示预览已生成但启动器失败/无桌面会话；手动打开该 `index.html`。成功时为
+  `opened: <绝对路径>`。`--open --print-path` 只打印绝对路径、不启动浏览器。
+- **预览目录/清理**：位于 `<数据目录>/preview/<account_hash>/<message_id>-<server_id_hash>/`，含
+  `index.html`、`body.html`、`.eas-cli-preview.json` 和 S/MIME 内层附件文件；启动时持锁清理 stale
+  `.tmp`、按 marker 恢复/删除 `.old`，并删除超过 7 天且 marker 校验通过的最终目录。不要手工改
+  marker 或目录结构；可整体删除 `preview/`（下次重新生成）。Unix 权限 0700/0600，Windows 受保护
+  DACL 并拒绝 symlink/junction/reparse point；`D:PAI` vs `D:P` 已归一化，仍要求受保护标记 `P`。
 - `... fetched body ... is truncated ... keeping partial content`：`truncated=true`，正文标记
   `partial`，不会标记 `full`，保留本地已有内容。
-- `... is S/MIME encrypted; skipping body fetch ...` / `skipping HTML body fetch ...`：自动路径不请求
-  加密邮件正文；这是预期行为，用 `read`/`smime show` 走 S/MIME 解密。
+- `... is S/MIME encrypted; skipping body fetch ...` / `skipping HTML body fetch ...`：旧模式自动
+  路径不请求加密邮件外层正文；P15 模式改为使用权威内层 MIME/重新取 p7m，不再针对外层正文报此
+  warning（`--fetch` 的取回失败仍按上述降级）。
 - `server returned body type N instead of HTML (2) ...`：服务器未返回 HTML，保留原 HTML 状态并
   warning。
 - `read --html` 看起来内容很少或为空：可能是纯图片/无文字 HTML，转文本为空；用 `read --html`
   查看原始 HTML 本身（或 `read --json` 看 `body_html`/`html_state`）。
-- `read --html` 未显示缓存 HTML：opaque signedData 或成功解密的内层载荷为权威正文时，human
-  输出（含 `--html`）只显示 `smime.body_text`，为空显示 `(empty body)`，不回退缓存正文/HTML；
-  JSON 顶层 `body_html`/`body_text` 仍是本地缓存值。
+- `read --html` 未显示缓存 HTML：opaque signedData 或成功解密的内层载荷为权威正文时，旧 human 输出
+  （含 `--html`）只显示 `smime.body_text`，为空显示 `(empty body)`，不回退缓存正文/HTML；JSON 顶层
+  `body_html`/`body_text` 仍是本地缓存值。P15 模式改用 `InnerMime`，见 `smime.md`。
 
 ### 目录/数据库
 
@@ -318,11 +352,12 @@
   0 时（含只有未监听 folder 变化），循环模式短退避 1s，`--once` 输出 `no_changes` 事件
   （human `no changes`）并退出 0。`Status=1` 且 `--once` 同样输出 `no_changes` 退出 0；每个变化
   文件夹单独增量 sync（各自先做一次 FolderSync）。
-- **HTML 转换**：简化 HTML→文本（去 script/style、实体解码、块级换行、表格分隔）；纯图片/仅
-  `<img>` 且无文字的 HTML 可能转换结果为空。
-- **S/MIME 解密明文不落库**：每次 `read`/`smime show` 重新解密；解密内容不写入 `message.body_text`。
-  临时目录/文件 Unix 为 0700/0600、离开作用域清理；Windows 依赖当前用户 ACL
-  （`%TEMP%`/`%LOCALAPPDATA%`），不提供 Unix 式 POSIX mode。
+- **HTML 转换/展示**：P15 默认 human 用 AST 富文本，`--agent` 用结构化 blocks，`--open` 用净化后
+  原 HTML DOM；旧 `--html`/`--json` 仍走简化 HTML→文本（纯图片/仅 `<img>` 且无文字可能为空）。
+  `--open` 默认拦截远程图片、脚本/iframe/表单、非白名单 CSS 与普通附件链接，属预期安全行为。
+- **S/MIME 解密明文不落库**：每次 `read`/`smime show` 重新解密；解密内容与 P15 `InnerMime` 不写入
+  `message.body_text`/DB，`InnerMime` 仅内存持有。旧解密临时目录/文件 Unix 为 0700/0600、离开作用域
+  清理；Windows 依赖当前用户 ACL（`%TEMP%`/`%LOCALAPPDATA%`），不提供 Unix 式 POSIX mode。
 - **配置项**：`[sync]` 默认 3 个月（`filter_type=6`）、`window_size=25`、`max_pages=40`；达到
   `max_pages` 时输出 `hit_max_pages` 警告（human 提示再跑一次 `sync`，写 stdout 且被 `--quiet` 抑制）。
   `[smime] cert_thumbprint` 仅用于 Windows 原生证书库身份消歧。
@@ -337,9 +372,10 @@
 - **seq 漂移**：同步/标记/移动/删除后同一 seq 可能指向不同邮件；脚本请用 `--id` 或在操作前立刻
   解析。`--id` 按当前账号范围解析（不会跨账号），但同一数据目录共享 DB、`--config` 不隔离 DB；
   切换账号后本地数字 id 的语义要结合当前账号确认。
-- **`read` 离线条件**：默认读信仅在无需 Fetch（已有非空纯文本或可本地 HTML 回退等）时不联网；
-  正文阶段通过后 S/MIME 附件仍可能解析凭据并 Fetch（失败降级 `unverified`、退出 0）。严格离线用
-  `show`/`list`/`search`/`attachments`。
+- **`read` 离线条件**：P15 默认/`--agent`/`--open` 在 HTML 缺失或 `html_state != full` 时会 Fetch
+  HTML；`--open` 还可能在 CID 图片未缓存时 Fetch 图片。S/MIME 附件/内层与 `--fetch` 重取也可能
+  联网；旧 `--html`/`--json` 保持旧条件。严格离线用 `show`/`list`/`search`/`attachments`，或先
+  确认所需正文/HTML、S/MIME 附件、CID 图片均已本地缓存。
 - **S/MIME 证书错误与 Bcc**：`send` 的证书查找/校验相关错误会把隐藏 Bcc 地址替换为 `[redacted]`；
   可见收件人的地址/原因仍可能出现在 stderr，汇报时按需最小化。
 - **凭据与系统凭据库**：`EAS_PASSWORD` 非空时优先，否则 macOS 原生 Security framework 读 Keychain

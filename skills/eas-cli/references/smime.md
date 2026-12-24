@@ -102,6 +102,14 @@ human 显示 `S/MIME error: configuration error: ...`，命令仍退出 0；目�
     `signed content extracted with -noverify; certificate chain verification failed`。
 - MIME 正文（text/plain 优先，其次 text/html）解 base64/quoted-printable/charset 后作为
   `body_text` 展示。
+- **内层 MIME（P15 `InnerMime`）**：成功解密的内层载荷与 opaque signedData 的 eContent 会解析为
+  `InnerMime`（html/text/inline_parts/attachments），解析结果**仅内存持有**，不落临时文件、不写 DB；
+  限制 `MAX_MIME_DEPTH=16`、`MAX_MIME_PARTS=1000`、`MAX_MIME_TOTAL_BYTES=64 MiB`，超限/解析失败
+  给 warning 并按可用内容降级。默认 human、`--agent`、`--open` 使用内层 HTML/纯文本、CID 内嵌图与
+  内层附件；旧 `--html`/`--json`/`--html --json` 仍只使用旧的 `body_text`/`smime` 投影，语义不变。
+  内层附件在 `--agent` 中为 `source:"smime_inner"`、`id:null`、`index` 0-based；`--open` 对
+  三校验（MIME/扩展名/魔数一致）通过的 raster 图片写 `attachment-<n>.<ext>`，其余写
+  `attachment-<n>.bin` 且不生成链接；`download` 不寻址内层附件。
 
 ### 签名邮件（`smime.p7s`）
 
@@ -121,7 +129,11 @@ human 显示 `S/MIME error: configuration error: ...`，命令仍退出 0；目�
   `body_state` / `local_path`）。
 - 权威正文（opaque signedData 或成功解密的内层载荷）展示时不回退消息缓存正文/HTML：`read`
   （含 `--html`）与 `smime show` 的 human 正文只显示 `smime.body_text`（空则 `(empty body)`）；
+  P15 模式（默认 human/`--agent`/`--open`）以 `InnerMime` 为权威来源（HTML/纯文本/CID/内层附件）；
+  旧 `--html`/`--json`/`--html --json` 的展示与 JSON 字段保持旧语义（均不回落外层缓存正文/HTML）；
   JSON 顶层 message 字段仍为本地缓存值，内部标记 `body_authoritative` 不输出到 JSON。
+- `--agent` 的 `smime` 是独立投影 `{kind,status,backend,signer,warning,error}`（不含 `body_text`，
+  正文统一在 `body.blocks`）；旧 `--json` 的 `smime` 对象结构（含 `body_text` 等）不变。
 - 正文阶段通过后的 S/MIME 处理失败不崩溃：`read`/`smime show` 仍输出状态与脱敏错误，退出码 0
   （消息本身找不到/不是 S/MIME/正文阶段直接错误如凭据解析 Auth 失败且本地无可展示内容等前置错误除外；
   正文/HTML Fetch 失败本身按 warning 降级、退出 0）。

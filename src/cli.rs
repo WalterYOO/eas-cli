@@ -180,14 +180,15 @@ pub enum Command {
         limit: u32,
     },
 
-    /// 读取邮件（默认按文件夹内顺序序号，1 = 最新）；正文不全时自动 ItemOperations Fetch 全文
+    /// 读取邮件（默认按文件夹内顺序序号，1 = 最新）；默认终端富文本，--agent 结构化 JSON，--open 本地预览
     ///
     /// 默认位置参数为顺序序号（默认收件箱或 -f 指定文件夹，按 received_at DESC, id DESC 排名）。
     /// --id 时按原有规则解析：纯数字优先本地 message id，否则 ServerId 唯一前缀（不唯一时
     /// 报错并列出候选）。--latest 直接读当前文件夹最新一封（--reverse 取最旧一封）。
-    /// 纯文本正文缺失/为空时默认自动 Fetch HTML（BodyPreference Type=2）并转成可读文本；
-    /// --html 显示原始 HTML 正文（先读本地缓存，html_state != full 或 --fetch 时联网刷新；
-    /// --html --fetch 同时刷新纯文本与 HTML）。
+    /// 默认 human 从 HTML 解析终端富文本；--agent 输出 schema v1 JSON；--open 生成并打开本地
+    /// 预览页（--allow-remote 放行 HTTPS 图片，--print-path 只打印 index.html 路径）。
+    /// --html/--json 保持旧原始 HTML/JSON 语义（--html --fetch 同时刷新纯文本与 HTML）；
+    /// 非 S/MIME 与顶层 detached 签名在 HTML 缺失/未完整时自动 Fetch BodyPreference Type=2。
     Read {
         /// 顺序序号（默认，1 = 文件夹内最新）；--id 时为本地 message id 或 ServerId 唯一前缀
         #[arg(

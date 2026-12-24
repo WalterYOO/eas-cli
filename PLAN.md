@@ -25,7 +25,7 @@
 | P12 | EML 导出（原始 MIME） | ✅ **完整验收通过**（macOS 2026-12-23；Windows 4090-1wt 2026-12-24） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（`draft import` / `send --eml`） | ✅ **已完成**（13a/13b/13c，macOS 2026-12-24；Windows 4090-1wt 功能验收通过 2026-12-24；整仓 Windows 门禁阻塞已由 P15 兼容修复 `609d9fa` 解除） | 两命令强制校验 From（不符/缺失/多个/非法拒绝，`--fix-from` 显式修正）；`draft import` 原始 MIME 建草稿并持久保护，`send --eml` 原始 MIME 单次 SendMail；离线 989 测试与 macOS/Windows 自发自收验收通过，测试数据已清理 |
 | P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | ✅ 已完成（P14a/P14b/P14c + Windows 兼容验收，2026-12-24） | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，S/MIME 签名/加密保留线程头，测试邮件清理无残留 |
-| P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 🔄 15a–15f 已完成并合并（15c–15f 九轮 Codex 复审+集成复审）；Windows 兼容验收通过 2026-12-24（`609d9fa`）；15g 文档与其余真实验收待收尾 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
+| P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 🔄 15a–15f 已完成并合并（15c–15f 九轮 Codex 复审+集成复审）；Windows 兼容验收通过 2026-12-24（`609d9fa`）；15g 文档已补齐（2026-12-24），其余真实验收待收尾 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）与 P11（复用草稿 Add/本地缓存流程）；13a/13b/13c 均已完成（2026-12-24）。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P14 依赖 P5（发信）、P8（S/MIME）与 P11（草稿基线，尤其 `draft edit/send` 与 P11b 修复）；P14a（只读协议确认）已完成，P14b（开发 worker 离线实现）在 P11b 基线就绪后开始，P14c（主控真实验收）在集成后执行。P15 依赖 P3/P4/P8（读信/附件/S/MIME 管线），不依赖 P11/P12/P14：15a（`smime.rs` 内层 MIME）与 15b（`html_doc.rs` 独立模块）可并行；涉及 `cli.rs`/`main.rs`/`service/read.rs` 的 15c–15f 基于当前 main 串行合入冲突文件；P15 不新增 SQLite schema（沿用当前 main schema）。
 
@@ -955,7 +955,7 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 ## P15 · 读信展示双模式（human / `--agent`）+ `--open` 可视化预览
 
 设计依据：[DESIGN.md](DESIGN.md) §6.1（read 双模式与 `--open`）、§6.1.6（S/MIME 内层 MIME）、§8.1、§3.1/§3.2（模块与依赖）、§2（正文承载格式抽样）。
-状态：**设计已定并经七轮 Codex 审查（2026-12-23）；15a–15f 已完成并合并（15c–15f 经九轮 Codex 复审及集成复审）；Windows 兼容验收通过 2026-12-24（`609d9fa`）；15g 文档与其余真实验收待收尾**。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
+状态：**设计已定并经七轮 Codex 审查（2026-12-23）；15a–15f 已完成并合并（15c–15f 经九轮 Codex 复审及集成复审）；Windows 兼容验收通过 2026-12-24（`609d9fa`）；15g 文档已补齐（2026-12-24：README / `skills/eas-cli/*` / CHANGELOG / PLAN / `docs/eas-notes.md`），其余真实验收待收尾**。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
 历史清理边界：真实 spike 邮件主题片段已从工作树移除（DESIGN §8.1 改为 `<redacted-subject>`，自 `aae4bee` 起生效），但其原文仍存在于 main 基线 `3ddf584` 及更早历史，以及本 P15 分支脱敏前提交 `e5db62d`、`efc5a51`、`d94a06a` 的 DESIGN.md 历史中。本轮按约定不重写历史；彻底清除需用户批准并重写所有受影响历史及引用，本文不复述主题内容。
 
 实现前置（协调者，联网）：
@@ -1022,7 +1022,7 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 
 ### 15g 文档与验收
 
-- 协调者在代码集成后更新 README / `skills/eas-cli/*` / CHANGELOG：`read` 默认输出变更、`--agent` schema v1、`--open`/`--allow-remote`/`--print-path`、模式兼容矩阵（含 `--html --json` 保持旧语义）、Fetch 策略、S/MIME 内层附件获取方式、预览目录生命周期；开发 worker 不改文档。
+- [x] 协调者在代码集成后更新 README / `skills/eas-cli/*` / CHANGELOG：`read` 默认输出变更、`--agent` schema v1、`--open`/`--allow-remote`/`--print-path`、模式兼容矩阵（含 `--html --json` 保持旧语义）、Fetch 策略、S/MIME 内层附件获取方式、预览目录生命周期；开发 worker 不改文档。（2026-12-24 已完成：README、`SKILL.md`、`references/commands.md` / `smime.md` / `troubleshooting.md`、CHANGELOG、PLAN、`docs/eas-notes.md`）
 - 离线验收（开发 worker）：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；测试不联网、不用真实凭据/真实邮件，夹具脱敏/合成。
 - 真实环境验收（主控，联网，抽样）：普通 HTML 邮件（含表格/内嵌图）、纯 HTML-only、纯文本通知、S/MIME 加密（含 HTML/内嵌图/普通附件）与签名邮件各至少 1 封，核对：
   - 默认 `read` 终端富文本可读、CJK 表格对齐、内嵌图占位、S/MIME 状态/退出码正确；非空 `body_text` 但缺 HTML 的邮件能触发 Fetch；
@@ -1037,7 +1037,7 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 - 离线门禁（当前 main `609d9fa`，独立目录 + 本机离线 vendor；Strawberry OpenSSL 因编译期 `OPENSSLDIR` 损坏需 `OPENSSL_CONF=NUL`）：`cargo fmt --all -- --check`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked`、`cargo build --release --offline --locked`、`cargo test --offline --locked`（单元 925 + CLI 28）全通过；`eas-cli.exe --version` 与 `read --help` 正常。
 - 修复并提交 Windows 兼容问题（`609d9fa`）：接受 Windows 返回的 `D:PAI(...)` 受保护 DACL（仍要求 `P` 保护标志）并补单测；私有临时文件句柄补 `FILE_READ_ATTRIBUTES`、清理复核句柄补 `SYNCHRONIZE`；相对根句柄重命名改用 `NtSetInformationFile(FileRenameInformation)`；detached 验签测试在 Windows 强制走可注入 openssl 命令分支。
 - 真机离线/降级验证（release exe，SSH 非交互、无凭据）：`read 6` 默认 human、`read 6 --agent`、`read 14 --agent`（S/MIME signed，无凭据时 `unverified` + warning）exit 0；`read 6 --open --print-path` 输出单行 `index.html` 绝对路径；预览目录生成 `index.html`/`body.html`/`.eas-cli-preview.json`，marker 的 account/message/server hash 与目录一致；`icacls` 仅当前用户/SYSTEM/Administrators（目录 OI/CI 继承、文件无继承）；重复生成后无 `.tmp`/`.old`；`read 6 --open` 经 `ShellExecuteW` 实际拉起 Chrome 并输出 `opened:`；HTML 缺失/凭据解析失败均按降级路径 warning + exit 0。
-- 交互桌面会话（用户执行）：`read 6 --open`、`read 6 --open --allow-remote`、`read 6 --agent`、`read 14 --agent`、`read 6 --open --print-path` 完成。主控复核消息 6 在线预览产物：`body.html` 245173 B（在线 HTML 已 Fetch）、1 张 `data:image/` 内嵌图、0 个 `<script>`/`<iframe>`、CSP 存在；`index.html` 含 `sandbox=""` 的 `mail-body` iframe；预览目录 3 个文件、无 `.tmp`/`.old`。Windows 本机 `CurrentUser\My` 证书库为空，S/MIME 加密邮件未在本机解密验收（由离线测试与 P10 原生证书库验收覆盖）。临时测试目录、预览目录与浏览器进程待清理。
+- 交互桌面会话（用户执行）：`read 6 --open`、`read 6 --open --allow-remote`、`read 6 --agent`、`read 14 --agent`、`read 6 --open --print-path` 完成。主控复核消息 6 在线预览产物：`body.html` 245173 B（在线 HTML 已 Fetch）、1 张 `data:image/` 内嵌图、0 个 `<script>`/`<iframe>`、CSP 存在；`index.html` 含 `sandbox=""` 的 `mail-body` iframe；预览目录 3 个文件、无 `.tmp`/`.old`。Windows 本机 `CurrentUser\My` 证书库为空，S/MIME 加密邮件未在本机解密验收（由离线测试与 P10 原生证书库验收覆盖）。已清理：7 个本次拉起的 Chrome 进程、`eas-cli-p15*`/`p15-win-offline*`/tar 包/脚本/`win-p15-list.json` 与预览目录（含空 preview 根），原 `%USERPROFILE%\eas-cli` 未动；本地 `/tmp` 新建临时文件已删。
 
 **验收记录（2026-12-24）**：`reply --dry-run`（未缓存/已缓存线程头两种分支，plain/html）通过；自发原邮件 + `send --reply-to` 回读 MIME 确认 `In-Reply-To` 与原 Message-ID 一致、`References` 符合算法（含原 References 非空链）；`draft new --reply-to` Add 后、`draft edit` 后、`draft send` 后 MIME 均保留线程头；`--sign`（临时合成 pfx，stdin 密码）外层/内层与 `--encrypt`（`security cms` 解密内层）均保留线程头；6 封测试邮件已永久删除，Drafts 基线 8 封 server_id 不变，Inbox/Drafts/Sent/Trash 无 `P14c` 残留，临时 pfx 已删除；`reply` 真发因无第二个自有地址未执行（发送路径由 `send --reply-to` 共管与离线 mock 覆盖）。
 

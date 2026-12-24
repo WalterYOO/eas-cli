@@ -9,6 +9,11 @@
 
 ### 新增
 
+- 读信展示与本地预览（P15）：
+  - 默认 human 改为终端富文本（AST：段落/列表/表格/引用/代码/链接/内嵌图占位，ANSI 仅 TTY 且受 `NO_COLOR` 控制，输出前净化控制字符与 ESC/CSI/OSC）；新增 `--agent` 输出稳定结构 JSON `eas-blocks-v1`（schema v1，`paragraph/list/table/image/code` blocks、`links`、`attachments`、`inline_images`、独立 `smime` 投影、`warnings`、`truncated`）；新增 `--open` 生成 `<数据目录>/preview/...` 并在浏览器打开（头栏 + iframe `sandbox=""` + CSP + DOM/CSS allowlist 净化，默认拦截远程图片 `data-eas-remote-src`，`--allow-remote` 仅放行 HTTPS；内嵌 CID 图片需魔数识别并受数量/体积上限约束，普通附件 fail-closed 无链接，S/MIME 内层附件三校验 raster 图片可点击，其余写 `.bin`）。兼容矩阵：`--agent` 与 `--json/--html/--open` 互斥，`--open` 与 `--json/--agent/--html` 互斥，`--allow-remote/--print-path` 需配 `--open`；旧 `--html`/`--json`/`--html --json` 语义保留。
+  - P15 模式 HTML Fetch 策略：非 S/MIME 与顶层 detached 在 `body_html` 缺失/为空或 `html_state != full` 时即使 `body_text` 非空也 Fetch HTML；顶层加密/opaque signedData 使用权威内层 `InnerMime`（HTML/纯文本/CID/内层附件，仅内存、深度/数量/64 MiB 上限），不构造外层 Type=2，失败也不回退外层缓存正文/HTML；`--fetch` 对非 S/MIME/detached 强制重取外层，对加密/opaque 绕过本地缓存重取 p7m/opaque p7s；旧模式行为不变。
+  - 预览生命周期与安全：原子临时目录/替换/回滚、持久锁文件 + OS 排他锁（30 秒超时 exit 1）、启动清理 stale `.tmp`/`.old` 与 7 天过期目录（marker 校验）、Unix 0700/0600 / Windows 受保护 DACL 并拒绝 reparse point；浏览器启动成功 `opened: <path>`，失败 `preview: <path>` + warning exit 0，`--print-path` 仅打印绝对路径；`download` 不寻址 S/MIME 内层附件。
+  - 文档同步：README、`skills/eas-cli/SKILL.md`、`references/commands.md` / `smime.md` / `troubleshooting.md` 补充 P15 模式、schema、Fetch 策略、预览安全与排障说明。
 - 回复功能（P14b）：
   - 新增 `eas-cli reply <TARGET>`（直接回复并发送）与 `send --reply-to <LOCAL_ID>` / `draft new --reply-to <LOCAL_ID>`（按本地 `message.id` 自动推导 `Re:` 主题、Reply-To/From 收件人、引用正文与 `In-Reply-To`/`References`）；`--all`、`--no-quote`、S/MIME、附件与显式覆盖（含显式空串）支持；`reply` 不接受 `--to/--cc/--subject`（需覆写用 `send --reply-to`）。
   - 原邮件线程头不在 Sync 字段中：需要时按需 ItemOperations MIME Fetch 单封原邮件（`AirSync:MIMESupport=2` + `BodyPreference Type=4`，`TruncationSize=500_000`；响应严格 Status/Type/UTF-8/头体分隔校验，64 MiB 限长读取且不回显响应内容），缓存到 schema v4 的 `internet_message_id`/`in_reply_to`/`references_header`/`reply_to_addr` 四列（v3→v4 自动幂等迁移；sync upsert 保留；`list/search/show` 不输出）。`--dry-run` 零网络/零凭据/零缓存写入，并输出 `threading_unavailable`/warnings。
@@ -56,6 +61,7 @@
 
 ### 修复
 
+- Windows 预览与测试兼容（P15，`609d9fa`）：受保护 DACL 校验归一化 `D:PAI`（仍要求 `P`）、临时文件句柄改用 `FILE_READ_ATTRIBUTES`、清理检查补 `SYNCHRONIZE`、相对根句柄重命名改用 `NtSetInformationFile`；detached 验签测试在 Windows 支持注入测试 `pfx_path`。
 - 账号与本地状态加固：`--id` 仅当前账号范围解析（共享 DB 仍按账号隔离）；隐藏 Bcc 邮件头输出 `[redacted]`；附件下载增加并发锁、备份/回滚与完整消息身份复查；本地状态变更使用原子事务；修正部分错误提示。
 - S/MIME 收信：opaque attached `smime.p7s`（`signed-data` 内嵌 eContent，含 BER 不定长编码）始终以内嵌内容验签并提取正文，不再因服务器提供外部 `body_text` 而跳过 opaque 验签；内嵌正文为空/仅附件时也不再回退展示缓存的外部正文或 `read --html` 的缓存 HTML；解密后的内层载荷（含内层 opaque signedData，即使正文为空/仅附件）同样作为权威正文来源。
 - Windows 代码审查修复（三轮及复审补漏）：补齐证书链 emailProtection/无 EKU 语义、自签根 CA 分类、内嵌中间证书、签名失败/链状态校验与自动根更新禁用、CMS 解码失败 fail-closed、多签名者拒绝、错误码细分（含 `CRYPT_E_NO_DECRYPT_CERT`/`CRYPT_E_NO_SIGNER`）、创建时受保护 DACL 与目录继承、既有文件 ACL 收紧拒绝 reparse point、附件目录与显式 `-o`（含相对路径基于当前目录展开）祖先 junction 检查、显式输出路径结尾分隔符、Windows `--pfx-pass-stdin` 所有模式一致校验、终端 Ctrl handler 与清理顺序、运行时测试 RAII 清理及私钥容器残留校验、BER 跨层深度限制与负向测试。

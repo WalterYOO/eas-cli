@@ -152,44 +152,140 @@
 
 ## read
 
-`eas-cli read [TARGET] [--id] [--latest [--reverse]] [-f/--folder <NAME>] [--fetch] [--html]`
+`eas-cli read [TARGET] [--id] [--latest [--reverse]] [-f/--folder <NAME>] [--fetch] [--html | --agent | --open [--allow-remote] [--print-path]]`
 
 - `TARGET`：默认 seq（文件夹内 1 = 最新）；非数字/0/负数报 `invalid input`；越界报
   `configuration error`（`message sequence N not found ...`）；均退出 1，不是 2。
   `--id` 时在当前账号范围内解析本地 message id（纯数字优先）或 ServerId 唯一前缀，忽略 `-f`；其他
   账号消息视为未找到。`--latest` 取当前文件夹最新；`--reverse` 必须配 `--latest` 并取最旧。
   `--latest` 与 `TARGET`/`--id` 冲突（退出 2）。
-- 正文/HTML Fetch（ItemOperations，幂等）：
-  - 默认模式：
-    - `--fetch` 或 `body_state != full` 时 Fetch 纯文本（即使本地已有非空正文，只要 `body_state`
-      非 `full` 也会 Fetch）。
-    - 不需要纯文本 Fetch 且本地正文非空 → 直接使用本地内容，不取凭据、不联网。
-    - 本地正文为空/缺失时：若 `body_state == full`、`html_state == full` 且本地 `body_html` 非空，
-      直接本地 HTML→文本（`html_fallback_used=true`），**不联网、不取凭据**；否则若
-      `html_state != full`，Fetch HTML（`BodyPreference Type=2`）并转可读文本回填 `body_text`；
-      若也不需要 Fetch，则直接返回本地空内容，不联网。
-    - 已知 S/MIME 加密邮件的自动（非 `--fetch`）路径跳过正文 Fetch，保留现状态并写
-      `fetch_warning`（`--fetch` 强制请求）。
-  - `--html`：`--fetch` 或 `html_state != full` 时 Fetch HTML 并缓存，不转换文本；`--html --fetch`
-    同时强制刷新纯文本与 HTML。`html_state == full` 且非 `--fetch` 时不 Fetch、不取凭据。已知加密
-    邮件在需要 Fetch 且自动（非 `--fetch`）时跳过 HTML Fetch，保留 HTML 状态并写
-    **`html_fetch_warning`**（不是普通 `fetch_warning`）；`--fetch` 会强制请求。
-  - Fetch 失败（网络、协议/解析，以及 Fetch 期间 HTTP 401/403 映射的 `Error::Auth`）/截断/空 Data：
-    不论本地有无内容都不失败（退出 0），在 stderr 打 `eas-cli: warning: ...`（JSON 为 `fetch_warning` /
-    `html_fetch_warning`）；保留本地已有内容，本地无内容时可能展示空正文或回退到本地 HTML。截断
-    内容只标记 `partial`。`--fetch` 强制 Fetch 与自动 Fetch 走同一降级逻辑。
-- 凭据与离线条件（两条独立路径，**正文阶段先执行**）：
+- **模式兼容矩阵**（未列出的组合退出 2）：
+  - 默认（无展示 flag）= P15 human 终端富文本；
+  - `--agent` 单独使用即输出 schema v1 JSON（与 `--json`/`--html`/`--open` 互斥，全局 `--json` 也互斥）；
+  - `--open` 可与 `--allow-remote`、`--print-path` 组合（与 `--json`/`--agent`/`--html` 互斥；后两者
+    仅与 `--open` 同用）；
+  - `--html` 单独使用 = 旧原始 HTML 输出；**`--html --json` 必须保留旧语义**（旧 JSON，含 `body_html`）；
+  - `--json` 单独使用 = 旧原始 JSON；`--fetch`、`--id`、`-f`、`--latest/--reverse` 可与任一合法模式组合。
+- **默认 human（P15 终端富文本）**：
+  - 输出顺序：邮件头（主题/From/To/Cc/时间/S/MIME 状态/附件摘要）→ AST 正文 → 附件/内嵌图清单
+    → `Warnings:`（如有）。
+  - AST 正文：段落/列表/标题/强调用 ANSI 粗/斜/下划线/颜色/反显近似，`NO_COLOR` 禁用全部自身 ANSI；
+    链接 `文本 (URL)`；表格按终端宽度用 `unicode-width` 对齐 CJK，超宽先压缩/换行，仍超宽降级逐行
+    卡片并提示 `eas-cli read --open`；引用缩进/分隔；内嵌图占位 `[内嵌图片: 文件名]`（不联网取图）。
+  - 所有终端输出（主题/地址/正文/表格/链接/附件名/warning）先净化 C0/C1 控制字符与 ESC/CSI/OSC，
+    `NO_COLOR` 不替代净化；纯文本邮件按段落/等宽换行；S/MIME 状态与 warning 照常显示。
+- **`--agent`（schema v1，`body.format:"eas-blocks-v1"`）**：
+  - 独立使用即输出 UTF-8 JSON（无需 `--json`）；稳定排序、无 ANSI/原始 HTML/CSS；错误写 stderr，
+    stdout 不输出半截 JSON。
+  - 顶层字段：`schema_version`(1)、`id`、`folder`、`server_id`、`subject`、`from`、`to`、`cc`、
+    `date`（由 `received_at` 规范化为 RFC3339 UTC 或 `null`）、`body{format,blocks}`、`links`、
+    `attachments`、`inline_images`、`smime`、`warnings`、`truncated`。
+  - 地址：`{name,address}`（均可 null）；可解析时填解析结果，失败时 `name:null`、`address` 保留
+    trimmed 原文；缺失 `from` 为 `{name:null,address:null}`，数组为空。
+  - blocks：`paragraph{text}`、`list{ordered,items}`、`table{headers,rows,spans?}`（`headers` 可为空
+    数组；`rows` 二维字符串数组；`spans` 仅数据行合并源 `{row,col,rowspan,colspan}`，0-based 相对
+    剔除表头后的数据网格）、`image{name,content_id,alt}`（不内联 base64）、`code{text}`；所有 block
+    可带 `quoted:true`（引用历史）；不嵌套引用块；文本均经共享净化。表格上限/嵌套表降级/多行
+    `<thead>`/表头判定/引用识别规则见 `DESIGN.md` §6.1.2。
+  - 附件统一对象 `{id,name,size,inline,content_id,source,index}`：`source:"message"` 时 `id` 为本地
+    附件 id、`index:null`；`source:"smime_inner"` 时 `id:null`、`index` 为内层 0-based；`name` 缺失
+    时用 `attachment-<n>` 兜底；`inline_images` 仅正文实际引用的 `inline:true` 项，按出现顺序去重。
+  - `smime`：`null` 或独立投影 `{kind,status,backend,signer,warning,error}`（`signer` 为
+    `{subject,issuer,email}` 或 null；不含 `body_text`，正文统一在 `body.blocks`）；旧 `--json` 的
+    `smime` 结构（包含 `body_text` 等）不变。
+  - 兼容规则：破坏性变更（删除/改名/改类型/改语义/新增必填字段/改排序）必须递增 `schema_version` 并
+    同步升级 `body.format`；v1 内仅追加可选字段或新 block type，消费者应忽略未知字段、跳过未知
+    block type 而不崩溃。
+- **`--open`（本地可视化预览）**：
+  - 生成 `<数据目录>/preview/<account_hash>/<message_id>-<server_id_hash>/`：`index.html`（头信息栏：
+    主题/From/To/Cc/时间/S/MIME 状态/附件列表与大小/warnings，全部 HTML 转义）、`body.html`（净化后的
+    原 HTML DOM；纯文本用严格转义 `<pre>`）、`.eas-cli-preview.json` marker（`version`、`tool`
+    `eas-cli-preview`、`account_hash`、`folder_id`、`message_id`、`server_id`、`server_id_hash`、
+    `created_at`）；S/MIME 内层附件另写安全名 `attachment-<n>.<ext>` 或 `attachment-<n>.bin`。
+  - 结构/CSP：外壳用 `<iframe id="mail-body" sandbox="" src="body.html">` 隔离正文（无任何
+    `allow-*`）；外壳 CSP `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src
+    'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src
+    file:`，`body.html` CSP `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src
+    'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; frame-src
+    'none'`。
+  - 净化：DOM allowlist 剥离 `script`/`iframe`/`frame`/`object`/`embed`/`form`/`base`/`meta`/`link`/
+    `svg`/`math`/`template`/`noscript`、所有 `on*` 事件、`srcdoc`/`srcset`/`formaction`/`ping`/
+    `background`、`javascript:`/`vbscript:`；原始 HTML 自带 `data:` URL 一律剥离（仅保留 `cid:` 占位）；
+    `a href` 仅 `http`/`https`/`mailto` 并加 `rel`；`img` 仅允许 CLI 写回的 `data:image/(png|jpeg|
+    gif|webp)`（或 `--allow-remote` 的 https），禁止正文出现 `file:` 链接；CSS 仅保留安全声明白名单，
+    拒绝 `@import`/`url()`/`image-set()`/`expression()`/`behavior`/`javascript:`。
+  - 内嵌图片：取正文引用的 `cid:`（本地 `local_path` 优先，否则幂等 ItemOperations Fetch；需要时解析
+    凭据）按文件头魔数识别 PNG/JPEG/GIF/WebP 后内嵌 `data:image/...;base64,...`；S/MIME 内层 CID 还要
+    魔数与 `InnerPart.mime` 一致。上限：`MAX_INLINE_IMAGE_COUNT=100`（去重后唯一 CID）、
+    `MAX_INLINE_IMAGE_BYTES=10 MiB`（单张原始字节）、`MAX_INLINE_IMAGE_TOTAL_BYTES=50 MiB`（累计原始
+    字节）；超限/识别失败/SVG/取回失败显示占位 + warning，不阻断页面。
+  - 远程资源：默认远程图片存为 `data-eas-remote-src` 占位（仅 `img`、值转义、永不加载）并在头栏
+    warning；`--allow-remote` 仅把正文 CSP 的 `img-src` 改为 `data: https:` 并恢复 HTTPS 图片（仍禁
+    脚本/外部 CSS/字体/`file:`）。
+  - 附件边界：普通 DB 附件一律 fail-closed 不生成 `a href`（即使本地已缓存），只列清单并提示
+    `eas-cli download --id <message_id> <attach-id>`；S/MIME 内层附件仅当 `InnerPart.mime`、规范化
+    扩展名与魔数三者一致且属于 `{png,jpg,jpeg,gif,webp}` 时写 `attachment-<n>.<ext>` 并允许头栏链接，
+    否则写 `attachment-<n>.bin` 且无链接（HTML/XHTML/SVG/XML/JS/宏/PDF 等不可点击）。`download` 不
+    寻址内层附件，可通过预览目录获取。
+  - 预览文件管理：临时目录 `.tmp-<key>-<pid>-<nonce>/`；替换时最终目录先改名 `.old-<key>-<nonce>/`
+    → 临时目录原子改名为最终 → 删除 `.old`；第二步失败还原 `.old` 并删临时，还原失败留待启动清理。
+    锁 `<account_hash>/.locks/<key>.lock` 为持久零字节文件 + OS 级排他锁（`File::try_lock`），获取
+    失败每 100ms 轮询最多 30 秒，超时报错（exit 1）且不破坏已有目录；`.tmp`/替换/回滚/启动清理均持锁。
+    启动清理删除 stale `.tmp`，按 marker 校验恢复/删除 `.old`，并删除 marker 校验通过且 `created_at`
+    超过 `PREVIEW_RETENTION_DAYS=7` 的最终目录；不碰其他目录/文件；Unix 0700/0600，Windows 受保护
+    DACL，拒绝 symlink/junction/reparse point；不把预览内容写回 SQLite。
+  - 输出/启动：macOS `open`、Windows `ShellExecuteW`、Linux 尝试 `xdg-open`（best-effort）。成功
+    `opened: <index.html 绝对路径>`；失败 `preview: <index.html 绝对路径>` + warning，exit 0；
+    `--open --print-path` 不启动浏览器，stdout 仅一行 `index.html` 绝对路径（无其它装饰）。
+- **旧模式（`--html` / `--json` / `--html --json`）**：
+  - Fetch 行为保持旧语义：默认模式在 `--fetch` 或 `body_state != full` 时 Fetch 纯文本；`--html`
+    在 `--fetch` 或 `html_state != full` 时 Fetch HTML 并缓存（不转文本），`--html --fetch` 同时刷新
+    纯文本与 HTML；已知 S/MIME 加密邮件自动路径跳过正文/HTML Fetch 并写 `fetch_warning` /
+    `html_fetch_warning`。
+  - 旧 human（默认无展示 flag 的旧视图仅 `--html` 走 legacy 输出）：头 `ID (ServerId)`、From、To、
+    Cc、Subject、Date、Attachments、S/MIME 状态/警告/错误，空行后正文或 `(empty body)`；`--html`
+    显示原始 HTML；权威 S/MIME 正文（opaque signedData/成功解密的内层载荷）仍只显示
+    `smime.body_text`，空则 `(empty body)`，不回退缓存 HTML。
+  - 旧 JSON（`--json` 或 `--html --json`）：消息字段 `id`, `folder_id`, `server_id`, `subject`,
+    `from_addr`, `to_addrs`, `cc_addrs`, `received_at`, `read`, `importance`, `message_class`,
+    `body_text`, `body_state`, `html_state`, `has_attachments`, `attachments`；追加 `body_html`
+    （无缓存为 `null`，key 始终存在）、`fetched`, `truncated`, `fetch_warning`, `html_fetched`,
+    `html_truncated`, `html_fetch_warning`, `html_fallback_used`, `smime_hint`, `smime`（无结果时为
+    消息原值通常 `null`；有结果对象：`kind` encrypted|signed、`status`
+    decrypted_and_verified|decrypted|verified|verification_failed|unverified、可选 `backend`
+    `openssl_pfx`/`openssl`/`security_cms`/`windows_store`、`signer{subject,issuer,email}`、
+    `body_text`、`warning`、`error`）。
+- **正文/HTML Fetch 与 S/MIME 策略（P15 默认/`--agent`/`--open`）**：
+  - 非 S/MIME 与顶层 detached 签名：`body_html` 缺失/为空或 `html_state != full` 时，即使
+    `body_text` 非空也 ItemOperations Fetch `BodyPreference Type=2`，成功后缓存并使用 HTML；
+    Fetch 认证/网络/协议错误或凭据解析失败时，本地有可用正文/HTML/S/MIME 则 warning + exit 0 降级
+    （优先缓存 HTML/`body_text`），否则沿认证错误码退出；纯文本邮件走文本路径。
+  - S/MIME 路由按 CMS 结构与 MIME 层级（`smime.p7s`/`smime.p7m` 只是容器名）：顶层加密
+    （enveloped-data）或顶层 opaque signedData 使用权威内层 MIME（§6.1.6；HTML/纯文本/内嵌 CID/
+    附件），不回退外层缓存正文/HTML，也不发外层 Type=2 Fetch；顶层 detached 签名走外层正文并展示
+    验签状态；解密/验签内层中的 `multipart/signed`/opaque 继续按权威内层递归。
+  - `--fetch`：非 S/MIME/顶层 detached 强制重取外层 Type=2（detached 重新验签）；顶层加密/opaque
+    绝不发外层 Type=2，且绕过本地 S/MIME 附件缓存，重新 ItemOperations Fetch 对应 `smime.p7m`/
+    opaque `smime.p7s` 后重新解密/验签；重取/解密失败时保留旧附件结果 + warning，否则输出 S/MIME
+    错误/warning（exit 0），两种情况都绝不回退外层缓存正文/HTML。
+  - 旧 `--html`/`--json`/`--html --json` 的 Fetch 与 S/MIME 行为不变（`--html --fetch` 刷新纯文本+
+    HTML、加密邮件自动路径跳过外层 Fetch 等）。
+- **凭据与离线条件**（两条独立路径，**正文阶段先执行**）：
   1. 正文/HTML 阶段：仅在需要 Fetch 时解析密码并联网；凭据解析阶段 `Error::Auth` 失败（不是 Fetch
      期间 HTTP 401/403）时，本地有可展示内容（非空 `body_text`、已缓存 `body_html` 或本地可读
      S/MIME 附件）则降级为 warning 并展示本地内容（退出 0）；本地无任何可展示内容时正文阶段直接
-     报错（退出 3），**不会进入 S/MIME 附件处理**。Fetch 期间 HTTP 401/403 已按上面的 Fetch 失败
-     降级为 warning + 退出 0（不是一般命令的退出 3）。
-  2. S/MIME 附件：只有正文阶段通过后才处理。检测到 `smime.p7m`/`smime.p7s`（或消息 `smime` 字段）
-     时，若本地 `local_path` 可读则不解析凭据、不联网；否则即使正文与 HTML 都已 `full`，也会解析
-     凭据并尝试 ItemOperations Fetch 附件。此阶段失败（凭据解析、Fetch——含 Fetch 期间 401/403——
-     或身份复查错误）降级为 `smime.status=unverified` 并带 `smime.error`，退出 0。
+     报错（退出 3），**不会进入 S/MIME 附件处理**。Fetch 期间 HTTP 401/403 已按 Fetch 失败降级为
+     warning + 退出 0（不是一般命令的退出 3）。
+  2. S/MIME 附件/内层：只有正文阶段通过后才处理。检测到 `smime.p7m`/`smime.p7s`（或消息 `smime`
+     字段）时，若本地 `local_path` 可读则不解析凭据、不联网；否则即使正文与 HTML 都已 `full`，也会
+     解析凭据并尝试 ItemOperations Fetch 附件。此阶段失败（凭据解析、Fetch——含 Fetch 期间 401/403
+     ——或身份复查错误）降级为 `smime.status=unverified` 并带 `smime.error`，退出 0。解密/验签成功
+     后的 `InnerMime` 仅在内存持有（总量上限 64 MiB，不落临时文件、不写 DB）。
+  3. `--open` 的内嵌 CID 图片取回：本地缓存优先，否则需要时解析凭据 Fetch；单图失败/超限占位 +
+     warning，不阻断页面（exit 0）。
   因此不能仅凭 `body_state=full`/`html_state=full` 断定 `read` 完全离线；严格离线用
-  `show`/`list`/`search`/`attachments`，或用 `read` 前确认正文/HTML 与 S/MIME 附件都已本地缓存。
+  `show`/`list`/`search`/`attachments`，或用 `read` 前确认正文/HTML、S/MIME 附件（及 `--open` 所需
+  CID 图片）都已本地缓存。
 - 身份复查：正文 Fetch 前后、S/MIME 附件本地读取/Fetch 前后会按完整消息/附件身份复查；消息删除、
   替换或 id 被复用时在操作前报错：
   - 目标解析阶段、正文/HTML 阶段以及 `download` 的附件身份复查：顶层报
@@ -199,25 +295,10 @@
     `smime.error=configuration error: ...`，human 显示 `S/MIME error: configuration error: ...`，
     命令仍退出 0（S/MIME 附件错误文本为 `attachment ... in message ... no longer exists or has
     changed locally...`）。
-- S/MIME：自动尝试解密/验签，结果放入 `smime` 字段并影响 human 输出；正文阶段通过后的 S/MIME
-  处理失败（含身份复查错误）不使命令崩溃（详见 `smime.md`）。若 S/MIME 结果为权威正文（opaque
-  signedData 或成功解密的内层载荷），human 正文（含 `read --html`）只展示 `smime.body_text`，
-  为空时显示 `(empty body)`，不回退本地缓存正文/HTML；JSON 顶层 message 字段不变。
-- human：头 `ID (ServerId)`、From、To、Cc、Subject、Date（本地 `%Y-%m-%d %H:%M:%S %:z`）、
-  Attachments（数量+名称），S/MIME 状态行/警告/错误（如适用），空行后正文或 `(empty body)`；
-  `--html` 时正文位置显示原始 HTML；权威 S/MIME 正文（opaque signedData/成功解密的内层载荷）
-  例外，只显示 `smime.body_text`（空则 `(empty body)`，不回退缓存 HTML）；否则无 HTML 时退回
-  S/MIME 正文或本地纯文本。
-- JSON（对象，message 字段平铺）：
-  - 消息字段：`id`, `folder_id`, `server_id`, `subject`, `from_addr`, `to_addrs`, `cc_addrs`,
-    `received_at`, `read`, `importance`, `message_class`, `body_text`, `body_state`, `html_state`,
-    `has_attachments`, `attachments`。
-  - 追加：`body_html`（无缓存为 `null`，key 始终存在）、`fetched`, `truncated`, `fetch_warning`,
-    `html_fetched`, `html_truncated`, `html_fetch_warning`, `html_fallback_used`, `smime_hint`,
-    `smime`（无 S/MIME 处理结果时为消息原值，通常 `null`；有结果为对象：`kind` = encrypted|signed，
-    `status` = decrypted_and_verified|decrypted|verified|verification_failed|unverified，
-    可选 `backend`（`openssl_pfx`/`openssl`/`security_cms`/`windows_store`）、`signer`
-    （`subject`/`issuer`/`email`）、`body_text`、`warning`、`error`）。
+- 失败降级：S/MIME 解密/验签失败沿用现有行为（展示错误/warning 并 exit 0，不崩溃）；正文 Fetch
+  认证/网络/协议错误转 warning + exit 0；预览锁超时 exit 1；浏览器启动失败输出 `preview:` + warning
+  exit 0。`S/MIME` 失败时不冒充 `verified`；detached 签名可能为 `verification_failed`，但不存在时
+  仍展示外层正文。
 - 常见报错：`configuration error: no local mailbox data ... run eas-cli sync first`；`invalid input:
   invalid message target ...` / `invalid input: invalid sequence number 0 ...`（非数字/0/负数）；
   `configuration error: message sequence N not found in folder ... (folder has N message(s))`
