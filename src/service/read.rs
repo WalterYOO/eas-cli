@@ -10,8 +10,8 @@ use crate::eas::item_ops;
 use crate::eas::transport::CommandTransport;
 use crate::error::{Error, Result};
 use crate::store::{
-    is_non_whitespace_html, MessageIdentity, MessageLookup, Store, StoredMessage, BODY_STATE_FULL,
-    BODY_STATE_PARTIAL,
+    is_non_whitespace_html, HtmlUpdateOutcome, MessageIdentity, MessageLookup, Store,
+    StoredMessage, BODY_STATE_FULL, BODY_STATE_PARTIAL,
 };
 
 /// 读信结果。
@@ -525,8 +525,17 @@ pub fn ensure_html_body(
             if truncated {
                 if let Some(html) = data.as_deref().filter(|html| is_non_whitespace_html(html)) {
                     if message.html_state != BODY_STATE_FULL {
-                        if !store.update_message_html(expected, html, BODY_STATE_PARTIAL)? {
-                            return Err(message_identity_changed_error(expected));
+                        match store.update_message_html(expected, html, BODY_STATE_PARTIAL)? {
+                            HtmlUpdateOutcome::Updated => {}
+                            HtmlUpdateOutcome::NotFound => {
+                                return Err(message_identity_changed_error(expected));
+                            }
+                            HtmlUpdateOutcome::SkippedBlank => {
+                                return Err(Error::Db(format!(
+                                    "updating HTML for message {} skipped blank HTML input",
+                                    expected.message_id
+                                )));
+                            }
                         }
                         message.body_html = Some(html.to_string());
                         message.html_state = BODY_STATE_PARTIAL.to_string();
@@ -545,8 +554,17 @@ pub fn ensure_html_body(
             }
             match data {
                 Some(html) if is_non_whitespace_html(&html) => {
-                    if !store.update_message_html(expected, &html, BODY_STATE_FULL)? {
-                        return Err(message_identity_changed_error(expected));
+                    match store.update_message_html(expected, &html, BODY_STATE_FULL)? {
+                        HtmlUpdateOutcome::Updated => {}
+                        HtmlUpdateOutcome::NotFound => {
+                            return Err(message_identity_changed_error(expected));
+                        }
+                        HtmlUpdateOutcome::SkippedBlank => {
+                            return Err(Error::Db(format!(
+                                "updating HTML for message {} skipped blank HTML input",
+                                expected.message_id
+                            )));
+                        }
                     }
                     message.body_html = Some(html);
                     message.html_state = BODY_STATE_FULL.to_string();
@@ -715,14 +733,23 @@ pub fn apply_html_fallback(
     } else {
         BODY_STATE_PARTIAL
     };
-    if !store.update_message_html_and_body(
+    match store.update_message_html_and_body(
         expected,
         &html,
         &message.html_state,
         &text,
         body_state,
     )? {
-        return Err(message_identity_changed_error(expected));
+        HtmlUpdateOutcome::Updated => {}
+        HtmlUpdateOutcome::NotFound => {
+            return Err(message_identity_changed_error(expected));
+        }
+        HtmlUpdateOutcome::SkippedBlank => {
+            return Err(Error::Db(format!(
+                "updating HTML/body for message {} skipped blank HTML input",
+                expected.message_id
+            )));
+        }
     }
     message.body_text = Some(text);
     message.body_state = body_state.to_string();

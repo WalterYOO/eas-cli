@@ -638,7 +638,7 @@ mod tests {
     use crate::smime::{
         CommandOutput, CommandRunner, InnerMime, SmimeKind, SmimeResult, SmimeStatus,
     };
-    use crate::store::{NewAttachment, NewMessage};
+    use crate::store::{HtmlUpdateOutcome, NewAttachment, NewMessage};
     use std::cell::RefCell;
     use std::fs;
     use std::path::PathBuf;
@@ -839,9 +839,12 @@ mod tests {
             let message = store.get_message(id).unwrap().unwrap();
             let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
             let identity = MessageIdentity::new(folder.account_id, &message);
-            assert!(store
-                .update_message_html(&identity, html, html_state)
-                .unwrap());
+            assert_eq!(
+                store
+                    .update_message_html(&identity, html, html_state)
+                    .unwrap(),
+                HtmlUpdateOutcome::Updated
+            );
         }
         let message = store.get_message(id).unwrap().unwrap();
         let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();

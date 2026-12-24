@@ -29,8 +29,8 @@ use crate::service::send as send_service;
 use crate::service::sync::{self as sync_service, SyncOptions};
 use crate::smime::{CommandRunner, SignMode};
 use crate::store::{
-    self, is_non_whitespace_html, MessageIdentity, NewMessage, Store, StoredAttachment,
-    StoredFolder, StoredMessage, BODY_STATE_FULL, BODY_STATE_MISSING,
+    self, is_non_whitespace_html, HtmlUpdateOutcome, MessageIdentity, NewMessage, Store,
+    StoredAttachment, StoredFolder, StoredMessage, BODY_STATE_FULL, BODY_STATE_MISSING,
 };
 
 /// 草稿箱 Folder Type。
@@ -772,11 +772,20 @@ fn load_draft_content(
                 is_html: false,
             });
         }
-        if !store.update_message_html(&expected, &html, BODY_STATE_FULL)? {
-            return Err(Error::Db(format!(
-                "message {} changed locally while caching HTML body",
-                message.id
-            )));
+        match store.update_message_html(&expected, &html, BODY_STATE_FULL)? {
+            HtmlUpdateOutcome::Updated => {}
+            HtmlUpdateOutcome::SkippedBlank => {
+                return Err(Error::Db(format!(
+                    "message {} returned blank HTML while caching HTML body",
+                    message.id
+                )));
+            }
+            HtmlUpdateOutcome::NotFound => {
+                return Err(Error::Db(format!(
+                    "message {} changed locally while caching HTML body",
+                    message.id
+                )));
+            }
         }
         if !store.set_message_body_is_html(&expected, true)? {
             return Err(Error::Db(format!(
@@ -804,20 +813,29 @@ fn load_draft_content(
         &message.server_id,
         item_ops::BODY_TYPE_HTML,
     )?;
-    // 仅当 Type=2 非空且与 Type=1 不同才判为 HTML：Type=2 节点存在但为空（<Data/>）
+    // 仅当 Type=2 非空白且与 Type=1 不同才判为 HTML：Type=2 节点存在但为空/仅空白
     // 而 Type=1 非空时是纯文本，绝不标记 HTML 或返回空正文。
-    if !raw.is_empty() && raw != text {
+    if is_non_whitespace_html(&raw) && raw != text {
         if !store.update_message_body(&expected, &text)? {
             return Err(Error::Db(format!(
                 "message {} changed locally while caching body text",
                 message.id
             )));
         }
-        if !store.update_message_html(&expected, &raw, BODY_STATE_FULL)? {
-            return Err(Error::Db(format!(
-                "message {} changed locally while caching HTML body",
-                message.id
-            )));
+        match store.update_message_html(&expected, &raw, BODY_STATE_FULL)? {
+            HtmlUpdateOutcome::Updated => {}
+            HtmlUpdateOutcome::SkippedBlank => {
+                return Err(Error::Db(format!(
+                    "message {} returned blank HTML while caching HTML body",
+                    message.id
+                )));
+            }
+            HtmlUpdateOutcome::NotFound => {
+                return Err(Error::Db(format!(
+                    "message {} changed locally while caching HTML body",
+                    message.id
+                )));
+            }
         }
         if !store.set_message_body_is_html(&expected, true)? {
             return Err(Error::Db(format!(
@@ -6442,6 +6460,126 @@ mod tests {
             let item_ops = transport.item_ops_requests();
             assert_eq!(request_fetch_body_type(&item_ops[0]), "2");
             assert_eq!(request_fetch_body_type(&item_ops[1]), "1");
+        }
+    }
+
+    #[test]
+    fn present_whitespace_type2_data_is_plain_text_for_edit_and_send() {
+        // edit keep 正文：Type=1 非空 + Type=2 仅空白必须是纯文本，不能先写 body 再误报身份变化。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("present-ws-edit", Some("10"));
+            let old = seed_draft(
+                &store,
+                account_id,
+                folder.id,
+                "2:old",
+                "old subject",
+                &["bob@example.com"],
+                &[],
+                Some("old body"),
+                BODY_STATE_FULL,
+                false,
+                None,
+                Vec::new(),
+            );
+            let params = plain_draft_params(Some("changed subject"), None);
+            let prepared =
+                prepare_edit(&store, account_id, "alice@example.com", "1", false, &params)
+                    .expect("prepare edit");
+            let transport = configure_reply(vec![
+                MockReply::Ok(fetch_body_response("plain from type1", 1, false, "1")),
+                MockReply::Ok(fetch_body_response_custom(
+                    Some("   \n\t"),
+                    Some("2"),
+                    false,
+                    "1",
+                )),
+                add_echo("2:new", "10", 5),
+            ]);
+            let err = execute_edit(&store, &transport, &prepared, &default_options())
+                .expect_err("Add failure ends edit after content detection");
+            assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+            let stored = store.get_message(old.id).unwrap().unwrap();
+            assert!(!stored.body_is_html);
+            assert_eq!(stored.body_html, None);
+            assert_eq!(stored.html_state, BODY_STATE_MISSING);
+            assert_eq!(stored.body_text.as_deref(), Some("plain from type1"));
+            let item_ops = transport.item_ops_requests();
+            assert_eq!(item_ops.len(), 2);
+            assert_eq!(request_fetch_body_type(&item_ops[0]), "1");
+            assert_eq!(request_fetch_body_type(&item_ops[1]), "2");
+            let sync = transport.sync_requests();
+            let mime = request_add_mime(&sync[0].0);
+            assert!(mime.contains("plain from type1"), "{mime}");
+            assert!(
+                !mime
+                    .to_ascii_lowercase()
+                    .contains("content-type: text/html"),
+                "{mime}"
+            );
+        }
+
+        // send：同样按纯文本发送，不能发送空正文、误标 HTML 或误报身份变化。
+        {
+            let (_db, store, account_id, folder) = setup_drafts("present-ws-send", Some("10"));
+            seed_draft(
+                &store,
+                account_id,
+                folder.id,
+                "2:old",
+                "subject",
+                &["bob@example.com"],
+                &[],
+                Some("old body"),
+                BODY_STATE_FULL,
+                false,
+                None,
+                Vec::new(),
+            );
+            let plan = prepare_send(
+                &store,
+                account_id,
+                "alice@example.com",
+                "1",
+                false,
+                Vec::new(),
+            )
+            .expect("prepare send");
+            let transport = configure_reply(vec![
+                MockReply::Ok(fetch_body_response("plain from type1", 1, false, "1")),
+                MockReply::Ok(fetch_body_response_custom(
+                    Some("   \n\t"),
+                    Some("2"),
+                    false,
+                    "1",
+                )),
+                delete_echo("2:old", "11", 1),
+            ]);
+            let outcome = execute_send(
+                &store,
+                &transport,
+                &transport,
+                &SystemRunner,
+                &plan,
+                SignMode::Plain,
+                &SmimeConfig::default(),
+                None,
+                Utc::now(),
+                true,
+                &default_options(),
+            )
+            .expect("send present-whitespace Type=2 plain draft");
+            assert!(outcome.sent && outcome.draft_deleted && outcome.local_removed);
+            assert!(!outcome.body_is_html);
+            let sent = transport.sent_mail();
+            let mime = String::from_utf8_lossy(&sent[0].0);
+            assert!(mime.contains("plain from type1"), "{mime}");
+            assert!(
+                !mime
+                    .to_ascii_lowercase()
+                    .contains("content-type: text/html"),
+                "{mime}"
+            );
         }
     }
 

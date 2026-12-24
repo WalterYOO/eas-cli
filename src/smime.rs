@@ -3867,7 +3867,7 @@ impl<'a> InnerMimeParser<'a> {
                     Some(text) => text,
                     None => return Ok(()),
                 };
-                if !text.is_empty() {
+                if is_non_whitespace_html(&text) {
                     out.html = Some(text);
                 }
                 return Ok(());
@@ -4135,7 +4135,8 @@ impl<'a> InnerMimeParser<'a> {
         out: &mut InnerMime,
     ) -> std::result::Result<(), String> {
         let mut scanner = multipart_scanner(entity, params, mime)?;
-        let mut body_found = out.html.is_some() || out.text.is_some();
+        let mut body_found =
+            out.html.as_deref().is_some_and(is_non_whitespace_html) || out.text.is_some();
         let mut processed = 0usize;
         let mut exhausted = true;
         while let Some(raw) = scanner.next_part() {
@@ -4175,7 +4176,12 @@ impl<'a> InnerMimeParser<'a> {
                             break;
                         }
                     };
-                    if text.is_empty() {
+                    let usable = if child_mime == "text/html" {
+                        is_non_whitespace_html(&text)
+                    } else {
+                        !text.is_empty()
+                    };
+                    if !usable {
                         processed += 1;
                         continue;
                     }
@@ -4229,7 +4235,8 @@ impl<'a> InnerMimeParser<'a> {
                 exhausted = false;
                 break;
             }
-            let has_body = temp.html.is_some() || temp.text.is_some();
+            let has_body =
+                temp.html.as_deref().is_some_and(is_non_whitespace_html) || temp.text.is_some();
             if has_body {
                 if !body_found {
                     body_found = true;
@@ -4452,11 +4459,15 @@ impl<'a> InnerMimeParser<'a> {
 }
 
 fn finalize_inner(inner: &mut InnerMime) {
-    if inner.html.is_none() && inner.text.as_deref().is_some_and(|text| !text.is_empty()) {
-        push_inner_warning(
-            inner,
-            "S/MIME inner MIME contains only plain text; no HTML body is available",
-        );
+    let html_available = inner.html.as_deref().is_some_and(is_non_whitespace_html);
+    if !html_available {
+        inner.html = None;
+        if inner.text.as_deref().is_some_and(|text| !text.is_empty()) {
+            push_inner_warning(
+                inner,
+                "S/MIME inner MIME contains only plain text; no HTML body is available",
+            );
+        }
     }
 }
 
@@ -7417,6 +7428,81 @@ JVBERi0=\r\n\
             .warnings
             .iter()
             .any(|warning| warning.contains("only plain text")));
+    }
+
+    #[test]
+    fn inner_mime_whitespace_html_is_ignored() {
+        let raw = b"Content-Type: text/html; charset=utf-8\r\n\r\n   \r\n\t\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert_eq!(inspected.body_text, None);
+        let inner = inspected.inner.expect("inner");
+        assert_eq!(inner.html, None);
+        assert_eq!(inner.text, None);
+        assert!(inner.warnings.is_empty(), "warnings={:?}", inner.warnings);
+    }
+
+    #[test]
+    fn inner_mime_mixed_whitespace_html_does_not_shadow_later_body() {
+        // 空白 HTML 在前、有效 HTML 在后：后者仍是正文，不应被判成多余附件。
+        let raw = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+   \r\n\t\r\n\
+--m\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Real body</p>\r\n\
+--m--\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        let inner = inspected.inner.expect("inner html");
+        assert_eq!(inner.html.as_deref(), Some("<p>Real body</p>"));
+        assert_eq!(inner.text, None);
+        assert!(inner.attachments.is_empty());
+        assert!(
+            !inner
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("multiple body parts")),
+            "warnings={:?}",
+            inner.warnings
+        );
+
+        // 空白 HTML 在前、有效纯文本在后：有效纯文本应成为正文并出现 only plain text warning。
+        let raw = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+--m\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+   \r\n\t\r\n\
+--m\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Plain body\r\n\
+--m--\r\n";
+        let inspected =
+            inspect_decrypted_payload(raw, &SmimeConfig::default(), &no_command_runner());
+        assert!(inspected.error.is_none(), "error={:?}", inspected.error);
+        assert_eq!(inspected.body_text.as_deref(), Some("Plain body"));
+        let inner = inspected.inner.expect("inner text");
+        assert_eq!(inner.html, None);
+        assert_eq!(inner.text.as_deref(), Some("Plain body"));
+        assert!(inner.attachments.is_empty());
+        assert!(
+            inner
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("only plain text")),
+            "warnings={:?}",
+            inner.warnings
+        );
+        assert!(
+            !inner
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("multiple body parts")),
+            "warnings={:?}",
+            inner.warnings
+        );
     }
 
     #[test]
