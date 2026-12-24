@@ -20,6 +20,7 @@ use crate::eas::item_ops;
 use crate::eas::models::PresentFields;
 use crate::eas::sync::{self as eas_sync, SyncRequestParams};
 use crate::eas::transport::{CommandTransport, RawMailTransport};
+use crate::eml_import;
 use crate::error::{Error, Result};
 use crate::html_text::html_to_text;
 use crate::mime::{self, MimeAttachment, OutgoingMail};
@@ -168,6 +169,28 @@ pub struct DraftNewOutcome {
     pub body_is_html: bool,
     pub attachments: Vec<DraftAttachmentInfo>,
     pub sync_key: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// 已校验/读取原始 EML 后的导入计划（尚不触碰网络与凭据）。
+#[derive(Debug)]
+pub struct PreparedDraftImport {
+    new: PreparedDraftNew,
+    bytes: usize,
+    from_corrected: bool,
+    from_original: Option<String>,
+    from_final: String,
+}
+
+/// 原始 EML 导入草稿结果（部分失败时仍为 `Ok`，沿用 `draft new` 的 warning 语义）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftImportOutcome {
+    pub message_id: Option<i64>,
+    pub server_id: String,
+    pub bytes: usize,
+    pub from_corrected: bool,
+    pub from_original: Option<String>,
+    pub from_final: String,
     pub warning: Option<String>,
 }
 
@@ -893,6 +916,16 @@ pub fn execute_new(
     prepared: &PreparedDraftNew,
     options: &SyncOptions,
 ) -> Result<DraftNewOutcome> {
+    execute_new_inner(store, transport, prepared, options, true)
+}
+
+fn execute_new_inner(
+    store: &Store,
+    transport: &dyn CommandTransport,
+    prepared: &PreparedDraftNew,
+    options: &SyncOptions,
+    restore_known_body_type: bool,
+) -> Result<DraftNewOutcome> {
     let redaction_mail = OutgoingMail {
         from: prepared.from.clone(),
         to: prepared.to.clone(),
@@ -1002,18 +1035,22 @@ pub fn execute_new(
         });
     // 读回增量 Sync 会以 Add 事件返回新草稿并携带 body，触发 B1 清空
     // body_is_html/HTML 缓存；在读取最终本地行前恢复本次请求已知的原生类型。
-    let body_type_warning = match restore_draft_body_is_html(
-        store,
-        prepared.folder.id,
-        prepared.folder.account_id,
-        &add.server_id,
-        prepared.html,
-    ) {
-        Ok(()) => None,
-        Err(detail) => Some(format!(
-            "draft {} was created on server (local insert id {}) but restoring its native body type (body_is_html={}) locally failed: {detail}; the local row may have a stale type marker. Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`).",
-            add.server_id, fallback_id, prepared.html, add.server_id
-        )),
+    let body_type_warning = if restore_known_body_type {
+        match restore_draft_body_is_html(
+            store,
+            prepared.folder.id,
+            prepared.folder.account_id,
+            &add.server_id,
+            prepared.html,
+        ) {
+            Ok(()) => None,
+            Err(detail) => Some(format!(
+                "draft {} was created on server (local insert id {}) but restoring its native body type (body_is_html={}) locally failed: {detail}; the local row may have a stale type marker. Do not retry `draft new` (it would create another draft). Run `eas-cli sync -f 草稿箱` to refresh local state; if a local row needs cleanup, use `--local` recovery (`eas-cli draft delete {} --id --local`).",
+                add.server_id, fallback_id, prepared.html, add.server_id
+            )),
+        }
+    } else {
+        None
     };
     let (stored, stored_read_warning) =
         match store.get_message_by_server_id(prepared.folder.id, &add.server_id) {
@@ -1076,6 +1113,81 @@ pub fn execute_new(
         sync_key,
         warning,
     })
+}
+
+// ---------------------------------------------------------------------------
+// draft import（P13b：原始 EML → Sync Add Body.Type=4；字节保真）
+// ---------------------------------------------------------------------------
+
+/// 校验并构造导入草稿计划（只读本地 DB；不联网、不需要凭据）。
+///
+/// 最终 MIME 原样进入 `AirSyncBase:Body{Type=4, Data}`；本地行元数据（subject/from/to/cc）
+/// 从顶层头提取，供部分失败回退与后续展示参考。
+pub fn prepare_import(
+    store: &Store,
+    account_id: i64,
+    account_email: &str,
+    prepared: eml_import::PreparedRawEml,
+) -> Result<PreparedDraftImport> {
+    let folder = resolve_drafts_folder(store, account_id)?;
+    let subject = eml_import::top_level_subject(&prepared.mime)?;
+    let (to, cc) = eml_import::top_level_to_cc_addresses(&prepared.mime)?;
+    let bytes = prepared.mime.len();
+    let from_corrected = prepared.from_corrected;
+    let from_original = prepared.from_original.clone();
+    let from_final = prepared.from_final.clone();
+    let new = PreparedDraftNew {
+        folder,
+        from: account_email.to_string(),
+        to,
+        cc,
+        subject,
+        body: String::new(),
+        html: false,
+        attachments: Vec::new(),
+        in_reply_to: None,
+        references: Vec::new(),
+        mime: prepared.mime,
+    };
+    Ok(PreparedDraftImport {
+        new,
+        bytes,
+        from_corrected,
+        from_original,
+        from_final,
+    })
+}
+
+/// 执行导入草稿的 Sync Add、本地行插入与增量读回。
+///
+/// Sync Add 非幂等：请求错误/超时不自动重试；网络/协议错误附带「结果可能未知，检查草稿箱」提示。
+/// 远端 Add 成功后的本地失败沿用 `draft new` 的 warning 语义（不返回 Err）。
+pub fn execute_import(
+    store: &Store,
+    transport: &dyn CommandTransport,
+    prepared: &PreparedDraftImport,
+    options: &SyncOptions,
+) -> Result<DraftImportOutcome> {
+    let outcome = execute_new_inner(store, transport, &prepared.new, options, false)
+        .map_err(add_unknown_result_hint)?;
+    Ok(DraftImportOutcome {
+        message_id: outcome.message_id,
+        server_id: outcome.server_id,
+        bytes: prepared.bytes,
+        from_corrected: prepared.from_corrected,
+        from_original: prepared.from_original.clone(),
+        from_final: prepared.from_final.clone(),
+        warning: outcome.warning,
+    })
+}
+
+fn add_unknown_result_hint(err: Error) -> Error {
+    const HINT: &str = "draft import is not retried automatically; the server result may be unknown, check the Drafts folder before retrying";
+    match err {
+        Error::Network(message) => Error::Network(format!("{message}; {HINT}")),
+        Error::Protocol(message) => Error::Protocol(format!("{message}; {HINT}")),
+        other => other,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2779,6 +2891,144 @@ mod tests {
             store.get_sync_key(folder.id).unwrap().as_deref(),
             Some("10")
         );
+    }
+
+    #[test]
+    fn import_add_request_carries_final_mime_bytes_and_reports_from_fields() {
+        let (_db, store, account_id, folder) = setup_drafts("import_success", Some("10"));
+        let raw = concat!(
+            "From: Bob\r\n",
+            "  <bob@example.com>\r\n",
+            "To: bob@example.com\r\n",
+            "Cc: carol@example.com\r\n",
+            "Bcc: hidden@example.com\r\n",
+            "Subject: imported subject\r\n",
+            "Date: Mon, 24 Dec 2026 00:00:00 +0000\r\n",
+            "Message-ID: <import-1@example.com>\r\n",
+            "\r\n",
+            "import body\r\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let prepared_eml =
+            eml_import::prepare_raw_eml(&raw, "alice@example.com", true).expect("prepare eml");
+        assert!(prepared_eml.from_corrected);
+        let expected_mime = String::from_utf8(prepared_eml.mime.clone()).unwrap();
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = configure_reply(vec![
+            add_echo("2:imp", "10", 1),
+            MockReply::Ok(sync_readback_response("201", Vec::new())),
+        ]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("execute import");
+        assert_eq!(outcome.server_id, "2:imp");
+        assert_eq!(outcome.bytes, expected_mime.len());
+        assert!(outcome.from_corrected);
+        assert_eq!(outcome.from_original.as_deref(), Some("bob@example.com"));
+        assert_eq!(outcome.from_final, "alice@example.com");
+        assert!(outcome.warning.is_none(), "{:?}", outcome.warning);
+        assert!(outcome.message_id.is_some());
+
+        let sync = transport.sync_requests();
+        assert_eq!(sync.len(), 2);
+        assert!(!sync[0].1, "Add must not be retried");
+        let added_mime = request_add_mime(&sync[0].0);
+        assert_eq!(added_mime, expected_mime);
+        assert!(added_mime.contains("From: alice@example.com\r\n"));
+        assert!(added_mime.contains("Bcc: hidden@example.com\r\n"));
+        assert!(added_mime.contains("import body\r\n"));
+        assert!(added_mime.contains("Message-ID: <import-1@example.com>\r\n"));
+
+        let stored = store
+            .get_message_by_server_id(folder.id, "2:imp")
+            .unwrap()
+            .expect("local imported draft row");
+        assert_eq!(stored.subject.as_deref(), Some("imported subject"));
+        assert_eq!(stored.from_addr.as_deref(), Some("alice@example.com"));
+        assert_eq!(stored.to_addrs, vec!["bob@example.com".to_string()]);
+        assert_eq!(stored.cc_addrs, vec!["carol@example.com".to_string()]);
+    }
+
+    #[test]
+    fn import_matched_from_sends_original_bytes_and_failure_is_not_retried() {
+        let mime_text =
+            "From: Alice <alice@example.com>\r\nTo: bob@example.com\r\nSubject: s\r\n\r\nbody\r\n";
+        let raw = mime_text.as_bytes().to_vec();
+        let prepared_eml =
+            eml_import::prepare_raw_eml(&raw, "alice@example.com", false).expect("prepare eml");
+        assert!(!prepared_eml.from_corrected);
+        assert_eq!(prepared_eml.mime, raw);
+        assert_eq!(
+            prepared_eml.from_original.as_deref(),
+            Some("alice@example.com")
+        );
+
+        let (_db, store, account_id, folder) = setup_drafts("import_add_fail", Some("10"));
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = MockTransport::new(vec![add_echo("2:ignored", "10", 5)]);
+        let err = execute_import(&store, &transport, &prepared, &default_options())
+            .expect_err("Add failure should error");
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("not retried automatically"), "{message}");
+        assert!(message.contains("Drafts folder"), "{message}");
+        let sync = transport.sync_requests();
+        assert_eq!(sync.len(), 1);
+        assert!(!sync[0].1);
+        assert_eq!(store.message_count(folder.id).unwrap(), 0);
+
+        let (_db2, store2, account_id2, folder2) = setup_drafts("import_add_timeout", Some("10"));
+        let raw2 = mime_text.as_bytes().to_vec();
+        let prepared_eml2 =
+            eml_import::prepare_raw_eml(&raw2, "alice@example.com", false).expect("prepare eml");
+        let prepared2 = prepare_import(&store2, account_id2, "alice@example.com", prepared_eml2)
+            .expect("prepare import");
+        let transport2 = MockTransport::new(vec![MockReply::Err("request timed out".to_string())]);
+        let err = execute_import(&store2, &transport2, &prepared2, &default_options())
+            .expect_err("timeout should error");
+        assert!(matches!(err, Error::Network(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("may be unknown"), "{message}");
+        assert!(message.contains("Drafts folder"), "{message}");
+        assert_eq!(transport2.sync_requests().len(), 1);
+        assert_eq!(store2.message_count(folder2.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn import_local_failure_returns_server_id_with_warning_and_from_fields() {
+        let (_db, store, account_id, folder) = setup_drafts("import_local_conflict", Some("10"));
+        seed_draft(
+            &store,
+            account_id,
+            folder.id,
+            "2:dup",
+            "existing",
+            &[],
+            &[],
+            Some("existing body"),
+            BODY_STATE_FULL,
+            false,
+            None,
+            Vec::new(),
+        );
+        let raw =
+            b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: imported\r\n\r\nbody\r\n";
+        let prepared_eml =
+            eml_import::prepare_raw_eml(raw, "alice@example.com", false).expect("prepare eml");
+        let prepared = prepare_import(&store, account_id, "alice@example.com", prepared_eml)
+            .expect("prepare import");
+        let transport = MockTransport::new(vec![add_echo("2:dup", "10", 1)]);
+        let outcome = execute_import(&store, &transport, &prepared, &default_options())
+            .expect("partial local failure is warning");
+        assert_eq!(outcome.message_id, None);
+        assert_eq!(outcome.server_id, "2:dup");
+        assert_eq!(outcome.from_final, "alice@example.com");
+        assert!(!outcome.from_corrected);
+        let warning = outcome.warning.expect("warning");
+        assert!(warning.contains("already exists locally"), "{warning}");
+        assert_eq!(transport.sync_requests().len(), 1);
     }
 
     #[test]

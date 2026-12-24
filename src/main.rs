@@ -4,6 +4,7 @@ mod address;
 mod cli;
 mod config;
 mod eas;
+mod eml_import;
 mod error;
 // P15b 独立模块：解析入口由后续 15c–15f 接入，当前仅单测使用。
 #[allow(dead_code)]
@@ -210,6 +211,8 @@ fn run(cli: Cli) -> Result<()> {
             encrypt,
             pfx,
             pfx_pass_stdin,
+            eml,
+            fix_from,
         } => run_send(
             &config_path,
             SendInput {
@@ -230,6 +233,8 @@ fn run(cli: Cli) -> Result<()> {
                 encrypt,
                 pfx,
                 pfx_pass_stdin,
+                eml,
+                fix_from,
             },
             cli.json,
         ),
@@ -1651,6 +1656,8 @@ struct SendInput {
     encrypt: bool,
     pfx: Option<PathBuf>,
     pfx_pass_stdin: bool,
+    eml: Option<PathBuf>,
+    fix_from: bool,
 }
 
 /// `reply` 子命令参数集合。
@@ -1892,7 +1899,21 @@ struct SendOutput {
     mime_bytes: Option<usize>,
     #[serde(flatten)]
     reply: Option<ReplyOutputFields>,
+    #[serde(flatten)]
+    eml: Option<EmlSendOutputFields>,
 }
+
+/// `send --eml` 额外输出字段（普通 `send` 不输出）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct EmlSendOutputFields {
+    from_corrected: bool,
+    from_original: Option<String>,
+    from_final: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+const EML_SEND_SERVER_WARNING: &str = "EAS server behavior (13a): Message-ID is always rewritten and missing Date is filled with current time; resending the same original Message-ID may be silently dropped; Bcc headers are stripped on delivery and Bcc delivery independence is unverified; original DKIM-Signature headers are kept but not guaranteed valid after rewriting; large messages can take minutes; HTTP 200 does not confirm delivery.";
 
 fn run_send(config_path: &Path, input: SendInput, json: bool) -> Result<()> {
     let text = execute_send(config_path, &input, json)?;
@@ -2098,7 +2119,134 @@ fn execute_reply(config_path: &Path, input: &ReplyInput, json: bool) -> Result<S
     reply_send_request(&request, json)
 }
 
+struct EmlSendRequest<'a> {
+    account: &'a AccountConfig,
+    prepared: &'a eml_import::PreparedRawEml,
+    recipients: &'a eml_import::RawRecipients,
+    subject: &'a str,
+    dry_run: bool,
+    no_save_sent: bool,
+}
+
+fn eml_send_request(req: &EmlSendRequest<'_>, json: bool) -> Result<String> {
+    if req.dry_run {
+        let never = NeverTransport;
+        eml_send_request_with_transport(req, &never, json)
+    } else {
+        let lazy = LazyTransport::new(req.account);
+        eml_send_request_with_transport(req, &lazy, json)
+    }
+}
+
+fn eml_send_request_with_transport(
+    req: &EmlSendRequest<'_>,
+    transport: &dyn RawMailTransport,
+    json: bool,
+) -> Result<String> {
+    let eml_fields = EmlSendOutputFields {
+        from_corrected: req.prepared.from_corrected,
+        from_original: req.prepared.from_original.clone(),
+        from_final: req.prepared.from_final.clone(),
+        warning: Some(EML_SEND_SERVER_WARNING.to_string()),
+    };
+    let bcc_count = req.recipients.bcc.len();
+    if req.dry_run {
+        let headers = crate::mime::parse_headers(&req.prepared.mime)
+            .into_iter()
+            .map(|(name, value)| {
+                let value = if name.eq_ignore_ascii_case("Bcc") {
+                    format!("({bcc_count} recipients)")
+                } else {
+                    value
+                };
+                MimeHeader { name, value }
+            })
+            .collect();
+        let output = SendOutput {
+            sent: false,
+            dry_run: true,
+            to: req.recipients.to.clone(),
+            cc: req.recipients.cc.clone(),
+            bcc_count,
+            subject: req.subject.to_string(),
+            attachments: Vec::new(),
+            mode: None,
+            headers: Some(headers),
+            mime_bytes: Some(req.prepared.mime.len()),
+            reply: None,
+            eml: Some(eml_fields),
+        };
+        return render_send_output(&output, json);
+    }
+    send_service::send_raw_eml(transport, &req.prepared.mime, !req.no_save_sent)?;
+    let output = SendOutput {
+        sent: true,
+        dry_run: false,
+        to: req.recipients.to.clone(),
+        cc: req.recipients.cc.clone(),
+        bcc_count,
+        subject: req.subject.to_string(),
+        attachments: Vec::new(),
+        mode: None,
+        headers: None,
+        mime_bytes: None,
+        reply: None,
+        eml: Some(eml_fields),
+    };
+    render_send_output(&output, json)
+}
+
+fn execute_send_eml(
+    config_path: &Path,
+    input: &SendInput,
+    path: &Path,
+    json: bool,
+) -> Result<String> {
+    if input.to.is_some()
+        || input.cc.is_some()
+        || !input.bcc.is_empty()
+        || input.subject.is_some()
+        || input.reply_to.is_some()
+        || input.all
+        || input.no_quote
+        || input.body.is_some()
+        || input.body_file.is_some()
+        || input.html
+        || !input.attach.is_empty()
+        || input.sign
+        || input.encrypt
+        || input.pfx.is_some()
+        || input.pfx_pass_stdin
+    {
+        return Err(Error::InvalidInput(
+            "--eml cannot be combined with recipient/content/S/MIME options (--to/--cc/--bcc/--subject/--reply-to/--all/--no-quote/--body/--body-file/--html/--attach/--sign/--encrypt/--pfx/--pfx-pass-stdin)".to_string(),
+        ));
+    }
+    let raw = eml_import::read_raw_eml_file(path)?;
+    eml_import::validate_raw_eml(&raw)?;
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let prepared = eml_import::prepare_raw_eml(&raw, &account.email, input.fix_from)?;
+    let recipients = eml_import::parse_top_level_recipients(&prepared.mime)?;
+    let subject = eml_import::top_level_subject(&prepared.mime)?;
+    let request = EmlSendRequest {
+        account,
+        prepared: &prepared,
+        recipients: &recipients,
+        subject: &subject,
+        dry_run: input.dry_run,
+        no_save_sent: input.no_save_sent,
+    };
+    eml_send_request(&request, json)
+}
+
 fn execute_send(config_path: &Path, input: &SendInput, json: bool) -> Result<String> {
+    if let Some(eml_path) = &input.eml {
+        return execute_send_eml(config_path, input, eml_path, json);
+    }
+    if input.fix_from {
+        return Err(Error::InvalidInput("--fix-from requires --eml".to_string()));
+    }
     if input.pfx_pass_stdin && input.body_file.as_deref() == Some(Path::new("-")) {
         return Err(Error::InvalidInput(
             "--pfx-pass-stdin cannot be combined with --body-file - (both read stdin)".to_string(),
@@ -2275,6 +2423,7 @@ fn send_output_from_prepared(
             None
         },
         reply: None,
+        eml: None,
     }
 }
 
@@ -2321,6 +2470,17 @@ fn format_send_output(output: &SendOutput) -> String {
     }
     if let Some(reply) = &output.reply {
         append_reply_human(&mut out, reply, None);
+    }
+    if let Some(eml) = &output.eml {
+        out.push_str(&format!("from_corrected: {}\n", eml.from_corrected));
+        out.push_str(&format!(
+            "from_original: {}\n",
+            eml.from_original.as_deref().unwrap_or("(none)")
+        ));
+        out.push_str(&format!("from_final: {}\n", sanitize_cell(&eml.from_final)));
+        if let Some(warning) = &eml.warning {
+            out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
+        }
     }
     out
 }
@@ -3521,6 +3681,50 @@ impl DraftNewOutput {
     }
 }
 
+const DRAFT_IMPORT_NOTE: &str = "`draft edit`/`draft send` rebuild the MIME from local fields (not byte-preserving; Bcc/Date/Message-ID may be lost; S/MIME drafts are rejected by draft edit/send). Inspect the stored raw MIME with `export` or send the original bytes with `send --eml`.";
+
+#[derive(Debug, Serialize)]
+struct DraftImportOutput {
+    operation: &'static str,
+    id: Option<i64>,
+    server_id: String,
+    bytes: usize,
+    from_corrected: bool,
+    from_original: Option<String>,
+    from_final: String,
+    note: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+fn format_draft_import_output(output: &DraftImportOutput) -> String {
+    let mut out = String::new();
+    let id = output
+        .id
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "(not saved locally)".to_string());
+    out.push_str(&format!(
+        "draft imported: id {}, server_id {}, bytes {}\n",
+        id,
+        sanitize_cell(&output.server_id),
+        output.bytes
+    ));
+    out.push_str(&format!("from_corrected: {}\n", output.from_corrected));
+    out.push_str(&format!(
+        "from_original: {}\n",
+        output.from_original.as_deref().unwrap_or("(none)")
+    ));
+    out.push_str(&format!(
+        "from_final: {}\n",
+        sanitize_cell(&output.from_final)
+    ));
+    out.push_str(&format!("note: {}\n", output.note));
+    if let Some(warning) = &output.warning {
+        out.push_str(&format!("warning: {}\n", sanitize_cell(warning)));
+    }
+    out
+}
+
 #[derive(Debug, Serialize)]
 struct DraftEditOutput {
     operation: &'static str,
@@ -3908,6 +4112,9 @@ fn run_draft_action(config_path: &Path, action: DraftAction, json: bool) -> Resu
             },
             json,
         )?,
+        DraftAction::Import { file, fix_from } => {
+            execute_draft_import(config_path, &file, fix_from, json)?
+        }
         DraftAction::Edit {
             target,
             to,
@@ -4079,6 +4286,42 @@ fn execute_draft_new(config_path: &Path, input: &DraftNewInput, json: bool) -> R
         Ok(format!("{}\n", to_json(&output)?))
     } else {
         Ok(format_draft_new_output(&output))
+    }
+}
+
+fn execute_draft_import(
+    config_path: &Path,
+    file: &Path,
+    fix_from: bool,
+    json: bool,
+) -> Result<String> {
+    // 文件读取/结构/From 校验全部在本地存储、凭据与网络之前完成。
+    let raw = eml_import::read_raw_eml_file(file)?;
+    eml_import::validate_raw_eml(&raw)?;
+    let config = config::load(config_path)?;
+    let account = config.require_account()?;
+    let prepared_eml = eml_import::prepare_raw_eml(&raw, &account.email, fix_from)?;
+    let store = open_store()?;
+    let local = local_account(&store, account)?;
+    let sync_options = sync_service::SyncOptions::from_sync_config(&config.sync);
+    let prepared = draft_service::prepare_import(&store, local.id, &account.email, prepared_eml)?;
+    let lazy = LazyTransport::new(account);
+    let outcome = draft_service::execute_import(&store, &lazy, &prepared, &sync_options)?;
+    let output = DraftImportOutput {
+        operation: "draft_import",
+        id: outcome.message_id,
+        server_id: outcome.server_id,
+        bytes: outcome.bytes,
+        from_corrected: outcome.from_corrected,
+        from_original: outcome.from_original,
+        from_final: outcome.from_final,
+        note: DRAFT_IMPORT_NOTE,
+        warning: outcome.warning,
+    };
+    if json {
+        Ok(format!("{}\n", to_json(&output)?))
+    } else {
+        Ok(format_draft_import_output(&output))
     }
 }
 
@@ -6553,6 +6796,7 @@ mod tests {
             headers: None,
             mime_bytes: None,
             reply: None,
+            eml: None,
         };
         let text = format_send_output(&output);
         assert_eq!(text, "sent: 1 message (to 3 recipients)\n");
@@ -6689,6 +6933,8 @@ mod tests {
             encrypt: input.encrypt,
             pfx: input.pfx.clone(),
             pfx_pass_stdin: input.pfx_pass_stdin,
+            eml: input.eml.clone(),
+            fix_from: input.fix_from,
         }
     }
 
@@ -6732,6 +6978,395 @@ mod tests {
             assert!(err.to_string().contains("--pfx-pass-stdin"), "err={err}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_eml_text(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text.as_bytes()).expect("write eml");
+        path
+    }
+
+    #[test]
+    fn send_eml_dry_run_outputs_from_fields_and_masks_bcc_without_credentials() {
+        let path = write_send_test_config("send_eml_dry_run");
+        let dir = path.parent().unwrap().to_path_buf();
+        let eml = concat!(
+            "From: ALICE@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Cc: carol@example.com\r\n",
+            "Bcc: hidden-bcc@example.com\r\n",
+            "Subject: eml subject\r\n",
+            "Date: Mon, 24 Dec 2026 00:00:00 +0000\r\n",
+            "Message-ID: <eml-dry@example.com>\r\n",
+            "\r\n",
+            "secret body\r\n"
+        );
+        let eml_path = write_eml_text(&dir, "match.eml", eml);
+        let input = SendInput {
+            eml: Some(eml_path.clone()),
+            dry_run: true,
+            ..SendInput::default()
+        };
+
+        let human = execute_send(&path, &input, false).expect("eml dry run human");
+        assert!(human.contains("dry run: MIME built, not sent"), "{human}");
+        assert!(human.contains("From: ALICE@example.com"), "{human}");
+        assert!(human.contains("To: bob@example.com"), "{human}");
+        assert!(human.contains("Cc: carol@example.com"), "{human}");
+        assert!(human.contains("Bcc: (1 recipients)"), "{human}");
+        assert!(!human.contains("hidden-bcc@example.com"), "{human}");
+        assert!(!human.contains("secret body"), "{human}");
+        assert!(human.contains("from_corrected: false"), "{human}");
+        assert!(
+            human.contains("from_original: ALICE@example.com"),
+            "{human}"
+        );
+        assert!(human.contains("from_final: alice@example.com"), "{human}");
+        assert!(human.contains("warning: EAS server behavior"), "{human}");
+        assert!(
+            human.contains(&format!("MIME size: {} bytes", eml.len())),
+            "{human}"
+        );
+
+        let json = execute_send(&path, &input, true).expect("eml dry run json");
+        assert!(!json.contains("hidden-bcc@example.com"), "{json}");
+        assert!(!json.contains("secret body"), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["sent"], false);
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["to"], serde_json::json!(["bob@example.com"]));
+        assert_eq!(value["cc"], serde_json::json!(["carol@example.com"]));
+        assert_eq!(value["bcc_count"], 1);
+        assert_eq!(value["subject"], "eml subject");
+        assert_eq!(value["mime_bytes"], eml.len());
+        assert_eq!(value["from_corrected"], false);
+        assert_eq!(value["from_original"], "ALICE@example.com");
+        assert_eq!(value["from_final"], "alice@example.com");
+        assert!(value["warning"]
+            .as_str()
+            .unwrap()
+            .contains("Message-ID is always rewritten"));
+        assert_eq!(value["attachments"].as_array().unwrap().len(), 0);
+        let headers = value["headers"].as_array().expect("headers array");
+        assert!(headers
+            .iter()
+            .any(|header| header["name"] == "From" && header["value"] == "ALICE@example.com"));
+        assert!(headers
+            .iter()
+            .any(|header| header["name"] == "Bcc" && header["value"] == "(1 recipients)"));
+        assert!(headers
+            .iter()
+            .all(|header| header["value"] != "hidden-bcc@example.com"));
+
+        // From 不匹配：默认拒绝；--fix-from 后 dry-run 显示修正结果。
+        let mismatch = concat!(
+            "From: Bob\r\n",
+            "  <bob@example.com>\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: hidden-bcc@example.com\r\n",
+            "Subject: mismatch\r\n",
+            "\r\n",
+            "secret body\r\n"
+        );
+        let mismatch_path = write_eml_text(&dir, "mismatch.eml", mismatch);
+        let rejected = execute_send(
+            &path,
+            &SendInput {
+                eml: Some(mismatch_path.clone()),
+                dry_run: true,
+                ..SendInput::default()
+            },
+            false,
+        )
+        .expect_err("mismatch must be rejected");
+        assert!(
+            matches!(rejected, Error::InvalidInput(_)),
+            "got {rejected:?}"
+        );
+        let message = rejected.to_string();
+        assert!(message.contains("alice@example.com"), "{message}");
+        assert!(message.contains("bob@example.com"), "{message}");
+        assert!(message.contains("--fix-from"), "{message}");
+        assert!(!message.contains("hidden-bcc@example.com"), "{message}");
+        assert!(!message.contains("secret body"), "{message}");
+
+        let fixed_json = execute_send(
+            &path,
+            &SendInput {
+                eml: Some(mismatch_path),
+                fix_from: true,
+                dry_run: true,
+                ..SendInput::default()
+            },
+            true,
+        )
+        .expect("fixed dry run json");
+        assert!(
+            !fixed_json.contains("hidden-bcc@example.com"),
+            "{fixed_json}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&fixed_json).expect("json");
+        assert_eq!(value["from_corrected"], true);
+        assert_eq!(value["from_original"], "bob@example.com");
+        assert_eq!(value["from_final"], "alice@example.com");
+        let headers = value["headers"].as_array().expect("headers array");
+        assert!(headers
+            .iter()
+            .any(|header| header["name"] == "From" && header["value"] == "alice@example.com"));
+        assert!(headers
+            .iter()
+            .all(|header| !(header["name"] == "From" && header["value"] == "bob@example.com")));
+        assert!(!fixed_json.contains("secret body"), "{fixed_json}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_eml_rejects_invalid_recipients_conflicts_and_bad_inputs_before_transport() {
+        let path = write_send_test_config("send_eml_reject");
+        let dir = path.parent().unwrap().to_path_buf();
+
+        let conflict = execute_send(
+            &path,
+            &SendInput {
+                eml: Some(dir.join("missing.eml")),
+                subject: Some("s".to_string()),
+                dry_run: true,
+                ..SendInput::default()
+            },
+            false,
+        )
+        .expect_err("conflict");
+        assert!(
+            conflict.to_string().contains("--eml cannot be combined"),
+            "{conflict}"
+        );
+
+        let stdin = execute_send(
+            &path,
+            &SendInput {
+                eml: Some(PathBuf::from("-")),
+                dry_run: true,
+                ..SendInput::default()
+            },
+            false,
+        )
+        .expect_err("stdin path");
+        assert!(stdin.to_string().contains("standard input"), "{stdin}");
+
+        let invalid_to = write_eml_text(
+            &dir,
+            "invalid_to.eml",
+            "From: alice@example.com\r\nTo: good@example.com, bad item\r\n\r\nbody\r\n",
+        );
+        let err = execute_send(
+            &path,
+            &SendInput {
+                eml: Some(invalid_to),
+                dry_run: true,
+                ..SendInput::default()
+            },
+            false,
+        )
+        .expect_err("invalid recipient");
+        assert!(
+            err.to_string()
+                .contains("invalid address item in top-level To header"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("bad item"), "{err}");
+
+        let invalid_bcc = write_eml_text(
+            &dir,
+            "invalid_bcc.eml",
+            "From: alice@example.com\r\nTo: good@example.com\r\nBcc: hidden@example.com, bad item\r\n\r\nbody\r\n",
+        );
+        let err = execute_send(
+            &path,
+            &SendInput {
+                eml: Some(invalid_bcc),
+                dry_run: true,
+                ..SendInput::default()
+            },
+            false,
+        )
+        .expect_err("invalid bcc");
+        assert!(!err.to_string().contains("hidden@example.com"), "{err}");
+        assert!(!err.to_string().contains("bad item"), "{err}");
+
+        let empty_recipients = write_eml_text(
+            &dir,
+            "no_recipients.eml",
+            "From: alice@example.com\r\nSubject: no recipients\r\n\r\nbody\r\n",
+        );
+        let err = execute_send(
+            &path,
+            &SendInput {
+                eml: Some(empty_recipients),
+                dry_run: true,
+                ..SendInput::default()
+            },
+            false,
+        )
+        .expect_err("empty recipients");
+        assert!(
+            err.to_string().contains("no valid top-level recipients"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct MockRawEmlTransport {
+        sent: RefCell<Vec<(Vec<u8>, bool)>>,
+        error: RefCell<Option<String>>,
+    }
+
+    impl MockRawEmlTransport {
+        fn new() -> Self {
+            Self {
+                sent: RefCell::new(Vec::new()),
+                error: RefCell::new(None),
+            }
+        }
+    }
+
+    impl RawMailTransport for MockRawEmlTransport {
+        fn send_mail(&self, raw_mime: &[u8], save_in_sent_items: bool) -> Result<()> {
+            self.sent
+                .borrow_mut()
+                .push((raw_mime.to_vec(), save_in_sent_items));
+            if let Some(message) = self.error.borrow().clone() {
+                return Err(Error::Network(message));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn send_eml_mock_transport_sends_final_bytes_once_and_hints_on_network_error() {
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let raw = concat!(
+            "From: Bob <bob@example.com>\r\n",
+            "To: bob@example.com\r\n",
+            "Cc: carol@example.com\r\n",
+            "Bcc: hidden-bcc@example.com\r\n",
+            "Subject: corrected\r\n",
+            "\r\n",
+            "secret body\r\n"
+        )
+        .as_bytes()
+        .to_vec();
+        let prepared =
+            eml_import::prepare_raw_eml(&raw, "alice@example.com", true).expect("prepare eml");
+        assert!(prepared.from_corrected);
+        let recipients =
+            eml_import::parse_top_level_recipients(&prepared.mime).expect("recipients");
+        let subject = eml_import::top_level_subject(&prepared.mime).expect("subject");
+        let request = EmlSendRequest {
+            account: &account,
+            prepared: &prepared,
+            recipients: &recipients,
+            subject: &subject,
+            dry_run: false,
+            no_save_sent: false,
+        };
+        let transport = MockRawEmlTransport::new();
+        let output = eml_send_request_with_transport(&request, &transport, true)
+            .expect("mock send succeeds");
+        assert!(!output.contains("hidden-bcc@example.com"), "{output}");
+        assert!(!output.contains("secret body"), "{output}");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(value["sent"], true);
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["to"], serde_json::json!(["bob@example.com"]));
+        assert_eq!(value["cc"], serde_json::json!(["carol@example.com"]));
+        assert_eq!(value["bcc_count"], 1);
+        assert_eq!(value["subject"], "corrected");
+        assert_eq!(value["from_corrected"], true);
+        assert_eq!(value["from_original"], "bob@example.com");
+        assert_eq!(value["from_final"], "alice@example.com");
+        assert!(value["warning"].as_str().unwrap().contains("HTTP 200"));
+        assert!(value.get("headers").is_none());
+        assert!(value.get("mime_bytes").is_none());
+        assert_eq!(
+            transport.sent.borrow().as_slice(),
+            &[(prepared.mime.clone(), true)]
+        );
+
+        let no_save = EmlSendRequest {
+            no_save_sent: true,
+            ..EmlSendRequest {
+                account: &account,
+                prepared: &prepared,
+                recipients: &recipients,
+                subject: &subject,
+                dry_run: false,
+                no_save_sent: false,
+            }
+        };
+        let transport = MockRawEmlTransport::new();
+        eml_send_request_with_transport(&no_save, &transport, true).expect("no-save send");
+        assert!(!transport.sent.borrow()[0].1);
+
+        let transport = MockRawEmlTransport::new();
+        *transport.error.borrow_mut() = Some("request timed out".to_string());
+        let err = eml_send_request_with_transport(&request, &transport, false)
+            .expect_err("network error");
+        assert!(matches!(err, Error::Network(_)), "got {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("not retried automatically"), "{message}");
+        assert!(message.contains("may already have accepted"), "{message}");
+        assert_eq!(transport.sent.borrow().len(), 1, "must not retry SendMail");
+
+        // From 拒绝发生在构造请求前：没有 SendMail 调用。
+        let rejected_transport = MockRawEmlTransport::new();
+        let err = eml_import::prepare_raw_eml(&raw, "alice@example.com", false)
+            .expect_err("mismatch rejected");
+        assert!(matches!(err, Error::InvalidInput(_)), "got {err:?}");
+        assert!(rejected_transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn draft_import_output_serializes_from_bytes_note_warning_and_no_bcc() {
+        let output = DraftImportOutput {
+            operation: "draft_import",
+            id: Some(7),
+            server_id: "2:import".to_string(),
+            bytes: 123,
+            from_corrected: true,
+            from_original: None,
+            from_final: "alice@example.com".to_string(),
+            note: DRAFT_IMPORT_NOTE,
+            warning: Some("local row not written".to_string()),
+        };
+        let json = to_json(&output).expect("json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse");
+        assert_eq!(value["operation"], "draft_import");
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["server_id"], "2:import");
+        assert_eq!(value["bytes"], 123);
+        assert_eq!(value["from_corrected"], true);
+        assert!(value.get("from_original").is_some());
+        assert!(value["from_original"].is_null());
+        assert_eq!(value["from_final"], "alice@example.com");
+        assert!(value["note"].as_str().unwrap().contains("draft edit"));
+        assert!(value["note"].as_str().unwrap().contains("send --eml"));
+        assert_eq!(value["warning"], "local row not written");
+
+        let human = format_draft_import_output(&output);
+        assert!(
+            human.contains("draft imported: id 7, server_id 2:import, bytes 123"),
+            "{human}"
+        );
+        assert!(human.contains("from_corrected: true"), "{human}");
+        assert!(human.contains("from_original: (none)"), "{human}");
+        assert!(human.contains("from_final: alice@example.com"), "{human}");
+        assert!(human.contains("note: "), "{human}");
+        assert!(human.contains("warning: local row not written"), "{human}");
     }
 
     #[test]
@@ -8050,6 +8685,7 @@ mod tests {
             headers: None,
             mime_bytes: None,
             reply: None,
+            eml: None,
         };
         let ordinary: serde_json::Value =
             serde_json::from_str(&to_json(&base).expect("json")).expect("parse");

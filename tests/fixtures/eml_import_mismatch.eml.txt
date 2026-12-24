@@ -1,0 +1,9 @@
+From: Bob
+  <bob@example.com>
+To: bob@example.com
+Bcc: hidden-bcc@example.com
+Subject: synthetic mismatch
+Date: Mon, 24 Dec 2026 10:00:00 +0000
+Message-ID: <synthetic-p13b-mismatch@example.com>
+
+synthetic body from fixture

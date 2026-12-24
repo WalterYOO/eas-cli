@@ -333,11 +333,11 @@ pub enum Command {
         #[arg(long = "bcc", value_name = "ADDR", allow_hyphen_values = true)]
         bcc: Vec<String>,
 
-        /// 邮件主题（无 --reply-to 时必填）
+        /// 邮件主题（无 --reply-to/--eml 时必填）
         #[arg(
             long = "subject",
             value_name = "TEXT",
-            required_unless_present = "reply_to",
+            required_unless_present_any = ["reply_to", "eml"],
             allow_hyphen_values = true
         )]
         subject: Option<String>,
@@ -354,22 +354,22 @@ pub enum Command {
         #[arg(long = "no-quote", requires = "reply_to")]
         no_quote: bool,
 
-        /// 正文文本（与 --body-file 二选一；无 --reply-to 时必填）
+        /// 正文文本（与 --body-file 二选一；无 --reply-to/--eml 时必填）
         #[arg(
             long = "body",
             value_name = "TEXT",
             conflicts_with = "body_file",
-            required_unless_present_any = ["body_file", "reply_to"],
+            required_unless_present_any = ["body_file", "reply_to", "eml"],
             allow_hyphen_values = true
         )]
         body: Option<String>,
 
-        /// 从文件读取正文（UTF-8；`-` 表示标准输入；与 --body 二选一；无 --reply-to 时必填）
+        /// 从文件读取正文（UTF-8；`-` 表示标准输入；与 --body 二选一；无 --reply-to/--eml 时必填）
         #[arg(
             long = "body-file",
             value_name = "PATH",
             conflicts_with = "body",
-            required_unless_present_any = ["body", "reply_to"],
+            required_unless_present_any = ["body", "reply_to", "eml"],
             allow_hyphen_values = true
         )]
         body_file: Option<PathBuf>,
@@ -405,6 +405,57 @@ pub enum Command {
         /// 从标准输入读取一行作为 PKCS#12 密码（不能与 --body-file - 同用）
         #[arg(long = "pfx-pass-stdin")]
         pfx_pass_stdin: bool,
+
+        /// 直接发送原始 EML 文件（CRLF、UTF-8/ASCII、≤64 MiB；与所有内容/收件人/S/MIME 参数冲突）
+        ///
+        /// 强制校验顶层 From 与当前账号一致；收件人只取顶层 To/Cc/Bcc。原样透传，不重签/加密。
+        #[arg(
+            long = "eml",
+            value_name = "FILE",
+            allow_hyphen_values = true,
+            conflicts_with_all = [
+                "to",
+                "cc",
+                "bcc",
+                "subject",
+                "reply_to",
+                "all",
+                "no_quote",
+                "body",
+                "body_file",
+                "html",
+                "attach",
+                "sign",
+                "encrypt",
+                "pfx",
+                "pfx_pass_stdin"
+            ]
+        )]
+        eml: Option<PathBuf>,
+
+        /// 接受 From 修正：仅将顶层 From 重写为当前账号邮箱（仅 --eml 时可用）
+        #[arg(
+            long = "fix-from",
+            requires = "eml",
+            conflicts_with_all = [
+                "to",
+                "cc",
+                "bcc",
+                "subject",
+                "reply_to",
+                "all",
+                "no_quote",
+                "body",
+                "body_file",
+                "html",
+                "attach",
+                "sign",
+                "encrypt",
+                "pfx",
+                "pfx_pass_stdin"
+            ]
+        )]
+        fix_from: bool,
     },
 
     /// 直接回复并发送邮件（不建草稿；线程头自动构建，支持 S/MIME）
@@ -643,6 +694,21 @@ pub enum DraftAction {
         /// 添加附件（可重复）
         #[arg(long = "attach", value_name = "PATH", allow_hyphen_values = true)]
         attach: Vec<PathBuf>,
+    },
+
+    /// 从原始 EML 文件导入草稿（Sync Add Body.Type=4；字节保真；强制 From 校验）
+    ///
+    /// FILE 必须是普通文件路径（不支持 `-` 标准输入）。顶层 From 必须恰好是一个合法地址且与
+    /// 当前账号大小写不敏感一致；不符/缺失/多个/非法默认拒绝，传 --fix-from 才仅重写顶层 From。
+    /// `draft edit`/`draft send` 会按 P11 重建 MIME（非字节保真）；检查原始存储字节用 `export`/`send --eml`。
+    Import {
+        /// 原始 EML 文件路径（CRLF、UTF-8/ASCII、≤64 MiB；不支持 `-`）
+        #[arg(value_name = "FILE", allow_hyphen_values = true)]
+        file: PathBuf,
+
+        /// 接受 From 修正：仅将顶层 From 重写为当前账号邮箱，其它 MIME 字节不变
+        #[arg(long = "fix-from")]
+        fix_from: bool,
     },
 
     /// 替换式编辑草稿（Sync Add 新 MIME 草稿 + Sync Delete 旧草稿；ServerId 会变化）
@@ -1363,6 +1429,8 @@ mod tests {
                 encrypt: false,
                 pfx: None,
                 pfx_pass_stdin: false,
+                eml: None,
+                fix_from: false,
             }
         );
     }
@@ -1416,6 +1484,8 @@ mod tests {
                 encrypt: false,
                 pfx: None,
                 pfx_pass_stdin: false,
+                eml: None,
+                fix_from: false,
             }
         );
     }
@@ -1580,6 +1650,8 @@ mod tests {
                 encrypt: true,
                 pfx: Some(PathBuf::from("id.p12")),
                 pfx_pass_stdin: true,
+                eml: None,
+                fix_from: false,
             }
         );
     }
@@ -2138,6 +2210,122 @@ mod tests {
                 assert_eq!(target, "2:old");
                 assert!(by_id);
                 assert!(local);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_eml_parses_exempts_required_fields_and_rejects_conflicts() {
+        let cli = parse(&[
+            "eas-cli",
+            "send",
+            "--eml",
+            "msg.eml",
+            "--fix-from",
+            "--dry-run",
+            "--no-save-sent",
+        ])
+        .expect("parse send --eml");
+        match cli.command {
+            Command::Send {
+                eml,
+                fix_from,
+                dry_run,
+                no_save_sent,
+                subject,
+                body,
+                body_file,
+                to,
+                cc,
+                bcc,
+                ..
+            } => {
+                assert_eq!(eml, Some(PathBuf::from("msg.eml")));
+                assert!(fix_from);
+                assert!(dry_run);
+                assert!(no_save_sent);
+                assert!(subject.is_none());
+                assert!(body.is_none());
+                assert!(body_file.is_none());
+                assert!(to.is_none());
+                assert!(cc.is_none());
+                assert!(bcc.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = parse(&["eas-cli", "send", "--eml", "msg.eml"])
+            .expect("parse send --eml without fix-from");
+        match cli.command {
+            Command::Send { eml, fix_from, .. } => {
+                assert_eq!(eml, Some(PathBuf::from("msg.eml")));
+                assert!(!fix_from);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for extra in [
+            vec!["--to", "bob@example.com"],
+            vec!["--cc", "bob@example.com"],
+            vec!["--bcc", "hidden@example.com"],
+            vec!["--subject", "s"],
+            vec!["--reply-to", "1"],
+            vec!["--all"],
+            vec!["--no-quote"],
+            vec!["--body", "x"],
+            vec!["--body-file", "x"],
+            vec!["--html"],
+            vec!["--attach", "x"],
+            vec!["--sign"],
+            vec!["--encrypt"],
+            vec!["--pfx", "id.p12"],
+            vec!["--pfx-pass-stdin"],
+        ] {
+            let mut args = vec!["eas-cli", "send", "--eml", "msg.eml"];
+            args.extend(extra.iter().copied());
+            assert!(parse(&args).is_err(), "--eml must conflict with {extra:?}");
+        }
+
+        assert!(
+            parse(&[
+                "eas-cli",
+                "send",
+                "--fix-from",
+                "--to",
+                "bob@example.com",
+                "--subject",
+                "s",
+                "--body",
+                "b"
+            ])
+            .is_err(),
+            "--fix-from requires --eml"
+        );
+    }
+
+    #[test]
+    fn draft_import_parses_file_and_fix_from() {
+        let cli =
+            parse(&["eas-cli", "draft", "import", "message.eml"]).expect("parse draft import");
+        match cli.command {
+            Command::Draft {
+                action: DraftAction::Import { file, fix_from },
+            } => {
+                assert_eq!(file, PathBuf::from("message.eml"));
+                assert!(!fix_from);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = parse(&["eas-cli", "draft", "import", "-", "--fix-from"])
+            .expect("parse draft import - and --fix-from");
+        match cli.command {
+            Command::Draft {
+                action: DraftAction::Import { file, fix_from },
+            } => {
+                assert_eq!(file, PathBuf::from("-"));
+                assert!(fix_from);
             }
             other => panic!("unexpected command: {other:?}"),
         }

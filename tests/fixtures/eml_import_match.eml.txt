@@ -1,0 +1,10 @@
+From: Alice <alice@example.com>
+To: bob@example.com
+Bcc: hidden-bcc@example.com
+Subject: synthetic eml import
+Date: Mon, 24 Dec 2026 10:00:00 +0000
+Message-ID: <synthetic-p13b-match@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+synthetic body from fixture

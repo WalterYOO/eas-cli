@@ -117,6 +117,22 @@ pub fn dry_run(params: &SendParams) -> Result<PreparedMail> {
     build_outgoing(params)
 }
 
+/// 发送原始 EML（`send --eml`）：原样经 [`RawMailTransport`] 单次发出，不重试。
+///
+/// 网络错误/超时映射为 [`Error::Network`]（退出码 4），并提示未自动重试、服务器可能已受理。
+pub fn send_raw_eml(
+    transport: &dyn RawMailTransport,
+    mime: &[u8],
+    save_in_sent_items: bool,
+) -> Result<()> {
+    crate::eas::send::send_raw_mail(transport, mime, save_in_sent_items).map_err(|err| match err {
+        Error::Network(message) => Error::Network(format!(
+            "{message}; SendMail was not retried automatically and the server may already have accepted the message"
+        )),
+        other => other,
+    })
+}
+
 /// 构造并发送邮件；附件读取或 MIME 校验失败时不会调用 transport。
 pub fn send_message(
     transport: &dyn RawMailTransport,

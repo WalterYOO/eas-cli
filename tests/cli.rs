@@ -2977,3 +2977,260 @@ fn send_reply_to_and_draft_new_distinguish_empty_to_cc_and_bcc_recipients() {
     assert!(!err.contains("no recipients"), "{err}");
     assert!(!err.contains("at least one field"), "{err}");
 }
+
+#[test]
+fn send_eml_and_draft_import_validate_from_recipients_conflicts_and_dry_run() {
+    let tmp = TempDir::new("eml-import");
+    let config = tmp.path().join("config.toml");
+    fs::write(
+        &config,
+        "[account]\nemail = \"alice@example.com\"\nserver = \"mail.example.com\"\ndevice_id = \"eascli-12345678\"\ndevice_type = \"eascli\"\n",
+    )
+    .unwrap();
+    set_private_config_permissions(&config);
+    let cfg = config.to_str().unwrap();
+    let home = Some(tmp.path());
+
+    let match_bytes = include_bytes!("fixtures/eml_import_match.eml.txt");
+    let mismatch_bytes = include_bytes!("fixtures/eml_import_mismatch.eml.txt");
+    let match_path = tmp.path().join("match.eml");
+    let mismatch_path = tmp.path().join("mismatch.eml");
+    fs::write(&match_path, match_bytes).unwrap();
+    fs::write(&mismatch_path, mismatch_bytes).unwrap();
+    let match_arg = match_path.to_str().unwrap();
+    let mismatch_arg = mismatch_path.to_str().unwrap();
+    let secret_bcc = "hidden-bcc@example.com";
+    let secret_body = "synthetic body from fixture";
+
+    // --eml dry-run JSON：From/收件人/警告，无 Bcc 地址与正文。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--eml",
+            match_arg,
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let raw = assert_ok(&out);
+    assert!(!raw.contains(secret_bcc), "{raw}");
+    assert!(!raw.contains(secret_body), "{raw}");
+    let value = json_out(&out);
+    assert_eq!(value["sent"], false);
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["to"], serde_json::json!(["bob@example.com"]));
+    assert_eq!(value["bcc_count"], 1);
+    assert_eq!(value["subject"], "synthetic eml import");
+    assert_eq!(value["mime_bytes"], match_bytes.len());
+    assert_eq!(value["from_corrected"], false);
+    assert_eq!(value["from_original"], "alice@example.com");
+    assert_eq!(value["from_final"], "alice@example.com");
+    assert!(value["warning"]
+        .as_str()
+        .unwrap()
+        .contains("Message-ID is always rewritten"));
+    assert_eq!(
+        header_value(&value, "Bcc"),
+        Some("(1 recipients)"),
+        "{value}"
+    );
+
+    let out = run(
+        &["--config", cfg, "send", "--eml", match_arg, "--dry-run"],
+        home,
+        Stdio::null(),
+    );
+    let human = assert_ok(&out);
+    assert!(!human.contains(secret_bcc), "{human}");
+    assert!(!human.contains(secret_body), "{human}");
+    assert!(human.contains("from_corrected: false"), "{human}");
+
+    // From 不匹配：默认拒绝（exit 1，无 stdout，错误提示账号/检测值/--fix-from）。
+    let out = run(
+        &["--config", cfg, "send", "--eml", mismatch_arg, "--dry-run"],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    assert!(out.stdout.is_empty(), "stdout={}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("alice@example.com"), "{err}");
+    assert!(err.contains("bob@example.com"), "{err}");
+    assert!(err.contains("--fix-from"), "{err}");
+    assert!(!err.contains(secret_bcc), "{err}");
+    assert!(!err.contains(secret_body), "{err}");
+
+    // --fix-from 后仅重写 From，dry-run 输出修正字段。
+    let out = run(
+        &[
+            "--json",
+            "--config",
+            cfg,
+            "send",
+            "--eml",
+            mismatch_arg,
+            "--fix-from",
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    let raw = assert_ok(&out);
+    assert!(!raw.contains(secret_bcc), "{raw}");
+    assert!(!raw.contains(secret_body), "{raw}");
+    let value = json_out(&out);
+    assert_eq!(value["from_corrected"], true);
+    assert_eq!(value["from_original"], "bob@example.com");
+    assert_eq!(value["from_final"], "alice@example.com");
+    let headers = value["headers"].as_array().expect("headers");
+    assert!(headers
+        .iter()
+        .any(|header| header["name"] == "From" && header["value"] == "alice@example.com"));
+    assert!(headers
+        .iter()
+        .all(|header| !(header["name"] == "From" && header["value"] == "bob@example.com")));
+
+    // clap 冲突与 --fix-from 约束 → exit 2 且无 stdout。
+    for extra in [
+        vec!["--subject", "s"],
+        vec!["--to", "bob@example.com"],
+        vec!["--bcc", secret_bcc],
+        vec!["--body", "x"],
+        vec!["--sign"],
+    ] {
+        let mut args = vec!["--config", cfg, "send", "--eml", match_arg];
+        args.extend(extra.iter().copied());
+        let out = run(&args, home, Stdio::null());
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+    }
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--fix-from",
+            "--to",
+            "bob@example.com",
+            "--subject",
+            "s",
+            "--body",
+            "x",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+
+    // 收件人非法/空：exit 1，不泄露地址或正文。
+    let invalid_to = tmp.path().join("invalid_to.eml");
+    fs::write(
+        &invalid_to,
+        b"From: alice@example.com\r\nTo: good@example.com, bad item\r\nBcc: hidden-bcc@example.com\r\n\r\nsynthetic body from fixture\r\n",
+    )
+    .unwrap();
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--eml",
+            invalid_to.to_str().unwrap(),
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = stderr(&out);
+    assert!(err.contains("invalid address item"), "{err}");
+    assert!(!err.contains("bad item"), "{err}");
+    assert!(!err.contains(secret_bcc), "{err}");
+    assert!(!err.contains(secret_body), "{err}");
+
+    let no_recipients = tmp.path().join("no_recipients.eml");
+    fs::write(
+        &no_recipients,
+        b"From: alice@example.com\r\nSubject: none\r\n\r\nsynthetic body from fixture\r\n",
+    )
+    .unwrap();
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--eml",
+            no_recipients.to_str().unwrap(),
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(err.contains("no valid top-level recipients"), "{err}");
+
+    let bare_lf = tmp.path().join("bare_lf.eml");
+    fs::write(
+        &bare_lf,
+        b"From: alice@example.com\nTo: bob@example.com\n\nbody\n",
+    )
+    .unwrap();
+    let out = run(
+        &[
+            "--config",
+            cfg,
+            "send",
+            "--eml",
+            bare_lf.to_str().unwrap(),
+            "--dry-run",
+        ],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("CRLF"), "{}", stderr(&out));
+
+    // draft import：From 拒绝在本地存储/凭据/网络之前；不支持 "-"。
+    let out = run(
+        &["--config", cfg, "draft", "import", mismatch_arg],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    assert!(out.stdout.is_empty(), "stdout={}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("alice@example.com"), "{err}");
+    assert!(err.contains("bob@example.com"), "{err}");
+    assert!(err.contains("--fix-from"), "{err}");
+    assert!(!err.contains(secret_bcc), "{err}");
+    assert!(!err.contains(secret_body), "{err}");
+
+    let out = run(
+        &["--config", cfg, "draft", "import", "-"],
+        home,
+        Stdio::null(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(stderr(&out).contains("standard input"), "{}", stderr(&out));
+
+    let out = run(
+        &["--config", cfg, "draft", "import", match_arg, "--fix-from"],
+        home,
+        Stdio::null(),
+    );
+    // From 已匹配时 --fix-from 不改字节；测试夹具无本地草稿箱，应在联网前报配置错误。
+    assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("drafts folder") || err.contains("no local mailbox"),
+        "{err}"
+    );
+}
