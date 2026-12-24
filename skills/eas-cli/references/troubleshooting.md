@@ -202,7 +202,8 @@
 - `draft edit` 部分失败：Add 成功但删旧草稿失败时退出码仍为 **0**，`old_draft_deleted=false` +
   warning（新 ServerId 与旧 ServerId 都在输出里）；不要重跑 `draft edit`，按 warning 手动
   `eas-cli draft delete <旧> --id` 并 `sync -f 草稿箱`。
-- `draft send` 部分失败：SendMail 成功但删草稿失败时退出码仍为 **0**，`sent=true,
+- `draft send` 部分失败：SendMail 成功但删草稿失败（含删草稿前 SyncKey 缺失/bootstrap 失败；SyncKey
+  在 SendMail 成功后才读取/bootstrap，其失败不阻止发信）时退出码仍为 **0**，`sent=true,
   draft_deleted=false` + warning；**绝不重跑 `draft send`**（会重复发信），按 warning 手动删草稿；
   SendMail 明确失败（HTTP 错误响应）时草稿保留并报错，可核实后重试；若为超时/网络错误等结果不确定
   情况，邮件可能已投递，不要直接重试，先核实（收件箱/已发送或其他客户端）再决定；草稿不会自动删除。

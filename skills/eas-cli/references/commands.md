@@ -497,9 +497,12 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
   RFC822 MIME，CRLF>}`（可选 `ClientId`）；**不**单独发 Email Subject/To/Cc 或 Body.Type=1/2
   （服务器会忽略，P11a 实测）。`draft edit` 不使用 `Sync Change`（对草稿内容不生效），而是
   **替换式** `Sync Add` 新草稿 + `Sync Delete` 旧草稿（`DeletesAsMoves=0` 永久删除）。
-- 变更前要求本地草稿文件夹已有 `sync_state.sync_key`；缺失时先做 Sync bootstrap（`SyncKey=0`）
-  取新 key（失败不改本地）；`Collection/Status=3`（SyncKey 失效）直接报错并提示先 `sync -f 草稿箱`，
-  不重放 Add。变更请求（Add/Delete）非幂等、不自动重试；成功后保存响应中的新 SyncKey。
+- `draft new/import/edit` 的 Add 与 `draft delete` 的 Delete 在请求前要求本地草稿文件夹已有
+  `sync_state.sync_key`；缺失时先做 Sync bootstrap（`SyncKey=0`）取新 key（失败不改本地）；
+  `Collection/Status=3`（SyncKey 失效）直接报错并提示先 `sync -f 草稿箱`，不重放 Add。变更请求
+  （Add/Delete）非幂等、不自动重试；成功后保存响应中的新 SyncKey。
+- `draft send` 先 `SendMail`，成功后才为 Sync Delete 读取/bootstrap SyncKey；SyncKey 缺失或 bootstrap
+  失败不会阻止发信（邮件已发出、草稿保留，按删草稿失败输出 warning），不得重跑 `draft send`。
 - Drafts 同步固定 `FilterType=0`（不受 `[sync] filter_type` 影响；`sync --all` 同），以便看到
   超过 3 个月的旧草稿。服务器不在增量 Sync 中回传 Delete 事件，Delete 成功后本地直接删行。
 - `draft new/edit` 均**拒绝 `--bcc`**（EAS Sync 不回传 Bcc，无法往返）：`invalid input`（退出 1），
@@ -605,11 +608,12 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
   `--sign`、`--encrypt`、`[smime] default_mode`、`--pfx`、`--pfx-pass-stdin`（规则同 `send`：
   `--pfx-pass-stdin` 不能与 `--dry-run` 同用，需要签名/加密且使用 pfx 身份；`--body-file` 不适用）。
   `--bcc` 仅本次发送加入 MIME，输出只显示数量。
-- 顺序：`SendMail`（非幂等、不重试）→ HTTP 200 后对草稿执行 Sync Delete（`DeletesAsMoves=0`）
-  并删本地行。SendMail 失败保留草稿并直接报错；SendMail 成功但删草稿失败：**退出码 0**，
-  `sent=true, draft_deleted=false` + `warning`，保留本地行，**严禁自动重试 SendMail**；服务器已
-  删但本地删行失败时退出 0、`sent=true, draft_deleted=true, local_removed=false` + warning（失效
-  缓存正文），提示用 `draft delete <server_id> --id --local` 清理陈旧本地行；绝不重跑 `draft send`。
+- 顺序：`SendMail`（非幂等、不重试）→ HTTP 200 后对草稿执行 Sync Delete（`DeletesAsMoves=0`，此时
+  才读取/bootstrap 草稿箱 SyncKey）并删本地行。SendMail 失败保留草稿并直接报错；SendMail 成功但
+  删草稿失败（含 SyncKey 缺失/bootstrap 失败）：**退出码 0**，`sent=true, draft_deleted=false` +
+  `warning`，保留本地行，**严禁自动重试 SendMail**；服务器已删但本地删行失败时退出 0、
+  `sent=true, draft_deleted=true, local_removed=false` + warning（失效缓存正文），提示用
+  `draft delete <server_id> --id --local` 清理陈旧本地行；绝不重跑 `draft send`。
 - `--dry-run`：仍需 config + 账号/本地草稿；不联网、不取密码、不读 pfx/证书、不 Fetch 服务器
   正文/附件（只输出基于本地缓存的 To/Cc/Bcc 数量/Subject/附件元信息/Mode 计划，可能非最新）；
   不发送、不删草稿。
