@@ -29,15 +29,45 @@ pub struct SmimeOutcome {
     pub fetched: bool,
 }
 
-/// 消息是否带有可离线读取的 S/MIME 附件（有 `local_path` 且文件可读）。
+/// 消息是否带有可离线读取的 S/MIME 附件（任意 `.p7m`/`.p7s` 附件有 `local_path` 且文件可读）。
 pub fn has_local_smime_attachment(message: &StoredMessage) -> bool {
-    let Some(kind) = smime::detect_smime(message) else {
-        return false;
-    };
-    match smime::find_smime_attachment(message, kind) {
-        Some(attachment) => attachment_local_bytes(attachment).is_some(),
-        None => false,
-    }
+    message.attachments.iter().any(|attachment| {
+        is_smime_candidate_name(attachment) && attachment_local_bytes(attachment).is_some()
+    })
+}
+
+/// 按 [`find_smime_candidate`] 的 kind 优先规则判断实际选中的候选附件是否可离线读取。
+///
+/// 例如同时存在本地 `.p7s` 与未缓存 `.p7m` 时，`SmimeKind::Encrypted` 的候选是 `.p7m`，
+/// 此处返回 `false`，调用方必须解析凭据并提供 Transport 以便联网 Fetch。
+pub fn has_local_smime_candidate(message: &StoredMessage, kind: SmimeKind) -> bool {
+    find_smime_candidate(message, kind)
+        .is_some_and(|attachment| attachment_local_bytes(attachment).is_some())
+}
+
+fn is_smime_candidate_name(attachment: &StoredAttachment) -> bool {
+    [
+        attachment.display_name.as_deref(),
+        Some(attachment.file_reference.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|name| {
+        let base = name
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        base.ends_with(".p7m") || base.ends_with(".p7s")
+    })
+}
+
+/// 按 `kind` 优先查找 S/MIME 候选附件；找不到时回退到任意 `.p7m`/`.p7s` 附件，
+/// 实际类型随后由 CMS 结构判定。
+fn find_smime_candidate(message: &StoredMessage, kind: SmimeKind) -> Option<&StoredAttachment> {
+    smime::find_smime_attachment(message, kind)
+        .or_else(|| smime::find_any_smime_attachment(message))
 }
 
 fn attachment_local_bytes(attachment: &StoredAttachment) -> Option<Vec<u8>> {
@@ -53,6 +83,34 @@ struct AttachmentLoad {
     bytes: Result<Vec<u8>>,
     /// 是否实际发起了 ItemOperations Fetch（响应解码失败也算已发起）。
     fetched: bool,
+    from_local: bool,
+}
+
+/// P15 读信模式的 S/MIME 附件加载策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmimeLoadMode {
+    /// 本地 `local_path` 优先，没有可读本地文件时才联网（旧行为）。
+    LocalPreferred,
+    /// 忽略本地缓存，强制 ItemOperations Fetch（`--fetch` 绕过缓存）。
+    NetworkOnly,
+    /// 只读本地缓存，不联网（`--fetch` 失败后的旧结果回退）。
+    LocalOnly,
+}
+
+/// P15 读信模式加载的 S/MIME 附件字节（明文仅内存存活，不落库）。
+#[derive(Debug)]
+pub struct SmimeBytes {
+    pub bytes: Result<Vec<u8>>,
+    pub fetched: bool,
+    pub from_local: bool,
+}
+
+/// 旧附件处理结果是否可用于 `--fetch` 失败时回退。
+///
+/// 解密/验签实际产出结果（包括签名验证失败状态）可用；仅报错且没有可用结果的
+/// `Unverified` 结果（如 Fetch/凭据/解析失败）不可用。
+pub fn smime_result_usable(result: &SmimeResult) -> bool {
+    result.error.is_none() || result.status != SmimeStatus::Unverified
 }
 
 fn attachment_identity_error(expected: &MessageIdentity, attachment_id: i64) -> Error {
@@ -87,23 +145,64 @@ fn load_attachment_bytes(
     message: &StoredMessage,
     attachment: &StoredAttachment,
 ) -> Result<AttachmentLoad> {
+    load_attachment_bytes_with_mode(
+        store,
+        expected,
+        Some(transport),
+        message,
+        attachment,
+        SmimeLoadMode::LocalPreferred,
+    )
+}
+
+fn load_attachment_bytes_with_mode(
+    store: &Store,
+    expected: &MessageIdentity,
+    transport: Option<&dyn CommandTransport>,
+    message: &StoredMessage,
+    attachment: &StoredAttachment,
+    mode: SmimeLoadMode,
+) -> Result<AttachmentLoad> {
     let (_, current) = require_attachment_exact(store, expected, attachment)?;
     if current.local_path != attachment.local_path {
         return Err(attachment_identity_error(expected, attachment.id));
     }
-    if let Some(local_path) = current.local_path.as_deref() {
-        if let Some(bytes) = attachment_local_bytes(&current) {
-            // 读取本地文件后再确认消息身份与附件的 local_path 未被并发改写/复用。
-            let (_, after) = require_attachment_exact(store, expected, attachment)?;
-            if after.local_path.as_deref() != Some(local_path) {
-                return Err(attachment_identity_error(expected, attachment.id));
+    if mode != SmimeLoadMode::NetworkOnly {
+        if let Some(local_path) = current.local_path.as_deref() {
+            if let Some(bytes) = attachment_local_bytes(&current) {
+                // 读取本地文件后再确认消息身份与附件的 local_path 未被并发改写/复用。
+                let (_, after) = require_attachment_exact(store, expected, attachment)?;
+                if after.local_path.as_deref() != Some(local_path) {
+                    return Err(attachment_identity_error(expected, attachment.id));
+                }
+                return Ok(AttachmentLoad {
+                    bytes: Ok(bytes),
+                    fetched: false,
+                    from_local: true,
+                });
             }
+        }
+        if mode == SmimeLoadMode::LocalOnly {
             return Ok(AttachmentLoad {
-                bytes: Ok(bytes),
+                bytes: Err(Error::Config(format!(
+                    "S/MIME attachment for message {} is not available locally",
+                    message.server_id
+                ))),
                 fetched: false,
+                from_local: false,
             });
         }
     }
+    let Some(transport) = transport else {
+        return Ok(AttachmentLoad {
+            bytes: Err(Error::Config(format!(
+                "network fetch is not available for S/MIME attachment of message {}",
+                message.server_id
+            ))),
+            fetched: false,
+            from_local: false,
+        });
+    };
     // 发起 Fetch 前确认精确身份与附件仍归属于该消息。
     let (_, before_fetch) = require_attachment_exact(store, expected, attachment)?;
     if before_fetch.local_path != attachment.local_path {
@@ -115,6 +214,7 @@ fn load_attachment_bytes(
             return Ok(AttachmentLoad {
                 bytes: Err(err),
                 fetched: false,
+                from_local: false,
             })
         }
     };
@@ -131,6 +231,7 @@ fn load_attachment_bytes(
                     message.server_id
                 ))),
                 fetched: true,
+                from_local: false,
             })
         }
     };
@@ -143,22 +244,68 @@ fn load_attachment_bytes(
     Ok(AttachmentLoad {
         bytes,
         fetched: true,
+        from_local: false,
     })
 }
 
-fn body_candidates(body_text: Option<&str>) -> Vec<Vec<u8>> {
-    let Some(text) = body_text else {
-        return Vec::new();
+/// P15 读信模式按显式策略加载 S/MIME 附件字节。
+///
+/// 按 `expected` 复查完整身份；本地读取前后与 Fetch 后都做身份校验。
+/// 返回的 [`SmimeBytes`] 中 `bytes` 为错误时不代表身份校验失败（身份错误仍以 `Err` 返回）。
+pub fn load_smime_attachment_bytes(
+    store: &Store,
+    expected: &MessageIdentity,
+    transport: Option<&dyn CommandTransport>,
+    message: &StoredMessage,
+    kind: SmimeKind,
+    mode: SmimeLoadMode,
+) -> Result<SmimeBytes> {
+    let Some(attachment) = find_smime_candidate(message, kind) else {
+        let name = match kind {
+            SmimeKind::Encrypted => "smime.p7m",
+            SmimeKind::Signed => "smime.p7s",
+        };
+        return Err(Error::Config(format!(
+            "message {} ({}) has no {name} attachment",
+            message.id, message.server_id
+        )));
     };
-    let mut candidates = vec![text.as_bytes().to_vec()];
+    let load =
+        load_attachment_bytes_with_mode(store, expected, transport, message, attachment, mode)?;
+    Ok(SmimeBytes {
+        bytes: load.bytes,
+        fetched: load.fetched,
+        from_local: load.from_local,
+    })
+}
+
+fn push_body_candidate(candidates: &mut Vec<Vec<u8>>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let raw = text.as_bytes().to_vec();
+    if !candidates.contains(&raw) {
+        candidates.push(raw);
+    }
     let normalized = if text.contains("\r\n") {
         text.replace("\r\n", "\n")
     } else {
         text.replace('\n', "\r\n")
     };
-    let normalized_bytes = normalized.into_bytes();
-    if candidates[0] != normalized_bytes {
-        candidates.push(normalized_bytes);
+    let normalized = normalized.into_bytes();
+    if !candidates.contains(&normalized) {
+        candidates.push(normalized);
+    }
+}
+
+/// detached 验签的外层候选正文：纯文本与 HTML（按 UTF-8 原样 + LF/CRLF 换行变体）。
+fn body_candidates(body_text: Option<&str>, body_html: Option<&str>) -> Vec<Vec<u8>> {
+    let mut candidates = Vec::new();
+    if let Some(text) = body_text {
+        push_body_candidate(&mut candidates, text);
+    }
+    if let Some(html) = body_html {
+        push_body_candidate(&mut candidates, html);
     }
     candidates
 }
@@ -210,7 +357,7 @@ pub fn decrypt_message(
     }
 }
 
-fn missing_attachment_outcome(
+pub fn missing_attachment_outcome(
     kind: SmimeKind,
     message: &StoredMessage,
     fetched: bool,
@@ -268,16 +415,26 @@ fn handle_encrypted(
             })
         }
     };
-    let decrypted = match smime::decrypt_p7m_bytes(&bytes, config, runner) {
+    Ok(decrypt_encrypted_bytes(&bytes, config, runner, fetched))
+}
+
+/// 使用已加载的 `smime.p7m` 字节解密并检查内层 MIME（P15 与旧路径共用）。
+pub fn decrypt_encrypted_bytes(
+    bytes: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+    fetched: bool,
+) -> SmimeOutcome {
+    let decrypted = match smime::decrypt_p7m_bytes(bytes, config, runner) {
         Ok(decrypted) => decrypted,
         Err(err) => {
-            return Ok(SmimeOutcome {
+            return SmimeOutcome {
                 result: SmimeResult::error_result(
                     SmimeKind::Encrypted,
                     format!("failed to decrypt S/MIME message: {err}"),
                 ),
                 fetched,
-            })
+            }
         }
     };
     let inspected = smime::inspect_decrypted_payload(&decrypted.bytes, config, runner);
@@ -320,7 +477,7 @@ fn handle_encrypted(
             }
         }
     };
-    Ok(SmimeOutcome {
+    SmimeOutcome {
         result: SmimeResult {
             kind: SmimeKind::Encrypted,
             status,
@@ -333,7 +490,7 @@ fn handle_encrypted(
             inner: inspected.inner,
         },
         fetched,
-    })
+    }
 }
 
 fn handle_signed(
@@ -392,12 +549,31 @@ fn handle_signed_with_limit(
             })
         }
     };
-    let candidates = body_candidates(message.body_text.as_deref());
+    Ok(verify_signed_bytes(
+        message,
+        &bytes,
+        config,
+        runner,
+        fetched,
+        max_payload_bytes,
+    ))
+}
+
+/// 使用已加载的 `smime.p7s` 字节按顶层 CMS 结构验签（P15 与旧路径共用）。
+pub fn verify_signed_bytes(
+    message: &StoredMessage,
+    bytes: &[u8],
+    config: &SmimeConfig,
+    runner: &dyn CommandRunner,
+    fetched: bool,
+    max_payload_bytes: usize,
+) -> SmimeOutcome {
+    let candidates = body_candidates(message.body_text.as_deref(), message.body_html.as_deref());
     let mut body_text = message.body_text.clone();
     let mut body_authoritative = false;
     let mut inner: Option<InnerMime> = None;
     let mut parse_warning: Option<String> = None;
-    let verify = match smime::classify_top_level_pkcs7_payload(&bytes, max_payload_bytes) {
+    let verify = match smime::classify_top_level_pkcs7_payload(bytes, max_payload_bytes) {
         smime::Pkcs7PayloadKind::Opaque(der) => {
             // opaque signedData 一旦识别成功，正文只来自 eContent；即使内容为空/仅附件，
             // 也不能回退到缓存的外部正文或 HTML（与文件名无关，只看 CMS 结构）。
@@ -423,7 +599,14 @@ fn handle_signed_with_limit(
             smime::verify_detached_p7s_candidates(&der, &candidates, config, runner)
         }
         smime::Pkcs7PayloadKind::Invalid(message) => {
-            smime::VerifyOutcome::error(SmimeVerifyStatus::Unverified, message)
+            // 畸形/空载荷/未知 CMS 结构不能走 detached 验签或展示外层正文。
+            body_authoritative = true;
+            body_text = None;
+            inner = Some(InnerMime::default());
+            smime::VerifyOutcome::error(
+                SmimeVerifyStatus::Unverified,
+                format!("invalid S/MIME signed attachment structure: {message}"),
+            )
         }
         smime::Pkcs7PayloadKind::Oversized => {
             // 超限时绝不回退 detached 验签或外层缓存正文。
@@ -456,7 +639,7 @@ fn handle_signed_with_limit(
         (Some(parse), None) => Some(parse),
         (None, verify_warning) => verify_warning,
     };
-    Ok(SmimeOutcome {
+    SmimeOutcome {
         result: SmimeResult {
             kind: SmimeKind::Signed,
             status,
@@ -469,7 +652,41 @@ fn handle_signed_with_limit(
             inner,
         },
         fetched,
-    })
+    }
+}
+
+/// 构造 S/MIME 错误结果（旧路径与 P15 失败展示共用）。不让错误信息包含凭据。
+pub fn smime_error_result(
+    kind: SmimeKind,
+    message: &StoredMessage,
+    config: &SmimeConfig,
+    error: impl Into<String>,
+) -> SmimeResult {
+    SmimeResult {
+        kind,
+        status: SmimeStatus::Unverified,
+        backend: if kind == SmimeKind::Signed {
+            Some(smime::verify_backend(config))
+        } else {
+            None
+        },
+        signer: None,
+        body_text: if kind == SmimeKind::Signed {
+            message.body_text.clone()
+        } else {
+            None
+        },
+        warning: None,
+        error: Some(error.into()),
+        body_authoritative: false,
+        inner: None,
+    }
+}
+
+/// 给已有结果追加 warning（`--fetch` 回退旧附件结果时使用）。
+pub fn with_result_warning(mut outcome: SmimeOutcome, warning: &str) -> SmimeOutcome {
+    outcome.result.warning = Some(append_warning(outcome.result.warning.take(), warning));
+    outcome
 }
 
 #[cfg(test)]
@@ -800,10 +1017,11 @@ mod tests {
     }
 
     fn detached_signed_p7s() -> Vec<u8> {
-        // 最小 DER ContentInfo(signedData)，encapsulatedContentInfo 没有 eContent。
+        // 最小但结构完整的 DER ContentInfo(signedData)，encapsulatedContentInfo 没有 eContent。
         vec![
-            0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
-            0x03, 0x02, 0x01, 0x00,
+            0x30, 0x23, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x16, 0x30, 0x14, 0x02, 0x01, 0x01, 0x31, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86,
+            0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x31, 0x00,
         ]
     }
 
@@ -1196,7 +1414,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
     fn signed_message_verifies_detached_p7s_and_preserves_body_and_db() {
         let (db, store, folder_id) = setup("signed");
         let p7s_path = db.dir.join("smime.p7s");
-        fs::write(&p7s_path, b"\x30\x82\x01\x00fake-p7s-der").unwrap();
+        fs::write(&p7s_path, detached_signed_p7s()).unwrap();
         let id = insert_message(
             &store,
             folder_id,
@@ -1409,7 +1627,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
     fn signed_message_without_body_is_unverified_not_valid() {
         let (db, store, folder_id) = setup("signed_no_body");
         let p7s_path = db.dir.join("smime.p7s");
-        fs::write(&p7s_path, b"\x30\x82\x01\x00fake-p7s-der").unwrap();
+        fs::write(&p7s_path, detached_signed_p7s()).unwrap();
         let id = insert_message(
             &store,
             folder_id,
@@ -1455,7 +1673,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
     fn signed_message_with_failing_signature_reports_failure_with_body() {
         let (db, store, folder_id) = setup("signed_bad");
         let p7s_path = db.dir.join("smime.p7s");
-        fs::write(&p7s_path, b"\x30\x82\x01\x00fake-p7s-der").unwrap();
+        fs::write(&p7s_path, detached_signed_p7s()).unwrap();
         let id = insert_message(
             &store,
             folder_id,
@@ -1522,14 +1740,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
                 return Ok(CommandOutput::success(Vec::new()));
             }
             if args.get(1).map(String::as_str) == Some("-decrypt") {
-                fs::write(
-                    arg_value(args, "-out").unwrap(),
-                    [
-                        0x30u8, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
-                        0x02, 0xa0, 0x03, 0x02, 0x01, 0x00,
-                    ],
-                )
-                .unwrap();
+                fs::write(arg_value(args, "-out").unwrap(), detached_signed_p7s()).unwrap();
                 return Ok(CommandOutput::success(Vec::new()));
             }
             if args.first().map(String::as_str) == Some("pkcs7") {
@@ -1601,14 +1812,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
                 return Ok(CommandOutput::success(Vec::new()));
             }
             if args.get(1).map(String::as_str) == Some("-decrypt") {
-                fs::write(
-                    arg_value(args, "-out").unwrap(),
-                    [
-                        0x30u8, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
-                        0x02, 0xa0, 0x03, 0x02, 0x01, 0x00,
-                    ],
-                )
-                .unwrap();
+                fs::write(arg_value(args, "-out").unwrap(), detached_signed_p7s()).unwrap();
                 return Ok(CommandOutput::success(Vec::new()));
             }
             if args.first().map(String::as_str) == Some("pkcs7") {
@@ -2417,6 +2621,79 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
             Some(&b"Cached detached body"[..])
         );
         assert!(transport.requests().is_empty());
+    }
+
+    #[test]
+    fn invalid_signed_attachments_fail_closed_without_verify_or_outer_body() {
+        let old_minimal = vec![
+            0x30u8, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x03, 0x02, 0x01, 0x00,
+        ];
+        let data_oid = vec![
+            0x30u8, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ];
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("malformed-der", b"\x30\x82\x01\x00fake-p7s-der".to_vec()),
+            ("older-minimal-signed-data", old_minimal),
+            ("empty", Vec::new()),
+            (
+                "forged-mime-signed-data-garbage",
+                mime_wrapped_pkcs7("signed-data", b"not a CMS payload"),
+            ),
+            (
+                "forged-mime-signed-data-data-oid",
+                mime_wrapped_pkcs7("signed-data", &data_oid),
+            ),
+        ];
+        for (name, payload) in cases {
+            let (db, store, folder_id) = setup(&format!("signed_invalid_{name}"));
+            let p7s_path = db.dir.join("smime.p7s");
+            fs::write(&p7s_path, &payload).unwrap();
+            let id = insert_message(
+                &store,
+                folder_id,
+                "1:signed-invalid",
+                Some("Cached outer body"),
+                Some("signed"),
+                vec![attachment(
+                    "smime.p7s",
+                    "ref-p7s",
+                    Some(payload.len() as u32),
+                )],
+            );
+            mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
+            let message = store.get_message(id).unwrap().unwrap();
+            let runner = MockRunner::new(|_program, _args| {
+                panic!("verify/decrypt must not run for invalid signed payload")
+            });
+            let transport = MockTransport::new(vec![]);
+            let outcome = decrypt_message(
+                &store,
+                &identity_for_message(&store, id),
+                &transport,
+                &message,
+                &openssl_verify_config(),
+                &runner,
+            )
+            .expect("fail-closed invalid signed attachment");
+            assert!(runner.calls().is_empty(), "case={name}");
+            assert!(transport.requests().is_empty(), "case={name}");
+            assert!(!outcome.fetched, "case={name}");
+            assert_eq!(
+                outcome.result.status,
+                SmimeStatus::Unverified,
+                "case={name}"
+            );
+            assert!(outcome.result.body_authoritative, "case={name}");
+            assert!(outcome.result.body_text.is_none(), "case={name}");
+            assert!(outcome.result.inner.is_some(), "case={name}");
+            assert!(outcome.result.warning.is_none(), "case={name}");
+            let error = outcome.result.error.expect("error");
+            assert!(
+                error.contains("invalid S/MIME signed attachment structure"),
+                "case={name} error={error}"
+            );
+        }
     }
 
     #[test]

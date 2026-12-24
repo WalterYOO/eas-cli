@@ -19,7 +19,9 @@ use crate::error::{Error, Result};
 use crate::html_text::html_to_text;
 use crate::mime::{self, ThreadingHeaders};
 use crate::service::read;
-use crate::store::{MessageIdentity, Store, StoredMessage, BODY_STATE_FULL, BODY_STATE_PARTIAL};
+use crate::store::{
+    HtmlUpdateOutcome, MessageIdentity, Store, StoredMessage, BODY_STATE_FULL, BODY_STATE_PARTIAL,
+};
 use crate::wbxml::tokens::{PAGE_AIRSYNC_BASE, PAGE_ITEM_OPERATIONS};
 use crate::wbxml::{decode_strict, WbxmlNode, WbxmlValue};
 
@@ -832,9 +834,11 @@ pub fn fetch_quote_body(
         BODY_STATE_FULL
     };
     if text.trim().is_empty() {
-        let updated = store.update_message_html(&ctx.identity, &html_text, state)?;
-        if !updated {
-            return Err(message_identity_changed_error(&ctx.identity));
+        match store.update_message_html(&ctx.identity, &html_text, state)? {
+            HtmlUpdateOutcome::Updated | HtmlUpdateOutcome::SkippedBlank => {}
+            HtmlUpdateOutcome::NotFound => {
+                return Err(message_identity_changed_error(&ctx.identity));
+            }
         }
         return Ok(QuoteBodyOutcome {
             body: None,
@@ -844,10 +848,17 @@ pub fn fetch_quote_body(
             )],
         });
     }
-    let updated =
-        store.update_message_html_and_body(&ctx.identity, &html_text, state, &text, state)?;
-    if !updated {
-        return Err(message_identity_changed_error(&ctx.identity));
+    match store.update_message_html_and_body(&ctx.identity, &html_text, state, &text, state)? {
+        HtmlUpdateOutcome::Updated => {}
+        HtmlUpdateOutcome::SkippedBlank => {
+            return Err(Error::Db(format!(
+                "message {} returned blank HTML while caching HTML body",
+                message.id
+            )));
+        }
+        HtmlUpdateOutcome::NotFound => {
+            return Err(message_identity_changed_error(&ctx.identity));
+        }
     }
     let mut warnings = Vec::new();
     if html.truncated {
@@ -2909,6 +2920,35 @@ mod tests {
         assert!(out.warnings[0].contains("no readable text"), "{out:?}");
         let stored = store.get_message(id).unwrap().unwrap();
         assert_eq!(stored.body_html.as_deref(), Some("<style>p{}</style>"));
+        assert_eq!(stored.body_state, BODY_STATE_MISSING);
+
+        // Type=2 仅空白：无可读文本、不写缓存，且不能误报身份变化。
+        let id = insert_message(
+            &store,
+            folder.id,
+            "1:ws_html",
+            Some("S"),
+            Some("alice@example.com"),
+            &["bob@example.com"],
+            &[],
+            None,
+            BODY_STATE_MISSING,
+            None,
+            None,
+        );
+        let transport = MockTransport::new().with_posts(vec![
+            MockReply::Ok(text_response("1", None, Some("1"), None, None)),
+            MockReply::Ok(text_response("1", None, Some("2"), None, Some("   \n\t"))),
+        ]);
+        let ctx = context_for(&store, account_id, id);
+        let out = fetch_quote_body(&store, &transport, &ctx, false).unwrap();
+        assert_eq!(out.body, None);
+        assert_eq!(out.warnings.len(), 1);
+        assert!(out.warnings[0].contains("quote omitted"), "{out:?}");
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html, None);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
+        assert_eq!(stored.body_text, None);
         assert_eq!(stored.body_state, BODY_STATE_MISSING);
     }
 

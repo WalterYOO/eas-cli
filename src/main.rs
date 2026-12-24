@@ -11,6 +11,7 @@ mod html_doc;
 mod html_text;
 mod keychain;
 mod mime;
+mod render;
 mod secure_fs;
 mod service;
 mod smime;
@@ -24,7 +25,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use serde::Serialize;
 
 use crate::cli::{Cli, Command, DraftAction, SmimeAction};
@@ -40,6 +41,7 @@ use crate::service::draft as draft_service;
 use crate::service::eml as eml_service;
 use crate::service::mutate as mutate_service;
 use crate::service::read as read_service;
+use crate::service::read_modes;
 use crate::service::reply as reply_service;
 use crate::service::send as send_service;
 use crate::service::smime as smime_service;
@@ -47,7 +49,8 @@ use crate::service::sync as sync_service;
 use crate::service::watch as watch_service;
 use crate::smime::{SignMode, SmimeKind, SmimeResult, SmimeStatus, SystemRunner};
 use crate::store::{
-    FolderStats, MessageIdentity, SearchResult, SeqMessage, Store, StoredAttachment, StoredMessage,
+    is_non_whitespace_html, FolderStats, MessageIdentity, SearchResult, SeqMessage, Store,
+    StoredAttachment, StoredMessage,
 };
 use crate::terminal::read_secret_interactive;
 #[cfg(test)]
@@ -55,10 +58,30 @@ use crate::terminal::DropGuard;
 
 fn main() {
     let cli = Cli::parse();
+    if let Err(message) = validate_cli_usage(&cli) {
+        Cli::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
     if let Err(err) = run(cli) {
         eprintln!("eas-cli: {err}");
         std::process::exit(err.exit_code());
     }
+}
+
+/// 全局 `--json` 可出现在子命令前，绕过 clap 子命令参数的 conflicts 声明；
+/// 在入口显式拒绝与 P15 模式互斥的组合，按用法错误（exit 2）处理。
+fn validate_cli_usage(cli: &Cli) -> std::result::Result<(), String> {
+    if let Command::Read { agent, open, .. } = &cli.command {
+        if cli.json && (*agent || *open) {
+            return Err(
+                "the argument '--json' cannot be used with '--agent' or '--open' for `read` \
+                 (use `--html --json` for legacy JSON output)"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -133,6 +156,10 @@ fn run(cli: Cli) -> Result<()> {
             folder,
             fetch,
             html,
+            agent,
+            open,
+            allow_remote,
+            print_path,
         } => run_read(
             &config_path,
             target.as_deref(),
@@ -143,6 +170,10 @@ fn run(cli: Cli) -> Result<()> {
             fetch,
             html,
             cli.json,
+            agent,
+            open,
+            allow_remote,
+            print_path,
         ),
         Command::Show {
             target,
@@ -835,7 +866,16 @@ fn run_read(
     force_fetch: bool,
     html: bool,
     json: bool,
+    agent: bool,
+    open: bool,
+    allow_remote: bool,
+    print_path: bool,
 ) -> Result<()> {
+    if json && (agent || open) {
+        return Err(Error::InvalidInput(
+            "--json cannot be combined with --agent or --open for `read`".to_string(),
+        ));
+    }
     if let Some(target) = target {
         if !latest {
             validate_target_input(target, by_id)?;
@@ -853,6 +893,23 @@ fn run_read(
     let mut message = resolved.message;
     let resolve_password =
         |email: &str| keychain::resolve_password(email).map(|(_source, password)| password);
+
+    // P15 新模式：默认 human、--agent、--open（--json / --html 仍走旧兼容路径，
+    // 其中 --html --json 必须保持旧 JSON 语义）。
+    if !json && !html {
+        return run_read_p15(
+            &config,
+            account,
+            &store,
+            &smime_identity,
+            &resolve_password,
+            force_fetch,
+            agent,
+            open,
+            allow_remote,
+            print_path,
+        );
+    }
 
     let fetch_outcome = fetch_for_read_mode(
         &store,
@@ -909,6 +966,212 @@ fn run_read(
             "{}",
             format_message_detail_with_smime(&message, smime_hint, smime_result.as_ref())
         );
+    }
+    Ok(())
+}
+
+struct MainP15Services<'a> {
+    config: &'a config::AppConfig,
+    account: &'a AccountConfig,
+    resolve_credentials: &'a dyn Fn(&str) -> Result<String>,
+    #[cfg(test)]
+    transport_override: Option<&'a dyn CommandTransport>,
+}
+
+impl<'a> MainP15Services<'a> {
+    fn new(
+        config: &'a config::AppConfig,
+        account: &'a AccountConfig,
+        resolve_credentials: &'a dyn Fn(&str) -> Result<String>,
+    ) -> Self {
+        Self {
+            config,
+            account,
+            resolve_credentials,
+            #[cfg(test)]
+            transport_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_transport(
+        config: &'a config::AppConfig,
+        account: &'a AccountConfig,
+        resolve_credentials: &'a dyn Fn(&str) -> Result<String>,
+        transport: &'a dyn CommandTransport,
+    ) -> Self {
+        Self {
+            config,
+            account,
+            resolve_credentials,
+            transport_override: Some(transport),
+        }
+    }
+}
+
+impl read_modes::P15Services for MainP15Services<'_> {
+    fn fetch_outer_html(
+        &self,
+        store: &Store,
+        expected: &MessageIdentity,
+        message: &mut StoredMessage,
+        force_fetch: bool,
+    ) -> Result<read_service::FetchOutcome> {
+        let password = (self.resolve_credentials)(&self.account.email)?;
+        #[cfg(test)]
+        if let Some(transport) = self.transport_override {
+            return read_service::ensure_p15_html_body(
+                store,
+                expected,
+                transport,
+                message,
+                force_fetch,
+            );
+        }
+        let transport = Transport::new(TransportConfig::from_account(self.account, &password));
+        read_service::ensure_p15_html_body(store, expected, &transport, message, force_fetch)
+    }
+
+    fn load_smime_bytes(
+        &self,
+        store: &Store,
+        expected: &MessageIdentity,
+        message: &StoredMessage,
+        kind: SmimeKind,
+        mode: smime_service::SmimeLoadMode,
+    ) -> Result<smime_service::SmimeBytes> {
+        if mode == smime_service::SmimeLoadMode::LocalOnly
+            || (mode == smime_service::SmimeLoadMode::LocalPreferred
+                && smime_service::has_local_smime_candidate(message, kind))
+        {
+            return smime_service::load_smime_attachment_bytes(
+                store,
+                expected,
+                None,
+                message,
+                kind,
+                smime_service::SmimeLoadMode::LocalPreferred,
+            );
+        }
+        let password = (self.resolve_credentials)(&self.account.email)?;
+        #[cfg(test)]
+        if let Some(transport) = self.transport_override {
+            return smime_service::load_smime_attachment_bytes(
+                store,
+                expected,
+                Some(transport),
+                message,
+                kind,
+                mode,
+            );
+        }
+        let transport = Transport::new(TransportConfig::from_account(self.account, &password));
+        smime_service::load_smime_attachment_bytes(
+            store,
+            expected,
+            Some(&transport),
+            message,
+            kind,
+            mode,
+        )
+    }
+
+    fn decrypt_encrypted(&self, bytes: &[u8], fetched: bool) -> smime_service::SmimeOutcome {
+        smime_service::decrypt_encrypted_bytes(bytes, &self.config.smime, &SystemRunner, fetched)
+    }
+
+    fn verify_signed(
+        &self,
+        message: &StoredMessage,
+        bytes: &[u8],
+        fetched: bool,
+    ) -> smime_service::SmimeOutcome {
+        smime_service::verify_signed_bytes(
+            message,
+            bytes,
+            &self.config.smime,
+            &SystemRunner,
+            fetched,
+            crate::smime::MAX_MIME_TOTAL_BYTES,
+        )
+    }
+
+    fn smime_error_result(
+        &self,
+        kind: SmimeKind,
+        message: &StoredMessage,
+        error: &str,
+    ) -> SmimeResult {
+        smime_service::smime_error_result(kind, message, &self.config.smime, error)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_read_p15(
+    config: &config::AppConfig,
+    account: &AccountConfig,
+    store: &Store,
+    expected: &MessageIdentity,
+    resolve_credentials: &dyn Fn(&str) -> Result<String>,
+    force_fetch: bool,
+    agent: bool,
+    open: bool,
+    allow_remote: bool,
+    print_path: bool,
+) -> Result<()> {
+    let services = MainP15Services::new(config, account, resolve_credentials);
+    let content = read_modes::load_p15_content(store, expected, force_fetch, &services)?;
+
+    if open {
+        let data_dir = store::schema::default_data_dir().ok_or_else(|| {
+            Error::Config("cannot determine data directory for preview".to_string())
+        })?;
+        let transport_cell = std::cell::RefCell::new(None::<Transport>);
+        let fetch_attachment = |attachment: &StoredAttachment| -> Result<Vec<u8>> {
+            let mut cached = transport_cell.borrow_mut();
+            if cached.is_none() {
+                let password = resolve_credentials(&account.email)?;
+                *cached = Some(Transport::new(TransportConfig::from_account(
+                    account, &password,
+                )));
+            }
+            attachments_service::load_draft_attachment_bytes(
+                cached.as_ref().expect("transport initialized"),
+                attachment,
+            )
+        };
+        let fetch_ref: &dyn Fn(&StoredAttachment) -> Result<Vec<u8>> = &fetch_attachment;
+        let preview = render::preview::generate_preview(&render::preview::PreviewRequest {
+            content: &content,
+            data_dir: &data_dir,
+            account_email: &account.email,
+            allow_remote,
+            fetch_attachment: Some(fetch_ref),
+            now: None,
+        })?;
+        for warning in &preview.warnings {
+            eprintln!("eas-cli: warning: {warning}");
+        }
+        if print_path {
+            println!("{}", preview.index_path.display());
+            return Ok(());
+        }
+        match render::preview::system_launch(&preview.index_path) {
+            Ok(()) => println!("opened: {}", preview.index_path.display()),
+            Err(err) => {
+                eprintln!("eas-cli: warning: failed to open browser: {err}");
+                println!("preview: {}", preview.index_path.display());
+            }
+        }
+        return Ok(());
+    }
+
+    if agent {
+        let output = render::agent::render_agent_json(&content)?;
+        println!("{output}");
+    } else {
+        let options = render::text::TextRenderOptions::from_env();
+        print!("{}", render::text::render_text(&content, &options));
     }
     Ok(())
 }
@@ -2556,7 +2819,7 @@ fn fetch_for_read_mode(
     let html_cached = message
         .body_html
         .as_deref()
-        .is_some_and(|html| !html.is_empty());
+        .is_some_and(is_non_whitespace_html);
     let encrypted = read_service::is_smime_encrypted(message);
 
     if html {
@@ -3304,7 +3567,10 @@ fn format_html_message_detail(
         push_body_text(&mut out, result.body_text.as_deref());
         return out;
     }
-    let html = message.body_html.as_deref().filter(|html| !html.is_empty());
+    let html = message
+        .body_html
+        .as_deref()
+        .filter(|html| is_non_whitespace_html(html));
     if html.is_some() {
         push_body_text(&mut out, html);
     } else if let Some(result) = smime {
@@ -5703,12 +5969,361 @@ mod tests {
         .expect_err("missing local body should surface auth error");
         assert!(matches!(err, Error::Auth(_)), "got {err:?}");
 
+        // 仅空白 HTML（即使 html_state=full）不算可用本地内容：Auth 错误仍返回。
+        let mut whitespace_sample = sample_stored_message(3);
+        whitespace_sample.body_state = "missing".to_string();
+        whitespace_sample.body_text = None;
+        let whitespace = persist_stored_message(&store, whitespace_sample);
+        store
+            .execute_batch_for_test(&format!(
+                "UPDATE message SET body_html = '   ', html_state = 'full' WHERE id = {};",
+                whitespace.id
+            ))
+            .unwrap();
+        let mut whitespace = store.get_message(whitespace.id).unwrap().unwrap();
+        let err = fetch_for_read(&store, &account, &mut whitespace, false, &|_email| {
+            Err(Error::Auth("no password stored".to_string()))
+        })
+        .expect_err("whitespace html must not count as local content");
+        assert!(matches!(err, Error::Auth(_)), "got {err:?}");
+
         // 非 Auth 错误即使本地有正文也不降级。
         let err = fetch_for_read(&store, &account, &mut message, false, &|_email| {
             Err(Error::Config("config failure".to_string()))
         })
         .expect_err("non-auth error should propagate");
         assert!(matches!(err, Error::Config(_)), "got {err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct P15MockTransport {
+        replies: RefCell<VecDeque<Vec<u8>>>,
+        requests: RefCell<Vec<(String, Vec<u8>, bool)>>,
+    }
+
+    impl P15MockTransport {
+        fn new(replies: Vec<Vec<u8>>) -> Self {
+            Self {
+                replies: RefCell::new(VecDeque::from(replies)),
+                requests: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CommandTransport for P15MockTransport {
+        fn post(&self, cmd: &str, body: &[u8], idempotent: bool) -> Result<Vec<u8>> {
+            self.requests
+                .borrow_mut()
+                .push((cmd.to_string(), body.to_vec(), idempotent));
+            self.replies
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| Error::Protocol(format!("unexpected mock post {cmd}")))
+        }
+    }
+
+    fn p15_html_fetch_response(html: &str) -> Vec<u8> {
+        let body = WbxmlNode::with_children(
+            tokens::PAGE_AIRSYNC_BASE,
+            "Body",
+            vec![
+                WbxmlNode::text(tokens::PAGE_AIRSYNC_BASE, "Type", "2"),
+                WbxmlNode::text(tokens::PAGE_AIRSYNC_BASE, "Data", html),
+            ],
+        );
+        let fetch = WbxmlNode::with_children(
+            tokens::PAGE_ITEM_OPERATIONS,
+            "Fetch",
+            vec![
+                WbxmlNode::text(tokens::PAGE_ITEM_OPERATIONS, "Status", "1"),
+                WbxmlNode::text(tokens::PAGE_AIRSYNC, "CollectionId", "1"),
+                WbxmlNode::text(tokens::PAGE_AIRSYNC, "ServerId", "1:msg"),
+                WbxmlNode::with_children(tokens::PAGE_ITEM_OPERATIONS, "Properties", vec![body]),
+            ],
+        );
+        let root = WbxmlNode::with_children(
+            tokens::PAGE_ITEM_OPERATIONS,
+            "ItemOperations",
+            vec![
+                WbxmlNode::text(tokens::PAGE_ITEM_OPERATIONS, "Status", "1"),
+                WbxmlNode::with_children(tokens::PAGE_ITEM_OPERATIONS, "Response", vec![fetch]),
+            ],
+        );
+        wbxml::encode(&root).expect("encode HTML fetch response")
+    }
+
+    fn p15_attachment_fetch_response(payload: &[u8]) -> Vec<u8> {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+        let fetch = WbxmlNode::with_children(
+            tokens::PAGE_ITEM_OPERATIONS,
+            "Fetch",
+            vec![
+                WbxmlNode::text(tokens::PAGE_ITEM_OPERATIONS, "Status", "1"),
+                WbxmlNode::with_children(
+                    tokens::PAGE_ITEM_OPERATIONS,
+                    "Properties",
+                    vec![WbxmlNode::text(
+                        tokens::PAGE_ITEM_OPERATIONS,
+                        "Data",
+                        encoded,
+                    )],
+                ),
+            ],
+        );
+        let root = WbxmlNode::with_children(
+            tokens::PAGE_ITEM_OPERATIONS,
+            "ItemOperations",
+            vec![
+                WbxmlNode::text(tokens::PAGE_ITEM_OPERATIONS, "Status", "1"),
+                WbxmlNode::with_children(tokens::PAGE_ITEM_OPERATIONS, "Response", vec![fetch]),
+            ],
+        );
+        wbxml::encode(&root).expect("encode attachment fetch response")
+    }
+
+    fn p15_fetch_request_body_type(request: &[u8]) -> Option<String> {
+        let nodes = wbxml::decode(request).expect("decode ItemOperations request");
+        let root = nodes
+            .iter()
+            .find(|node| node.name == Some("ItemOperations"))?;
+        let preference = root.find(tokens::PAGE_AIRSYNC_BASE, "BodyPreference")?;
+        preference
+            .child_named(tokens::PAGE_AIRSYNC_BASE, "Type")
+            .and_then(WbxmlNode::text_value)
+            .map(str::to_string)
+    }
+
+    fn p15_fetch_request_file_reference(request: &[u8]) -> Option<String> {
+        let nodes = wbxml::decode(request).expect("decode ItemOperations request");
+        let root = nodes
+            .iter()
+            .find(|node| node.name == Some("ItemOperations"))?;
+        root.find(tokens::PAGE_AIRSYNC_BASE, "FileReference")
+            .and_then(WbxmlNode::text_value)
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn p15_main_fetch_outer_html_requests_type2_for_detached_with_encrypted_hint() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-p15-detached-outer-fetch",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let cases = [
+            ("field-missing", Some("encrypted"), None, false),
+            ("p7m-missing", None, None, false),
+            ("field-whitespace", Some("encrypted"), Some("   "), false),
+            ("p7m-whitespace-force", None, Some("   "), true),
+        ];
+        for (index, (case, smime, whitespace_html, force_fetch)) in cases.into_iter().enumerate() {
+            let mut sample = sample_stored_message(30 + index as i64);
+            sample.server_id = format!("1:detached-{case}");
+            sample.body_text = Some("outer plain".to_string());
+            sample.body_state = "full".to_string();
+            sample.smime = smime.map(str::to_string);
+            sample.attachments = vec![StoredAttachment {
+                id: 1,
+                display_name: Some("smime.p7m".to_string()),
+                file_reference: format!("ref-{case}"),
+                size: Some(20),
+                is_inline: false,
+                content_id: None,
+                local_path: None,
+            }];
+            let persisted = persist_stored_message(&store, sample);
+            if let Some(whitespace) = whitespace_html {
+                store
+                    .execute_batch_for_test(&format!(
+                        "UPDATE message SET body_html = '{}', html_state = 'full' WHERE id = {};",
+                        whitespace, persisted.id
+                    ))
+                    .unwrap();
+            }
+            let mut message = store.get_message(persisted.id).unwrap().unwrap();
+            let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+            let identity = MessageIdentity::new(folder.account_id, &message);
+            let transport =
+                P15MockTransport::new(vec![p15_html_fetch_response("<p>fetched fresh HTML</p>")]);
+            let config = config::AppConfig::default();
+            let credential_calls = Cell::new(0);
+            let resolve_credentials = |email: &str| {
+                assert_eq!(email, "alice@example.com");
+                credential_calls.set(credential_calls.get() + 1);
+                Ok("dummy-credential".to_string())
+            };
+            let services = MainP15Services::with_transport(
+                &config,
+                &account,
+                &resolve_credentials,
+                &transport,
+            );
+            let outcome = <MainP15Services as read_modes::P15Services>::fetch_outer_html(
+                &services,
+                &store,
+                &identity,
+                &mut message,
+                force_fetch,
+            )
+            .unwrap_or_else(|err| panic!("case={case} fetch failed: {err}"));
+            assert!(outcome.fetched, "case={case}");
+            assert_eq!(outcome.warning, None, "case={case}");
+            assert_eq!(credential_calls.get(), 1, "case={case}");
+            let requests = transport.requests.borrow();
+            assert_eq!(requests.len(), 1, "case={case}");
+            assert_eq!(requests[0].0, "ItemOperations", "case={case}");
+            assert_eq!(
+                p15_fetch_request_body_type(&requests[0].1).as_deref(),
+                Some("2"),
+                "case={case}"
+            );
+            assert_eq!(
+                message.body_html.as_deref(),
+                Some("<p>fetched fresh HTML</p>"),
+                "case={case}"
+            );
+            let stored = store.get_message(message.id).unwrap().unwrap();
+            assert_eq!(
+                stored.body_html.as_deref(),
+                Some("<p>fetched fresh HTML</p>"),
+                "case={case}"
+            );
+            assert_eq!(stored.html_state, "full", "case={case}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p15_main_load_smime_bytes_uses_kind_candidate_for_local_availability() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-p15-kind-candidate",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p7s = dir.join("smime.p7s");
+        std::fs::write(&p7s, b"\x30\x82\x01\x00").unwrap();
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let mut sample = sample_stored_message(40);
+        sample.server_id = "1:local-p7s-uncached-p7m".to_string();
+        sample.body_text = None;
+        sample.body_state = "missing".to_string();
+        sample.smime = Some("encrypted".to_string());
+        sample.attachments = vec![
+            StoredAttachment {
+                id: 1,
+                display_name: Some("smime.p7s".to_string()),
+                file_reference: "ref-p7s".to_string(),
+                size: Some(4),
+                is_inline: false,
+                content_id: None,
+                local_path: Some(p7s.to_string_lossy().into_owned()),
+            },
+            StoredAttachment {
+                id: 2,
+                display_name: Some("smime.p7m".to_string()),
+                file_reference: "ref-p7m".to_string(),
+                size: Some(10),
+                is_inline: false,
+                content_id: None,
+                local_path: None,
+            },
+        ];
+        let message = persist_stored_message(&store, sample);
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        let identity = MessageIdentity::new(folder.account_id, &message);
+        let payload = b"server-p7m-bytes";
+        let transport = P15MockTransport::new(vec![p15_attachment_fetch_response(payload)]);
+        let config = config::AppConfig::default();
+        let credential_calls = Cell::new(0);
+        let resolve_credentials = |email: &str| {
+            assert_eq!(email, "alice@example.com");
+            credential_calls.set(credential_calls.get() + 1);
+            Ok("dummy-credential".to_string())
+        };
+        let services =
+            MainP15Services::with_transport(&config, &account, &resolve_credentials, &transport);
+        let loaded = <MainP15Services as read_modes::P15Services>::load_smime_bytes(
+            &services,
+            &store,
+            &identity,
+            &message,
+            SmimeKind::Encrypted,
+            smime_service::SmimeLoadMode::LocalPreferred,
+        )
+        .expect("candidate .p7m is not cached; should resolve credentials and fetch");
+        assert_eq!(credential_calls.get(), 1);
+        assert!(loaded.fetched);
+        assert!(!loaded.from_local);
+        assert_eq!(loaded.bytes.unwrap(), payload.as_slice());
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "ItemOperations");
+        assert_eq!(
+            p15_fetch_request_file_reference(&requests[0].1).as_deref(),
+            Some("ref-p7m")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p15_load_smime_bytes_preserves_auth_error_category() {
+        let dir = std::env::temp_dir().join(format!(
+            "eas-cli-main-test-{}-p15-smime-auth",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("eas.db")).unwrap();
+        let account = AccountConfig {
+            email: "alice@example.com".to_string(),
+            server: "mail.example.com".to_string(),
+            device_id: "eascli-12345678".to_string(),
+            device_type: "eascli".to_string(),
+        };
+        let mut sample = sample_stored_message(3);
+        sample.body_text = None;
+        sample.body_state = "missing".to_string();
+        sample.smime = Some("encrypted".to_string());
+        sample.attachments = vec![crate::store::StoredAttachment {
+            id: 1,
+            display_name: Some("smime.p7m".to_string()),
+            file_reference: "1:msg3:1".to_string(),
+            size: Some(10),
+            is_inline: false,
+            content_id: None,
+            local_path: None,
+        }];
+        let message = persist_stored_message(&store, sample);
+        let folder = store.folder_by_id(message.folder_id).unwrap().unwrap();
+        let identity = MessageIdentity::new(folder.account_id, &message);
+        let config = config::AppConfig::default();
+        let services = MainP15Services::new(&config, &account, &|_email| {
+            Err(Error::Auth("no password stored".to_string()))
+        });
+        let err = <MainP15Services as read_modes::P15Services>::load_smime_bytes(
+            &services,
+            &store,
+            &identity,
+            &message,
+            SmimeKind::Encrypted,
+            smime_service::SmimeLoadMode::LocalPreferred,
+        )
+        .expect_err("credential failure must remain Error::Auth");
+        assert!(matches!(err, Error::Auth(_)), "got {err:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

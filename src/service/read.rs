@@ -10,7 +10,8 @@ use crate::eas::item_ops;
 use crate::eas::transport::CommandTransport;
 use crate::error::{Error, Result};
 use crate::store::{
-    MessageIdentity, MessageLookup, Store, StoredMessage, BODY_STATE_FULL, BODY_STATE_PARTIAL,
+    is_non_whitespace_html, HtmlUpdateOutcome, MessageIdentity, MessageLookup, Store,
+    StoredMessage, BODY_STATE_FULL, BODY_STATE_PARTIAL,
 };
 
 /// 读信结果。
@@ -69,9 +70,21 @@ pub fn needs_fetch(message: &StoredMessage, force_fetch: bool) -> bool {
     force_fetch || message.body_state != BODY_STATE_FULL
 }
 
-/// 是否需要 Fetch HTML：`--fetch` 强制，或 `html_state != full`。
+/// 是否需要 Fetch HTML：`--fetch` 强制，或 `html_state != full`，或 `body_html`
+/// 缺失/仅空白（与 `body_text` / `choose_body` 的 trim 判空语义一致）。
 pub fn needs_html_fetch(message: &StoredMessage, force_fetch: bool) -> bool {
-    force_fetch || message.html_state != BODY_STATE_FULL
+    force_fetch
+        || message.html_state != BODY_STATE_FULL
+        || !message
+            .body_html
+            .as_deref()
+            .is_some_and(is_non_whitespace_html)
+}
+
+/// P15 读信模式的 HTML Fetch 判定：语义与 [`needs_html_fetch`] 一致，即使本地
+/// `body_text` 非空也要取 HTML。
+pub fn needs_p15_html_fetch(message: &StoredMessage, force_fetch: bool) -> bool {
+    needs_html_fetch(message, force_fetch)
 }
 
 fn body_text_is_empty(message: &StoredMessage) -> bool {
@@ -419,10 +432,10 @@ pub fn ensure_full_body(
 /// 若需要则通过 ItemOperations Fetch 取 HTML 正文（`BodyPreference/Type=2`），缓存到 DB。
 ///
 /// 语义与 [`ensure_full_body`] 对齐：
-/// - `force_fetch || html_state != full` 才请求；
-/// - 成功非空且未截断 → `body_html` + `html_state='full'`；
-/// - `Truncated=1` → 仅保存 `partial`（不把已有 `full` 降级）；
-/// - 空/缺失 Data → 保留现状并返回 warning；
+/// - `force_fetch || html_state != full || body_html 缺失/仅空白` 才请求；
+/// - 成功非空白且未截断 → `body_html` + `html_state='full'`；
+/// - `Truncated=1` → 仅保存非空白 `partial`（不把已有 `full` 降级）；
+/// - 空/仅空白/缺失 Data → 保留现状并返回 warning；
 /// - 服务器返回的 `Body/Type` 明确不是 2（例如仍为 1）、或节点存在但无法解析（如 `300`）
 ///   → 不写入 `body_html`，返回 warning；只有 `Type` 节点完全缺失才按未知容忍；
 /// - 已知 S/MIME 加密邮件的自动 Fetch 不请求服务器（保留 `smime_hint` 语义）；
@@ -433,6 +446,17 @@ pub fn ensure_html_body(
     transport: &dyn CommandTransport,
     message: &mut StoredMessage,
     force_fetch: bool,
+) -> Result<FetchOutcome> {
+    ensure_html_body_with_hint(store, expected, transport, message, force_fetch, true)
+}
+
+fn ensure_html_body_with_hint(
+    store: &Store,
+    expected: &MessageIdentity,
+    transport: &dyn CommandTransport,
+    message: &mut StoredMessage,
+    force_fetch: bool,
+    respect_smime_hint: bool,
 ) -> Result<FetchOutcome> {
     if !needs_html_fetch(message, force_fetch) {
         require_message_exact(store, expected)?;
@@ -445,7 +469,7 @@ pub fn ensure_html_body(
 
     require_message_exact(store, expected)?;
 
-    let encrypted = is_smime_encrypted(message);
+    let encrypted = respect_smime_hint && is_smime_encrypted(message);
     if encrypted && !force_fetch {
         return Ok(FetchOutcome {
             fetched: false,
@@ -510,10 +534,19 @@ pub fn ensure_html_body(
                 }
             }
             if truncated {
-                if let Some(html) = data.as_deref().filter(|html| !html.is_empty()) {
+                if let Some(html) = data.as_deref().filter(|html| is_non_whitespace_html(html)) {
                     if message.html_state != BODY_STATE_FULL {
-                        if !store.update_message_html(expected, html, BODY_STATE_PARTIAL)? {
-                            return Err(message_identity_changed_error(expected));
+                        match store.update_message_html(expected, html, BODY_STATE_PARTIAL)? {
+                            HtmlUpdateOutcome::Updated => {}
+                            HtmlUpdateOutcome::NotFound => {
+                                return Err(message_identity_changed_error(expected));
+                            }
+                            HtmlUpdateOutcome::SkippedBlank => {
+                                return Err(Error::Db(format!(
+                                    "updating HTML for message {} skipped blank HTML input",
+                                    expected.message_id
+                                )));
+                            }
                         }
                         message.body_html = Some(html.to_string());
                         message.html_state = BODY_STATE_PARTIAL.to_string();
@@ -531,9 +564,18 @@ pub fn ensure_html_body(
                 });
             }
             match data {
-                Some(html) if !html.is_empty() => {
-                    if !store.update_message_html(expected, &html, BODY_STATE_FULL)? {
-                        return Err(message_identity_changed_error(expected));
+                Some(html) if is_non_whitespace_html(&html) => {
+                    match store.update_message_html(expected, &html, BODY_STATE_FULL)? {
+                        HtmlUpdateOutcome::Updated => {}
+                        HtmlUpdateOutcome::NotFound => {
+                            return Err(message_identity_changed_error(expected));
+                        }
+                        HtmlUpdateOutcome::SkippedBlank => {
+                            return Err(Error::Db(format!(
+                                "updating HTML for message {} skipped blank HTML input",
+                                expected.message_id
+                            )));
+                        }
                     }
                     message.body_html = Some(html);
                     message.html_state = BODY_STATE_FULL.to_string();
@@ -578,6 +620,23 @@ pub fn ensure_html_body(
     }
 }
 
+/// P15 新模式（human/`--agent`/`--open`）的外层 HTML Fetch：只要 `body_html`
+/// 缺失/仅空白或 `html_state != full`（或 `--fetch`）就请求 Type=2，不受非空 `body_text`
+/// 提前返回影响。错误仍按既有语义转 warning，保留本地内容。
+///
+/// P15 已按实际 CMS 结构完成路由：权威加密/内层不调用本函数；顶层 detached 即使旧
+/// `message.smime` 或 `.p7m` 文件名提示“加密”也必须能从外层 Fetch HTML，因此本函数
+/// 不应用旧 S/MIME hint 拦截（旧读取调用方仍走 [`ensure_html_body`]）。
+pub fn ensure_p15_html_body(
+    store: &Store,
+    expected: &MessageIdentity,
+    transport: &dyn CommandTransport,
+    message: &mut StoredMessage,
+    force_fetch: bool,
+) -> Result<FetchOutcome> {
+    ensure_html_body_with_hint(store, expected, transport, message, force_fetch, false)
+}
+
 /// 默认读信：先走纯文本 Fetch；纯文本仍缺失/为空时回退到 HTML Fetch 并转成文本写回。
 ///
 /// - 已有非空 `body_text`（即使 `partial`）不额外请求 HTML；
@@ -606,7 +665,7 @@ pub fn ensure_read_body(
         && message
             .body_html
             .as_deref()
-            .is_some_and(|html| !html.is_empty())
+            .is_some_and(is_non_whitespace_html)
     {
         outcome.html_fallback_used = apply_html_fallback(store, expected, message)?;
         return Ok(outcome);
@@ -651,7 +710,11 @@ pub fn apply_html_fallback(
     if !body_text_is_empty(message) {
         return Ok(false);
     }
-    let Some(html) = message.body_html.clone().filter(|html| !html.is_empty()) else {
+    let Some(html) = message
+        .body_html
+        .clone()
+        .filter(|html| is_non_whitespace_html(html))
+    else {
         return Ok(false);
     };
     let text = crate::html_text::html_to_text(&html);
@@ -663,14 +726,23 @@ pub fn apply_html_fallback(
     } else {
         BODY_STATE_PARTIAL
     };
-    if !store.update_message_html_and_body(
+    match store.update_message_html_and_body(
         expected,
         &html,
         &message.html_state,
         &text,
         body_state,
     )? {
-        return Err(message_identity_changed_error(expected));
+        HtmlUpdateOutcome::Updated => {}
+        HtmlUpdateOutcome::NotFound => {
+            return Err(message_identity_changed_error(expected));
+        }
+        HtmlUpdateOutcome::SkippedBlank => {
+            return Err(Error::Db(format!(
+                "updating HTML/body for message {} skipped blank HTML input",
+                expected.message_id
+            )));
+        }
     }
     message.body_text = Some(text);
     message.body_state = body_state.to_string();
@@ -1981,6 +2053,63 @@ mod tests {
         assert_eq!(stored.body_html.as_deref(), Some("<p>kept</p>"));
         assert_eq!(stored.html_state, BODY_STATE_FULL);
 
+        // 仅空白 Data：同样视为空，不落库、不标记 full，并给出 warning。
+        let blank_id = insert_message(&store, folder_id, "1:blank-html", BODY_STATE_MISSING, None);
+        let blank = body_with_type("2", Some("   \n\t"), None, Some("4"));
+        let transport = MockTransport::new(vec![MockReply::Ok(fetch_response_body_node(
+            "1",
+            Some(blank),
+        ))]);
+        let mut message = store.get_message(blank_id).unwrap().unwrap();
+        let outcome = ensure_html_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
+        assert!(outcome.fetched);
+        let warning = outcome.warning.expect("blank html warning");
+        assert!(warning.contains("empty Data"), "warning={warning}");
+        assert_eq!(message.body_html, None);
+        assert_eq!(message.html_state, BODY_STATE_MISSING);
+        let stored = store.get_message(blank_id).unwrap().unwrap();
+        assert_eq!(stored.body_html, None);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
+
+        // 截断响应若仅含空白也不写 partial。
+        let trunc_blank_id = insert_message(
+            &store,
+            folder_id,
+            "1:blank-trunc-html",
+            BODY_STATE_MISSING,
+            None,
+        );
+        let trunc_blank = body_with_type("2", Some("  \n"), Some("1"), Some("10"));
+        let transport = MockTransport::new(vec![MockReply::Ok(fetch_response_body_node(
+            "1",
+            Some(trunc_blank),
+        ))]);
+        let mut message = store.get_message(trunc_blank_id).unwrap().unwrap();
+        let outcome = ensure_html_body(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
+        assert!(outcome.fetched);
+        assert!(outcome.truncated);
+        let warning = outcome.warning.expect("truncated blank html warning");
+        assert!(warning.contains("truncated"), "warning={warning}");
+        assert_eq!(message.body_html, None);
+        assert_eq!(message.html_state, BODY_STATE_MISSING);
+        let stored = store.get_message(trunc_blank_id).unwrap().unwrap();
+        assert_eq!(stored.body_html, None);
+        assert_eq!(stored.html_state, BODY_STATE_MISSING);
+
         // 服务器返回 Type=1：不把纯文本写入 body_html，给 warning。
         let wrong_id = insert_message(&store, folder_id, "1:wrong-type", BODY_STATE_MISSING, None);
         let wrong_type = body_with_type("1", Some("plain text body"), None, Some("15"));
@@ -2101,6 +2230,46 @@ mod tests {
         let stored = store.get_message(net_id).unwrap().unwrap();
         assert_eq!(stored.body_text.as_deref(), Some("local plain body"));
         assert_eq!(stored.body_html.as_deref(), Some("<p>partial html</p>"));
+    }
+
+    #[test]
+    fn whitespace_html_with_full_state_is_refetched() {
+        let (_db, store, folder_id) = setup("html_ws_full");
+        let id = insert_message(
+            &store,
+            folder_id,
+            "1:ws-full",
+            BODY_STATE_FULL,
+            Some("local plain"),
+        );
+        store
+            .execute_batch_for_test(&format!(
+                "UPDATE message SET body_html = '   ', html_state = 'full' WHERE id = {id};"
+            ))
+            .unwrap();
+        let html = body_with_type("2", Some("<p>refetched html</p>"), None, Some("20"));
+        let transport = MockTransport::new(vec![MockReply::Ok(fetch_response_body_node(
+            "1",
+            Some(html),
+        ))]);
+        let mut message = store.get_message(id).unwrap().unwrap();
+        assert!(needs_html_fetch(&message, false));
+        assert!(needs_p15_html_fetch(&message, false));
+        let outcome = ensure_html_read(
+            &store,
+            &identity_for(&store, &message),
+            &transport,
+            &mut message,
+            false,
+        )
+        .unwrap();
+        assert!(outcome.html_fetched);
+        assert_eq!(message.body_html.as_deref(), Some("<p>refetched html</p>"));
+        assert_eq!(message.html_state, BODY_STATE_FULL);
+        assert_eq!(transport.requests().len(), 1);
+        let stored = store.get_message(id).unwrap().unwrap();
+        assert_eq!(stored.body_html.as_deref(), Some("<p>refetched html</p>"));
+        assert_eq!(stored.html_state, BODY_STATE_FULL);
     }
 
     #[test]
