@@ -24,7 +24,7 @@
 | P11 | 草稿功能（创建/编辑/发送/删除） | ✅ 已完成（2026-12-23） | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
 | P12 | EML 导出（原始 MIME） | ✅ 已完成（2026-12-23） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
-| P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | 🔄 P14a/P14b 已完成（P14b 2026-12-24 集成，Codex 六轮复审通过）；P14c 真实验收待做 | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，测试邮件清理无残留 |
+| P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | ✅ 已完成（P14a/P14b/P14c，2026-12-24） | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，S/MIME 签名/加密保留线程头，测试邮件清理无残留 |
 | P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 🔄 设计已定并经七轮 Codex 审查（2026-12-23）；15a/15b 开始实现 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）且先做 13a spike 再决定是否出 13b/13c；13a 中「用真实 `draft edit/send` 评估重建 MIME 影响」一项依赖 P11b 完成，P11b 未完成前该子项记为待验证，其余 13a 项可先行。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P14 依赖 P5（发信）、P8（S/MIME）与 P11（草稿基线，尤其 `draft edit/send` 与 P11b 修复）；P14a（只读协议确认）已完成，P14b（开发 worker 离线实现）在 P11b 基线就绪后开始，P14c（主控真实验收）在集成后执行。P15 依赖 P3/P4/P8（读信/附件/S/MIME 管线），不依赖 P11/P12/P14：15a（`smime.rs` 内层 MIME）与 15b（`html_doc.rs` 独立模块）可并行；涉及 `cli.rs`/`main.rs`/`service/read.rs` 的 15c–15f 基于当前 main 串行合入冲突文件；P15 不新增 SQLite schema（沿用当前 main schema）。
@@ -882,13 +882,15 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 
 ### 14c 真实环境验收（主控；联网，仅自发自收）
 
+状态：**已完成**（2026-12-24；详见 `docs/eas-notes.md`「P14c 回复功能真实环境验收」）。
+
 **验收要求**（严禁向真实同事/外部地址发信；收件人只能当前账号自身或用户明确提供的第二个自有测试身份）：
 - `reply` 自动推导只做 `--dry-run --json`（及 `--html`）元数据核对：TARGET、Subject `Re:`、`mime_bytes`/`mode`/`headers`、`warnings`、`threading_unavailable`（仅按缓存列是否存在判定；缓存存在但本地 from 无效保持 false + MIME From warning）；dry-run 不 Fetch，仅缓存足够时核对 To/Reply-To，否则核对合理 warning；不核对引用正文（离线测试覆盖）。
 - 自发一封带标记的测试邮件 → `sync` → `send --reply-to <本地 id> --to <自身地址>` 或 `draft new --reply-to ... → draft edit → draft send` → `sync -f 收件箱` → 用 `ItemOperations MIME Fetch`（`MIMESupport=2` + `Type=4`）读原始 MIME，断言 `In-Reply-To` 与原 Message-ID 一致、`References` 等于按 §7.3 算法得到的序列；草稿 Add 后、edit/send 后同样断言线程头保留。
 - S/MIME `--sign`/`--encrypt` 自发自收断言线程头保留（解密/验签后检查外层/内层）；若用户提供第二个自有测试地址再执行 `reply` 真发，否则 `reply` 发送路径由离线 mock 测试覆盖。
 - 清理所有测试草稿/测试邮件并确认无残留；记录到 `docs/eas-notes.md` 与 CHANGELOG；独立审查通过。
 
-**验收记录**：待补。
+**验收记录（2026-12-24）**：`reply --dry-run`（未缓存/已缓存线程头两种分支，plain/html）通过；自发原邮件 + `send --reply-to` 回读 MIME 确认 `In-Reply-To` 与原 Message-ID 一致、`References` 符合算法（含原 References 非空链）；`draft new --reply-to` Add 后、`draft edit` 后、`draft send` 后 MIME 均保留线程头；`--sign`（临时合成 pfx，stdin 密码）外层/内层与 `--encrypt`（`security cms` 解密内层）均保留线程头；6 封测试邮件已永久删除，Drafts 基线 8 封 server_id 不变，Inbox/Drafts/Sent/Trash 无 `P14c` 残留，临时 pfx 已删除；`reply` 真发因无第二个自有地址未执行（发送路径由 `send --reply-to` 共管与离线 mock 覆盖）。
 
 ---
 
@@ -973,7 +975,7 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
   - Windows 真机（交互式桌面会话）核验 `--open` `ShellExecuteW` 启动、预览目录 ACL/marker 清理、`--open --print-path`（输出 `index.html` 绝对路径）；Linux 仅 best-effort 不作验收门槛。
 - 独立审查（新 review worker，Codex）审查 P15 提交；按 findings 裁决修复后复审。
 
-**验收记录**：待补。
+**验收记录（2026-12-24）**：`reply --dry-run`（未缓存/已缓存线程头两种分支，plain/html）通过；自发原邮件 + `send --reply-to` 回读 MIME 确认 `In-Reply-To` 与原 Message-ID 一致、`References` 符合算法（含原 References 非空链）；`draft new --reply-to` Add 后、`draft edit` 后、`draft send` 后 MIME 均保留线程头；`--sign`（临时合成 pfx，stdin 密码）外层/内层与 `--encrypt`（`security cms` 解密内层）均保留线程头；6 封测试邮件已永久删除，Drafts 基线 8 封 server_id 不变，Inbox/Drafts/Sent/Trash 无 `P14c` 残留，临时 pfx 已删除；`reply` 真发因无第二个自有地址未执行（发送路径由 `send --reply-to` 共管与离线 mock 覆盖）。
 
 ---
 
