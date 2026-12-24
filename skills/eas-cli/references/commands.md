@@ -34,11 +34,14 @@
 - 数据目录：macOS `~/Library/Application Support/eas-cli`；Windows `%LOCALAPPDATA%\eas-cli`（其他 Unix，
   含 Linux 等仅有限支持平台，为 `dirs::data_dir()/eas-cli`；Linux 下 `dirs` 可能读取继承的
   `XDG_DATA_HOME`，未设置时随 `HOME` 到 `~/.local/share`）。`eas.db`（表：`account`、`folder`、
-  `sync_state`、`message`、`attachment`、`cert_cache`）与 `attachments` 均在该目录下。Windows 可能需要
+  `sync_state`、`message`、`attachment`、`cert_cache`）与按需创建的 `attachments`、`eml`、`preview`
+  子目录均在该目录下。Windows 可能需要
   `LOCALAPPDATA`（数据目录）以及 `APPDATA`/`USERPROFILE`（配置路径）；非 Windows 配置目录只依赖
   `HOME`（`~/.config/...`，无需 `XDG_CONFIG_HOME`）；隔离演练用临时 `HOME`/`--config`，Linux 还需把
   `XDG_DATA_HOME` 指向临时目录或显式 unset，避免打开宿主机真实 `eas.db`。本地命令打开 DB 时可能
-  创建父目录/数据库并初始化或迁移 schema；schema v1→v2 自动迁移（新增 `body_html` / `html_state`，旧数据保留）。
+  创建父目录/数据库并初始化或迁移 schema；当前 schema v4：v1→v2 新增 `body_html`/`html_state`，
+  v2→v3 新增 `body_is_html`，v3→v4 新增 4 个可空线程头缓存列（`internet_message_id` /
+  `in_reply_to` / `references_header` / `reply_to_addr`），旧数据保留。
 - 密码来源：环境变量 `EAS_PASSWORD` 非空时优先；否则读平台凭据库：
   - macOS：原生 Security framework 通用密码项（service `eas-cli`，account 邮箱），密码不进入
     argv/外部 `security` CLI，支持长 UTF-8、换行与更新语义；
@@ -135,7 +138,7 @@
   `发件人`、`主题`、`已读`（已读/未读）。
 - JSON 数组，元素是 `SeqMessage`：`seq` + 平铺的 message 字段：
   `id`, `folder_id`, `server_id`, `subject`, `from_addr`, `to_addrs`, `cc_addrs`, `received_at`,
-  `read`, `importance`, `message_class`, `body_text`, `body_state`, `html_state`,
+  `read`, `importance`, `message_class`, `body_text`, `body_state`, `html_state`, `body_is_html`,
   `has_attachments`, `smime`, `attachments`。**不含 `body_html`**。
 
 ## search
@@ -248,7 +251,7 @@
     `smime.body_text`，空则 `(empty body)`，不回退缓存 HTML。
   - 旧 JSON（`--json` 或 `--html --json`）：消息字段 `id`, `folder_id`, `server_id`, `subject`,
     `from_addr`, `to_addrs`, `cc_addrs`, `received_at`, `read`, `importance`, `message_class`,
-    `body_text`, `body_state`, `html_state`, `has_attachments`, `attachments`；追加 `body_html`
+    `body_text`, `body_state`, `html_state`, `body_is_html`, `has_attachments`, `attachments`；追加 `body_html`
     （无缓存为 `null`，key 始终存在）、`fetched`, `truncated`, `fetch_warning`, `html_fetched`,
     `html_truncated`, `html_fetch_warning`, `html_fallback_used`, `smime_hint`, `smime`（无结果时为
     消息原值通常 `null`；有结果对象：`kind` encrypted|signed、`status`
@@ -380,6 +383,8 @@
 [--bcc ADDR]... [--reply-to <LOCAL_ID>] [--all] [--no-quote] [--html] [--attach PATH]...
 [--dry-run] [--no-save-sent] [--sign] [--encrypt] [--pfx PATH] [--pfx-password-stdin]`
 
+`eas-cli send --eml <FILE> [--fix-from] [--dry-run] [--no-save-sent] [--json]`
+
 - 参数规则：无 `--reply-to` 时 `--subject` 与 `--body`/`--body-file` 必填，缺正文/主题退出 2；
   有 `--reply-to` 时均可省略并自动推导（`--no-quote` 无正文退出 1）。`--body` 与 `--body-file` 二选一；
   `--body-file -` 读 stdin，且不能与 `--pfx-password-stdin` 同用（`invalid input`，
@@ -417,6 +422,35 @@
   （`[{name, value}]`，`Bcc` 值为 `(N recipients)`）与 `mime_bytes`（数值）。真实发送不含
   `headers`/`mime_bytes`。
 
+### `send --eml <FILE> [--fix-from] [--dry-run] [--no-save-sent] [--json]`
+
+- 原始 EML 直接走 raw `SendMail`（P13）；`--eml` 与
+  `--to/--cc/--bcc/--subject/--reply-to/--all/--no-quote/--body/--body-file/--html/--attach/--sign/--encrypt/--pfx/--pfx-pass-stdin`
+  冲突（clap 用法错误退出 2），`--subject`/`--body`/`--body-file` 必填条件对 `--eml` 豁免；
+  `--fix-from` 仅配 `--eml` 可用（否则 clap 用法错误退出 2）。
+- 文件与 From 校验（与 `draft import` 共用 `eml_import`）：
+  - 文件必须是普通文件（拒绝 symlink/目录/设备/FIFO 与 `-` 标准输入）、非空、≤64 MiB、
+    UTF-8/ASCII、CRLF-only、含 `\r\n\r\n`、顶层头块 ≤256 KiB，否则 `invalid input` 退出 1。
+  - 顶层 `From` 必须恰好是一个合法地址（允许显示名），裸地址与当前配置账号大小写不敏感一致；
+    不符（`top-level From address ... does not match the current account ...`）、缺失（`raw EML has
+    no top-level From header ...`）、多个或非法（`raw EML has an invalid top-level From header ...`）
+    默认 `invalid input` 退出 1，stdout 为空，stderr 给出当前账号、检测到的 From 与 `--fix-from`
+    建议；此时不联网、不取凭据、不写本地库。
+  - `--fix-from`：显式接受修正；已匹配时字节不变（`from_corrected=false`），否则删除所有顶层
+    `From` 字段（含折叠续行）并在原位置（无 From 则头块最前）写入单行 `From: <当前账号>`；
+    其它头/正文/附件/内层 MIME/S/MIME CMS 实体逐字节保留。绝不静默修正或交互提示。
+- 收件人只从最终 MIME 顶层 `To`/`Cc`/`Bcc` 解析（支持折叠/重复头）：任一非法项或三者为空则
+  `invalid input` 退出 1（不调用 SendMail）；不修改收件人头、不重签/加密。Bcc 头仅供服务器路由，
+  输出只显示数量不展示地址。
+- `--dry-run`：零网络、零凭据、零 DB/缓存写入（仍需配置账号与可读文件）；输出 send 的 dry-run
+  结构（`headers` 中 `Bcc: (N recipients)`、`mime_bytes` 等）并增加 `from_*`/`attachments_unknown?`/`warning`。
+  正式发送单次不重试；网络错误退出 4 并提示可能已被服务器受理；HTTP 200 不保证送达。
+- 输出沿用 send 结构并增加：`from_corrected`、`from_original`、`from_final`；S/MIME 不透明信封或
+  无法可靠解析 multipart 时 JSON `attachments_unknown=true`（human `Attachments: unknown`）；
+  始终带服务器行为 `warning`（Message-ID 总被改写、缺 Date 补当前时间、重复原 Message-ID 可能
+  静默不送达、投递时剥 Bcc 头、原 DKIM 头保留但不可假定有效、大邮件耗时较长、HTTP 200 不保证
+  送达）。不输出正文与 Bcc 地址。
+
 ## reply
 
 ```text
@@ -439,12 +473,13 @@ eas-cli reply <TARGET> [--id] [-f/--folder NAME] [--body TEXT | --body-file PATH
   `original_message_id`、`in_reply_to`、`references`、`threading_unavailable`、`warnings`。
   human 显著打印 `threading_unavailable`/warnings；不展示 Bcc 地址/原邮件正文/凭据。
 
-## draft（new / edit / send / delete）
+## draft（new / import / edit / send / delete）
 
 ```text
 eas-cli draft new [--to ADDR]... [--cc ADDR]... [--subject TEXT]
   [--body TEXT | --body-file PATH] [--html] [--attach PATH]...
   [--reply-to <LOCAL_ID>] [--all] [--no-quote] [--json]
+eas-cli draft import <FILE> [--fix-from] [--json]
 eas-cli draft edit <TARGET> [--to ADDR]... [--cc ADDR]... [--subject TEXT]
   [--body TEXT | --body-file PATH] [--html | --text]
   [--attach PATH]... [--no-attach] [--id] [--json]
@@ -469,7 +504,8 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
 - `draft new/edit` 均**拒绝 `--bcc`**（EAS Sync 不回传 Bcc，无法往返）：`invalid input`（退出 1），
   提示改用 `draft send --bcc`。`--bcc` 仅 `draft send` 本次发送生效，输出只显示数量。
 - 外部 S/MIME 草稿（`smime` 标记 signed/encrypted 或含 `smime.p7m`/`smime.p7s` 等特征）不支持
-  `draft edit`/`draft send`，直接拒绝并提示（`draft delete` 仍可删除）。
+  `draft edit`/`draft send`，直接拒绝并提示（`draft delete` 仍可删除）。导入的原始 EML 草稿
+  （本地 `body_state=import-incomplete`）同样始终拒绝 `draft edit`/`draft send`（见 `draft import`）。
 - 草稿附件发送/保留时始终按当前 `FileReference` 经 ItemOperations Fetch 取字节（不信任/reuse
   `local_path` 缓存）；取不到则拒绝操作，绝不静默按 0 附件继续。
 - 所有失败/校验错误不包含正文、Bcc 或凭据（含 HTTP 服务端回显与 clap 参数错误脱敏）；发信、草稿
@@ -502,6 +538,25 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
   `body_is_html=`、`Attachments: N (...)`，有 warning 时末行 `warning: ...`。
 - JSON：`operation="draft_new"`, `id`（可为 `null`）, `server_id`, `folder`, `folder_server_id`,
   `subject`, `body_is_html`, `attachments[{name,size?}]`, `sync_key?`, `warning?`。
+
+### `draft import <FILE> [--fix-from] [--json]`
+
+- 读取原始 EML 并执行与 `send --eml` 相同的文件/结构/From 校验（见 `send --eml` 节）：仅普通文件
+  （拒 symlink/目录/设备/FIFO 与 `-` stdin）、非空、≤64 MiB、UTF-8/ASCII、CRLF-only、含 `\r\n\r\n`、
+  头块 ≤256 KiB；From 不符/缺失/多个/非法默认 `invalid input` 退出 1（不取凭据、不联网、不建草稿、
+  不写库）；`--fix-from` 仅重写顶层 From、其余字节不变。无 `--dry-run`。
+- `Sync Add Body.Type=4` 把原始 MIME 原样存入草稿箱（非幂等、不重试；网络/协议错误附带「结果可能
+  未知，检查草稿箱」提示）；Drafts SyncKey/bootstrap 规则同 `draft new`；Add 成功后执行一次读回。
+- 本地投影行带持久 sentinel `body_state=import-incomplete`（`sync`/读信/回复回填不会清除），并保留
+  `has_attachments`/`smime` 等元数据；`draft edit`/`draft send` 检测到该 sentinel 始终拒绝
+  （`configuration error` 退出 1，提示用 `send --eml`/`export`/其它客户端，`sync` 不会解除保护）；
+  `draft delete`/`read`/`show`/`export` 可用。本地投影缺失（如重新全量同步后）按普通外部草稿处理。
+- 远端 Add 成功但本地插入/读回失败：退出码 0，`id=null`（human `(not saved locally)`）或 `server_id`
+  + warning，不重试 `draft import`；用 `sync -f 草稿箱` 核对。
+- human：首行 `draft imported: id <id>, server_id <server_id>, bytes <n>`，随后 `from_corrected:`、
+  `from_original:`、`from_final:`、`note:`、可选 `warning:`。JSON：`operation="draft_import"`,
+  `id`（可为 `null`）, `server_id`, `bytes`, `from_corrected`, `from_original`, `from_final`, `note`,
+  可选 `warning`。不输出正文与 Bcc 地址；`note` 提示导入草稿受保护及用 `export`/`send --eml`。
 
 ### `draft edit <TARGET> [...]`
 

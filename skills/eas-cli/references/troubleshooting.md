@@ -75,12 +75,14 @@
 ### 本地缓存与目标解析
 
 - `configuration error: no local mailbox data for <email>; run \`eas-cli sync\` first`
-  - `list`/`search`/`read`/`show`/`attachments`/`download`/`mark`/`move`/`delete` 等找不到本地账号
+  - `list`/`search`/`read`/`show`/`attachments`/`download`/`export`/`mark`/`move`/`delete` 以及
+    `draft ...`/`smime show`/`send --reply-to`/`draft new --reply-to` 等等找不到本地账号
     数据时都会在进入网络阶段前因 `configuration error` 退出 1；本地数据缺失只是提前失败，不改变
     命令本身是否联网（`download`/`mark`/`move`/`delete` 等仍是联网命令）。
-  - 真正完全不联网的只有 `list`/`search`/`show`/`attachments`（`read` 可在满足条件时纯本地）；
-    空 `HOME` 下这四个本地命令会先创建 SQLite 数据库（打开 DB 也可能初始化/迁移 schema），再因
-    无当前账号数据退出 1。`whoami`/`version` 不依赖 DB。
+  - 本地邮件命令中真正完全不联网的只有 `list`/`search`/`show`/`attachments`（`read` 可在满足
+    条件时纯本地；`draft delete --local`、`send --eml --dry-run`、`draft send --dry-run` 也为离线
+    路径）；空 `HOME` 下这几个本地命令会先创建 SQLite 数据库（打开 DB 也可能初始化/迁移
+    schema），再因无当前账号数据退出 1。`whoami`/`version` 不联网且不依赖 DB。
 - `configuration error: no local SyncKey for folder "<name>" (server_id <id>); run \`eas-cli sync\` first`
   - `mark`/`delete` 需要源文件夹的本地 SyncKey；先对该文件夹 `sync`。
 - `configuration error: folder not found: <query>; available folders: ... (run \`eas-cli sync\` to
@@ -212,6 +214,46 @@
 - 草稿附件始终按当前 `FileReference` Fetch（认证 3、网络 4、协议 5 失败会在发送/编辑前报错，
   草稿不变；不会静默丢失附件继续发送）。
 
+### EML 导入（`draft import` / `send --eml`）
+
+- 两条路径共用文件/结构/From 校验（`src/eml_import.rs`）：
+  - 文件错误（均 `invalid input` 退出 1，发生在取凭据/联网/写库之前）：
+    `raw EML input must be a file path (standard input \`-\` is not supported)`；
+    `raw EML path must be a regular file, not a symlink: <path>`；
+    `raw EML path must be a regular file (directories, devices, and FIFOs are not supported): <path>`；
+    `raw EML must not be empty`；`raw EML exceeds maximum allowed size of 67108864 bytes (64 MiB)`；
+    `raw EML must be valid UTF-8/ASCII RFC 822 text (non-UTF-8/8bit MIME is not supported)`；
+    `raw EML must use CRLF line endings (bare LF is not allowed)`（bare CR 同理）；
+    `raw EML must be a complete RFC 822 message with a CRLF header/body separator`；
+    `raw EML header block exceeds maximum allowed size of 262144 bytes` 等。
+  - From 错误（`invalid input` 退出 1，stdout 为空，stderr 给出当前账号、检测到的 From 与
+    `--fix-from` 建议；不联网、不取凭据、不建草稿/发信、不写库）：
+    `top-level From address "<addr>" does not match the current account <email>; pass --fix-from ...`；
+    `raw EML has no top-level From header; current account is <email>; pass --fix-from ...`；
+    `raw EML has an invalid top-level From header (<reason>); detected From: <detected|(none)>; ...`。
+  - `--fix-from` 仅重写顶层 From（删除所有顶层 From 字段含折叠续行，在原位置/头块最前写
+    `From: <账号>`；已匹配时字节不变），其余字节保留；不会静默修正。`send --fix-from` 未配 `--eml`
+    是 clap 用法错误（退出 2）。
+- `draft import`：
+  - Add 非幂等、不重试；网络/协议错误附带
+    `draft import is not retried automatically; the server result may be unknown, check the Drafts folder before retrying`
+    （退出 4/5）。SyncKey 失效等规则同 `draft new`（先 `sync -f 草稿箱`）。
+  - 导入草稿本地 `body_state=import-incomplete`：`draft edit`/`draft send` 返回
+    `configuration error: draft <id> was imported from raw EML and cannot be used with \`draft edit\` or \`draft send\` ...`
+    （退出 1）；`draft delete`/`read`/`show`/`export` 可用；`sync` 不会解除保护。
+  - Add 成功但本地插入/读回失败：退出码 0，`id=null`（human `(not saved locally)`）+ `server_id` +
+    warning；不要重跑 `draft import`，用 `sync -f 草稿箱` 核对。
+- `send --eml`：
+  - 冲突参数由 clap 拒绝（退出 2）；`--fix-from` 无 `--eml` 退出 2。
+  - 收件人错误（`invalid input` 退出 1，不调用 SendMail）：
+    `invalid address item in top-level To/Cc/Bcc header (<n> invalid item(s))`；
+    `raw EML has no valid top-level recipients in To/Cc/Bcc headers`。
+  - `--dry-run` 零网络/零凭据/零 DB 写入；实际发送单次不重试，网络错误退出 4 并提示结果可能已被
+    服务器受理；HTTP 200 不保证送达。
+  - 输出 warning 列出服务器行为（Message-ID 改写、缺失 Date 补当前时间、重复 Message-ID 可能
+    静默不送达、投递剥 Bcc、DKIM 不保证有效、大邮件耗时、HTTP 200 不确认送达）；成功输出 Bcc 只给
+    数量，不展示地址或正文。
+
 ### 状态变更（mark/move/delete）失败与结果不确定
 
 - **明确拒绝**（本地 DB 与 SyncKey 不变）：
@@ -306,14 +348,17 @@
 
 ### 目录/数据库
 
-- `database error: database schema version <n> is newer than supported version 2`
+- `database error: database schema version <n> is newer than supported version 4`
   - 本地库来自更新版本，不要删除；升级 eas-cli。
-- `schema` v1 旧库打开时自动迁移到 v2（新增 `body_html` / `html_state`），旧数据保留；空 `HOME`
-  下打开本地命令会先创建/初始化 SQLite 后再因无账号数据失败（见上）。
+- 当前 schema v4，旧库打开时自动迁移且旧数据保留：v1→v2 新增 `body_html`/`html_state`；v2→v3
+  新增 `body_is_html`；v3→v4 新增 4 个可空线程头缓存列（`internet_message_id`/`in_reply_to`/
+  `references_header`/`reply_to_addr`）。空 `HOME` 下打开本地命令会先创建/初始化 SQLite 后再因
+  无账号数据失败（见上）。
 - 默认路径：配置见“配置与账号”；数据目录 macOS 为 `~/Library/Application Support/eas-cli`
   （其他 Unix，含 Linux 等仅有限支持平台，为 `dirs::data_dir()/eas-cli`；Linux 下 `dirs` 可能读取
   继承的 `XDG_DATA_HOME`，未设置时随 `HOME` 到 `~/.local/share`），Windows 为 `%LOCALAPPDATA%\eas-cli`
-  （缺失时回退平台本地数据目录）；`eas.db` 与 `attachments/` 位于其下。Windows 可能需要
+  （缺失时回退平台本地数据目录）；`eas.db` 与按需创建的 `attachments/`、`eml/`、`preview/`
+  位于其下。Windows 可能需要
   `APPDATA`/`LOCALAPPDATA`/`USERPROFILE`。
 - `configuration error: cannot determine data directory (set HOME)` /
   `cannot determine attachments directory (set HOME)`（Windows 为
@@ -326,6 +371,14 @@
 
 - 草稿：`draft edit` 是替换式（Add 新 + Delete 旧），成功后 ServerId 改变；`draft new/edit` 不支持
   `--bcc`（服务器 Sync 不回传 Bcc）；Drafts 同步固定 `FilterType=0`；多客户端并发编辑 last-write-wins。
+- **EML 导入（P13）**：`draft import` / `send --eml` 都强制顶层 From 与当前账号一致（不符/缺失/
+  多个/非法 `invalid input` 退出 1；只有 `--fix-from` 才仅重写顶层 From，其余字节不变）；文件须
+  普通文件、非空、≤64 MiB、UTF-8/ASCII、CRLF-only、含 `\r\n\r\n`、头块 ≤256 KiB，不支持 `-` stdin。
+  导入草稿带持久 `body_state=import-incomplete`，`draft edit`/`draft send` 始终拒绝（`sync` 不会
+  解除保护）；检查原始存储用 `export`，发原文件用 `send --eml`。raw SendMail 的服务器行为
+  （Message-ID 改写、缺失 Date 补全、重复 Message-ID 可能静默不送达、投递剥 Bcc、原 DKIM 不保证、
+  大邮件耗时、HTTP 200 不保证送达）仅以 warning 提示；Bcc 独立性未验证，非 UTF-8/8bit 历史 MIME
+  拒绝；不规范（子部件无 MIME 头）的签名 MIME 经服务器可能被规范化而破坏验签。
 - **SaveInSentItems 不生效**：服务器实测忽略 `SaveInSentItems=1`，发出的信不会出现在「已发送」；
   不要靠 sync 已发送确认发送成功（发送成功的依据是 `send` 退出 0 / `sent: 1 message`）。
 - **move 无 Sync 事件**：MoveItems 后服务器不会向源/目标文件夹下发 Sync 变更；客户端本地立即

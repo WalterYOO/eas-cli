@@ -183,7 +183,7 @@ human 显示 `S/MIME error: configuration error: ...`，命令仍退出 0；目�
 
 ### pfx 与密码
 
-- pfx 路径：`--pfx PATH`（仅属于 `send`）覆盖 `[smime] pfx_path`。非 Windows（macOS/Linux，
+- pfx 路径：`--pfx PATH`（可用于 `send` / `reply` / `draft send`）覆盖 `[smime] pfx_path`。非 Windows（macOS/Linux，
   Linux 仅有限支持）签名必须能定位 pfx；Windows 未配置 pfx 且未传 `--pfx` 时签名使用原生证书库
   身份（多张匹配可用 `[smime] cert_thumbprint` 指定）。
 - 密码来源：`--pfx-password-stdin`（从 stdin 读一行，不能为空；不能与 `--body-file -`
