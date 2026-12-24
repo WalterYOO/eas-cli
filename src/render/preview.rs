@@ -2794,7 +2794,19 @@ impl<'a> InlineResolver<'a> {
         };
 
         if let Some(mime) = inner_mime.as_deref() {
-            if !mime.is_empty() && !kind.mime_matches(mime) {
+            let normalized_mime = normalize_mime(mime);
+            if normalized_mime.is_empty() {
+                self.push_warning(format!(
+                    "inline image {} has an empty MIME type; showing placeholder",
+                    name
+                ));
+                return ResolvedCid {
+                    data_uri: None,
+                    name: Some(name),
+                    found: true,
+                };
+            }
+            if !kind.mime_matches(&normalized_mime) {
                 self.push_warning(format!(
                     "inline image {} MIME ({}) does not match image content; showing placeholder",
                     name, mime
@@ -5024,6 +5036,50 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("does not match image content")));
+    }
+
+    #[test]
+    fn inner_cid_empty_mime_is_not_embedded() {
+        let dir = TempDir::new("inner-cid-empty-mime");
+        let mut inner = InnerMime {
+            html: Some(
+                "<p><img src=\"cid:empty\" alt=\"empty\"><img src=\"cid:blank\" alt=\"blank\"></p>"
+                    .to_string(),
+            ),
+            ..InnerMime::default()
+        };
+        inner.inline_parts = vec![
+            InnerPart {
+                content_id: Some("empty".to_string()),
+                filename: Some("empty.png".to_string()),
+                mime: String::new(),
+                size: PNG_BYTES.len(),
+                data: PNG_BYTES.to_vec(),
+            },
+            InnerPart {
+                content_id: Some("blank".to_string()),
+                filename: Some("blank.png".to_string()),
+                mime: " ; charset=utf-8".to_string(),
+                size: PNG_BYTES.len(),
+                data: PNG_BYTES.to_vec(),
+            },
+        ];
+        let content = inner_content(inner);
+        let preview = generate(&content, &dir.path, false, None);
+        let body = body_html(&preview);
+        assert!(!body.contains("data:image/"), "body={body}");
+        assert!(body.contains("[内嵌图片: empty.png]"));
+        assert!(body.contains("[内嵌图片: blank.png]"));
+        assert_eq!(
+            preview
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("empty MIME type"))
+                .count(),
+            2,
+            "warnings={:?}",
+            preview.warnings
+        );
     }
 
     #[test]
