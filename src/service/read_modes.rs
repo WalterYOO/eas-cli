@@ -266,38 +266,26 @@ pub fn load_p15_content(
                                     )?;
                                     smime_result = Some(outcome.result);
                                 }
-                                smime::Pkcs7PayloadKind::Invalid(_) => match hint_kind {
-                                    SmimeKind::Encrypted => {
-                                        authoritative_inner = true;
-                                        let outcome = decrypt_authoritative_p15(
-                                            services,
-                                            store,
-                                            expected,
-                                            &current,
-                                            hint_kind,
-                                            &bytes,
-                                            initial_fetched,
-                                            initial_from_local,
-                                            force_fetch,
-                                        )?;
-                                        smime_result = Some(outcome.result);
-                                    }
-                                    SmimeKind::Signed => {
-                                        let outcome = detached_outcome_p15(
-                                            services,
-                                            store,
-                                            expected,
-                                            &mut current,
-                                            hint_kind,
-                                            &bytes,
-                                            initial_fetched,
-                                            force_fetch,
-                                            &mut warnings,
-                                            &mut truncated,
-                                        )?;
-                                        smime_result = Some(outcome.result);
-                                    }
-                                },
+                                smime::Pkcs7PayloadKind::Invalid(message) => {
+                                    // 结构无效/未知 CMS：fail-closed，不 Fetch Type=2、
+                                    // 不展示外层正文，也不走 detached 验签或解密路径。
+                                    authoritative_inner = true;
+                                    let kind_label = match hint_kind {
+                                        SmimeKind::Encrypted => "encrypted",
+                                        SmimeKind::Signed => "signed",
+                                    };
+                                    let mut result = services.smime_error_result(
+                                        hint_kind,
+                                        &current,
+                                        &format!(
+                                            "invalid S/MIME {kind_label} attachment structure: {message}"
+                                        ),
+                                    );
+                                    result.body_text = None;
+                                    result.body_authoritative = true;
+                                    result.inner = Some(crate::smime::InnerMime::default());
+                                    smime_result = Some(result);
+                                }
                             }
                         }
                         Err(err) => {
@@ -943,16 +931,21 @@ mod tests {
     }
 
     fn enveloped_der() -> Vec<u8> {
+        enveloped_der_with_version(0)
+    }
+
+    fn enveloped_der_with_version(version: u8) -> Vec<u8> {
         vec![
             0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03, 0xa0,
-            0x03, 0x02, 0x01, 0x00,
+            0x03, 0x02, 0x01, version,
         ]
     }
 
     fn detached_der() -> Vec<u8> {
         vec![
-            0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
-            0x03, 0x02, 0x01, 0x00,
+            0x30, 0x23, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x16, 0x30, 0x14, 0x02, 0x01, 0x01, 0x31, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86,
+            0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x31, 0x00,
         ]
     }
 
@@ -1149,6 +1142,110 @@ mod tests {
     }
 
     #[test]
+    fn invalid_smime_payloads_fail_closed_without_fetch_or_outer_body() {
+        use base64::Engine;
+        let old_minimal = vec![
+            0x30u8, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x03, 0x02, 0x01, 0x00,
+        ];
+        let data_oid = vec![
+            0x30u8, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ];
+        let forged_mime = |payload: &[u8]| {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+            format!(
+                "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
+            )
+            .into_bytes()
+        };
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("malformed_der", b"\x30\x82\x01\x00fake-der".to_vec()),
+            ("empty", Vec::new()),
+            ("older_minimal_signed", old_minimal),
+            (
+                "forged_mime_signed_data_garbage",
+                forged_mime(b"not a CMS payload"),
+            ),
+            ("forged_mime_signed_data_oid", forged_mime(&data_oid)),
+        ];
+        for (hint_kind, hint, filename) in [
+            (SmimeKind::Signed, "signed", "smime.p7s"),
+            (SmimeKind::Encrypted, "encrypted", "smime.p7m"),
+        ] {
+            let kind_label = hint;
+            for (name, payload) in &cases {
+                let (_db, store, folder_id) = setup(&format!("invalid-{hint}-{name}"));
+                let (_message, identity) = create_message(
+                    &store,
+                    folder_id,
+                    "1:invalid-smime",
+                    Some("outer plain"),
+                    "full",
+                    Some(("<p>outer html</p>", "full")),
+                    Some(hint),
+                    vec![attachment(filename, "1:invalid-smime:1", Some(10))],
+                );
+                let mock = MockP15::new();
+                let bytes = payload.clone();
+                *mock.load.borrow_mut() = Box::new(move |kind, mode| {
+                    assert_eq!(kind, hint_kind);
+                    assert_eq!(mode, SmimeLoadMode::LocalPreferred);
+                    Ok(SmimeBytes {
+                        bytes: Ok(bytes.clone()),
+                        fetched: false,
+                        from_local: true,
+                    })
+                });
+                *mock.fetch.borrow_mut() = Box::new(|_, _, _, _| {
+                    panic!("invalid S/MIME payload must not fetch outer body")
+                });
+                *mock.decrypt.borrow_mut() =
+                    Box::new(|_, _| panic!("invalid S/MIME payload must not decrypt"));
+                *mock.verify.borrow_mut() =
+                    Box::new(|_, _, _| panic!("invalid S/MIME payload must not verify"));
+                let content = load_p15_content(&store, &identity, false, &mock).unwrap();
+                assert!(
+                    mock.fetch_calls.borrow().is_empty(),
+                    "case={name} hint={hint}"
+                );
+                assert_eq!(
+                    mock.load_calls.borrow().as_slice(),
+                    &[(hint_kind, SmimeLoadMode::LocalPreferred)],
+                    "case={name} hint={hint}"
+                );
+                assert!(content.authoritative_inner, "case={name} hint={hint}");
+                assert_eq!(content.body_html(), None, "case={name} hint={hint}");
+                assert_eq!(content.body_text(), None, "case={name} hint={hint}");
+                let result = content.smime.as_ref().expect("smime result");
+                assert_eq!(result.kind, hint_kind, "case={name} hint={hint}");
+                assert_eq!(
+                    result.status,
+                    SmimeStatus::Unverified,
+                    "case={name} hint={hint}"
+                );
+                assert!(result.body_authoritative, "case={name} hint={hint}");
+                assert!(result.body_text.is_none(), "case={name} hint={hint}");
+                assert!(result.inner.is_some(), "case={name} hint={hint}");
+                let expected_error = format!("invalid S/MIME {kind_label} attachment structure");
+                let error = result.error.as_deref().unwrap_or("");
+                assert!(
+                    error.contains(&expected_error),
+                    "case={name} hint={hint} error={error}"
+                );
+                assert!(
+                    content
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.contains(&expected_error)),
+                    "case={name} hint={hint} warnings={:?}",
+                    content.warnings
+                );
+            }
+        }
+    }
+
+    #[test]
     fn encrypted_uses_authoritative_inner_and_never_fetches_or_falls_back_outer() {
         let (_db, store, folder_id) = setup("encrypted-inner");
         let (_message, identity) = create_message(
@@ -1162,17 +1259,19 @@ mod tests {
             vec![attachment("smime.p7m", "1:enc:1", Some(10))],
         );
         let mock = MockP15::new();
-        *mock.load.borrow_mut() = Box::new(|kind, mode| {
+        let enveloped = enveloped_der();
+        let expected_bytes = enveloped.clone();
+        *mock.load.borrow_mut() = Box::new(move |kind, mode| {
             assert_eq!(kind, SmimeKind::Encrypted);
             assert_eq!(mode, SmimeLoadMode::LocalPreferred);
             Ok(SmimeBytes {
-                bytes: Ok(b"p7m".to_vec()),
+                bytes: Ok(enveloped.clone()),
                 fetched: false,
                 from_local: true,
             })
         });
-        *mock.decrypt.borrow_mut() = Box::new(|bytes, fetched| {
-            assert_eq!(bytes, b"p7m");
+        *mock.decrypt.borrow_mut() = Box::new(move |bytes, fetched| {
+            assert_eq!(bytes, expected_bytes.as_slice());
             assert!(!fetched);
             inner_html_outcome(
                 SmimeKind::Encrypted,
@@ -1202,24 +1301,29 @@ mod tests {
             vec![attachment("smime.p7m", "1:enc-force:1", Some(10))],
         );
         let mock = MockP15::new();
-        *mock.load.borrow_mut() = Box::new(|_, mode| match mode {
+        let old_der = enveloped_der();
+        let new_der = enveloped_der_with_version(1);
+        let load_old = old_der.clone();
+        let load_new = new_der.clone();
+        *mock.load.borrow_mut() = Box::new(move |_, mode| match mode {
             SmimeLoadMode::LocalOnly => Ok(SmimeBytes {
-                bytes: Ok(b"old-p7m".to_vec()),
+                bytes: Ok(load_old.clone()),
                 fetched: false,
                 from_local: true,
             }),
             SmimeLoadMode::NetworkOnly => Ok(SmimeBytes {
-                bytes: Ok(b"new-p7m".to_vec()),
+                bytes: Ok(load_new.clone()),
                 fetched: true,
                 from_local: false,
             }),
             other => panic!("unexpected mode {other:?}"),
         });
-        *mock.decrypt.borrow_mut() = Box::new(|bytes, fetched| {
-            let html = if bytes == b"new-p7m" {
+        *mock.decrypt.borrow_mut() = Box::new(move |bytes, fetched| {
+            let html = if bytes == new_der.as_slice() {
                 assert!(fetched);
                 "<p>new inner</p>"
             } else {
+                assert_eq!(bytes, old_der.as_slice());
                 assert!(!fetched);
                 "<p>old inner</p>"
             };
@@ -1251,9 +1355,10 @@ mod tests {
             vec![attachment("smime.p7m", "1:enc-old:1", Some(10))],
         );
         let mock = MockP15::new();
-        *mock.load.borrow_mut() = Box::new(|_, mode| match mode {
+        let old_der = enveloped_der();
+        *mock.load.borrow_mut() = Box::new(move |_, mode| match mode {
             SmimeLoadMode::LocalOnly => Ok(SmimeBytes {
-                bytes: Ok(b"old-p7m".to_vec()),
+                bytes: Ok(old_der.clone()),
                 fetched: false,
                 from_local: true,
             }),

@@ -590,7 +590,14 @@ pub fn verify_signed_bytes(
             smime::verify_detached_p7s_candidates(&der, &candidates, config, runner)
         }
         smime::Pkcs7PayloadKind::Invalid(message) => {
-            smime::VerifyOutcome::error(SmimeVerifyStatus::Unverified, message)
+            // 畸形/空载荷/未知 CMS 结构不能走 detached 验签或展示外层正文。
+            body_authoritative = true;
+            body_text = None;
+            inner = Some(InnerMime::default());
+            smime::VerifyOutcome::error(
+                SmimeVerifyStatus::Unverified,
+                format!("invalid S/MIME signed attachment structure: {message}"),
+            )
         }
         smime::Pkcs7PayloadKind::Oversized => {
             // 超限时绝不回退 detached 验签或外层缓存正文。
@@ -1001,10 +1008,11 @@ mod tests {
     }
 
     fn detached_signed_p7s() -> Vec<u8> {
-        // 最小 DER ContentInfo(signedData)，encapsulatedContentInfo 没有 eContent。
+        // 最小但结构完整的 DER ContentInfo(signedData)，encapsulatedContentInfo 没有 eContent。
         vec![
-            0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
-            0x03, 0x02, 0x01, 0x00,
+            0x30, 0x23, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x16, 0x30, 0x14, 0x02, 0x01, 0x01, 0x31, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86,
+            0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x31, 0x00,
         ]
     }
 
@@ -1396,7 +1404,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
     fn signed_message_verifies_detached_p7s_and_preserves_body_and_db() {
         let (db, store, folder_id) = setup("signed");
         let p7s_path = db.dir.join("smime.p7s");
-        fs::write(&p7s_path, b"\x30\x82\x01\x00fake-p7s-der").unwrap();
+        fs::write(&p7s_path, detached_signed_p7s()).unwrap();
         let id = insert_message(
             &store,
             folder_id,
@@ -1609,7 +1617,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
     fn signed_message_without_body_is_unverified_not_valid() {
         let (db, store, folder_id) = setup("signed_no_body");
         let p7s_path = db.dir.join("smime.p7s");
-        fs::write(&p7s_path, b"\x30\x82\x01\x00fake-p7s-der").unwrap();
+        fs::write(&p7s_path, detached_signed_p7s()).unwrap();
         let id = insert_message(
             &store,
             folder_id,
@@ -1655,7 +1663,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
     fn signed_message_with_failing_signature_reports_failure_with_body() {
         let (db, store, folder_id) = setup("signed_bad");
         let p7s_path = db.dir.join("smime.p7s");
-        fs::write(&p7s_path, b"\x30\x82\x01\x00fake-p7s-der").unwrap();
+        fs::write(&p7s_path, detached_signed_p7s()).unwrap();
         let id = insert_message(
             &store,
             folder_id,
@@ -1722,14 +1730,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
                 return Ok(CommandOutput::success(Vec::new()));
             }
             if args.get(1).map(String::as_str) == Some("-decrypt") {
-                fs::write(
-                    arg_value(args, "-out").unwrap(),
-                    [
-                        0x30u8, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
-                        0x02, 0xa0, 0x03, 0x02, 0x01, 0x00,
-                    ],
-                )
-                .unwrap();
+                fs::write(arg_value(args, "-out").unwrap(), detached_signed_p7s()).unwrap();
                 return Ok(CommandOutput::success(Vec::new()));
             }
             if args.first().map(String::as_str) == Some("pkcs7") {
@@ -1801,14 +1802,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
                 return Ok(CommandOutput::success(Vec::new()));
             }
             if args.get(1).map(String::as_str) == Some("-decrypt") {
-                fs::write(
-                    arg_value(args, "-out").unwrap(),
-                    [
-                        0x30u8, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07,
-                        0x02, 0xa0, 0x03, 0x02, 0x01, 0x00,
-                    ],
-                )
-                .unwrap();
+                fs::write(arg_value(args, "-out").unwrap(), detached_signed_p7s()).unwrap();
                 return Ok(CommandOutput::success(Vec::new()));
             }
             if args.first().map(String::as_str) == Some("pkcs7") {
@@ -2617,6 +2611,79 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
             Some(&b"Cached detached body"[..])
         );
         assert!(transport.requests().is_empty());
+    }
+
+    #[test]
+    fn invalid_signed_attachments_fail_closed_without_verify_or_outer_body() {
+        let old_minimal = vec![
+            0x30u8, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x03, 0x02, 0x01, 0x00,
+        ];
+        let data_oid = vec![
+            0x30u8, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ];
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("malformed-der", b"\x30\x82\x01\x00fake-p7s-der".to_vec()),
+            ("older-minimal-signed-data", old_minimal),
+            ("empty", Vec::new()),
+            (
+                "forged-mime-signed-data-garbage",
+                mime_wrapped_pkcs7("signed-data", b"not a CMS payload"),
+            ),
+            (
+                "forged-mime-signed-data-data-oid",
+                mime_wrapped_pkcs7("signed-data", &data_oid),
+            ),
+        ];
+        for (name, payload) in cases {
+            let (db, store, folder_id) = setup(&format!("signed_invalid_{name}"));
+            let p7s_path = db.dir.join("smime.p7s");
+            fs::write(&p7s_path, &payload).unwrap();
+            let id = insert_message(
+                &store,
+                folder_id,
+                "1:signed-invalid",
+                Some("Cached outer body"),
+                Some("signed"),
+                vec![attachment(
+                    "smime.p7s",
+                    "ref-p7s",
+                    Some(payload.len() as u32),
+                )],
+            );
+            mark_attachment_local(&store, id, &p7s_path.to_string_lossy());
+            let message = store.get_message(id).unwrap().unwrap();
+            let runner = MockRunner::new(|_program, _args| {
+                panic!("verify/decrypt must not run for invalid signed payload")
+            });
+            let transport = MockTransport::new(vec![]);
+            let outcome = decrypt_message(
+                &store,
+                &identity_for_message(&store, id),
+                &transport,
+                &message,
+                &openssl_verify_config(),
+                &runner,
+            )
+            .expect("fail-closed invalid signed attachment");
+            assert!(runner.calls().is_empty(), "case={name}");
+            assert!(transport.requests().is_empty(), "case={name}");
+            assert!(!outcome.fetched, "case={name}");
+            assert_eq!(
+                outcome.result.status,
+                SmimeStatus::Unverified,
+                "case={name}"
+            );
+            assert!(outcome.result.body_authoritative, "case={name}");
+            assert!(outcome.result.body_text.is_none(), "case={name}");
+            assert!(outcome.result.inner.is_some(), "case={name}");
+            assert!(outcome.result.warning.is_none(), "case={name}");
+            let error = outcome.result.error.expect("error");
+            assert!(
+                error.contains("invalid S/MIME signed attachment structure"),
+                "case={name} error={error}"
+            );
+        }
     }
 
     #[test]

@@ -53,6 +53,8 @@ pub const IFRAME_TAG: &str =
 const MAX_DOM_DEPTH: usize = 200;
 const MAX_DOM_NODES: usize = 50_000;
 const MAX_STYLE_TEXT_BYTES: usize = 512 * 1024;
+const MAX_TOTAL_STYLE_BYTES: usize = 512 * 1024;
+const STYLE_BLOCK_OVERHEAD_BYTES: usize = "<style></style>\n".len();
 
 /// 内嵌图片字节取回回调（生产走 ItemOperations，测试可注入）。
 pub type AttachmentFetcher<'a> = dyn Fn(&StoredAttachment) -> Result<Vec<u8>> + 'a;
@@ -146,6 +148,26 @@ where
     result
 }
 
+/// Windows 下持有预览关键目录及祖先链句柄的 RAII 守卫（句柄共享模式不含 DELETE，
+/// 防止关键区内祖先/关键目录被重命名或 junction 替换）。非 Windows 为空守卫。
+#[cfg(windows)]
+struct PreviewDirGuard {
+    handles: Vec<secure_fs::WindowsHandle>,
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for PreviewDirGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewDirGuard")
+            .field("handles", &self.handles.len())
+            .finish()
+    }
+}
+
+#[cfg(not(windows))]
+#[derive(Debug)]
+struct PreviewDirGuard;
+
 /// 生成预览页（包含启动清理、持锁、临时目录构建、原子替换）。
 pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
     let content = request.content;
@@ -165,7 +187,8 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
     let key = format!("{}-{}", content.message.id, server_id_hash);
 
     let preview_root = data_dir.join("preview");
-    ensure_preview_dirs(&data_dir, &account_hash)?;
+    // 持有 data_dir/preview/<account>/.locks 整条链，覆盖后续清理、构建、发布与回滚。
+    let _preview_dir_guard = ensure_preview_dirs(&data_dir, &account_hash)?;
     let account_dir = preview_root.join(&account_hash);
     let locks_dir = account_dir.join(".locks");
 
@@ -202,7 +225,8 @@ pub fn generate_preview(request: &PreviewRequest<'_>) -> Result<PreviewResult> {
             ),
         )));
     }
-    create_private_temp_dir(&temp_dir)?;
+    // 创建临时目录后返回的守卫持有其父目录链，覆盖构建、发布、回滚与失败清理。
+    let _temp_parent_guard = create_private_temp_dir(&temp_dir)?;
 
     let build_result = (|| -> Result<(usize, Vec<String>)> {
         let mut resolver = InlineResolver::new(content, request.fetch_attachment);
@@ -461,6 +485,8 @@ pub struct PreviewLock {
     file: File,
     #[allow(dead_code)]
     path: PathBuf,
+    /// 持有锁目录及其祖先链（Windows 下防止锁路径被 junction 交换）。
+    _dir_guard: PreviewDirGuard,
 }
 
 impl PreviewLock {
@@ -470,9 +496,9 @@ impl PreviewLock {
         timeout: Duration,
         poll_interval: Duration,
     ) -> Result<Self> {
-        ensure_private_directory(locks_dir)?;
+        let dir_guard = ensure_private_directory(locks_dir)?;
         let path = locks_dir.join(format!("{key}.lock"));
-        let file = open_lock_file(&path)?;
+        let file = open_lock_file(&path, &dir_guard)?;
         let deadline = Instant::now() + timeout;
         loop {
             match file.try_lock() {
@@ -481,7 +507,11 @@ impl PreviewLock {
                         let _ = file.unlock();
                         return Err(err);
                     }
-                    return Ok(Self { file, path });
+                    return Ok(Self {
+                        file,
+                        path,
+                        _dir_guard: dir_guard,
+                    });
                 }
                 Err(_) => {
                     if Instant::now() >= deadline {
@@ -505,16 +535,20 @@ impl PreviewLock {
     }
 
     fn try_acquire(locks_dir: &Path, key: &str) -> Result<Option<Self>> {
-        ensure_private_directory(locks_dir)?;
+        let dir_guard = ensure_private_directory(locks_dir)?;
         let path = locks_dir.join(format!("{key}.lock"));
-        let file = open_lock_file(&path)?;
+        let file = open_lock_file(&path, &dir_guard)?;
         match file.try_lock() {
             Ok(()) => {
                 if let Err(err) = revalidate_locked_file(&file, &path) {
                     let _ = file.unlock();
                     return Err(err);
                 }
-                Ok(Some(Self { file, path }))
+                Ok(Some(Self {
+                    file,
+                    path,
+                    _dir_guard: dir_guard,
+                }))
             }
             Err(_) => Ok(None),
         }
@@ -554,7 +588,7 @@ impl Drop for PreviewLock {
 }
 
 #[cfg(unix)]
-fn open_lock_file(path: &Path) -> Result<File> {
+fn open_lock_file(path: &Path, _parent_guard: &PreviewDirGuard) -> Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -651,21 +685,21 @@ fn map_windows_lock_error(err: std::io::Error, path: &Path) -> Error {
 }
 
 #[cfg(windows)]
-fn open_lock_file(path: &Path) -> Result<File> {
+fn open_lock_file(path: &Path, _parent_guard: &PreviewDirGuard) -> Result<File> {
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
         READ_CONTROL, WRITE_DAC,
     };
 
-    let parent = path.parent().ok_or_else(|| {
-        Error::Config(format!(
+    if path.parent().is_none() {
+        return Err(Error::Config(format!(
             "preview lock path {} has no parent directory",
             path.display()
-        ))
-    })?;
-    // 持有整条祖先目录链（不共享 DELETE，防止校验期间被重命名/替换）。
-    let _pins = open_dir_chain_pinned_windows(parent)?;
+        )));
+    }
+    // 调用方传入的 `_parent_guard` 已持有锁目录及祖先目录链（不共享 DELETE），
+    // 确保从探测、创建、收紧 ACL 到加锁/复核期间路径不会被重命名或替换。
 
     // 已有对象先以只读、不跟随链接的方式探测，给出明确的类型/长度错误。
     match secure_fs::open_windows_object_nofollow(
@@ -711,7 +745,7 @@ fn open_lock_file(path: &Path) -> Result<File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_lock_file(path: &Path) -> Result<File> {
+fn open_lock_file(path: &Path, _parent_guard: &PreviewDirGuard) -> Result<File> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if is_link_like(&meta) {
             return Err(Error::Config(format!(
@@ -844,6 +878,12 @@ fn cleanup_previews_at(
 ) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     let locks_dir = account_dir.join(".locks");
+    // 先校验并持有 account_dir 及祖先目录链，再执行任何条目读取/删除/恢复操作。
+    let _account_dir_guard = match validate_account_dir_chain(account_dir) {
+        Ok(guard) => guard,
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => return Ok(warnings),
+        Err(err) => return Err(err),
+    };
     match fs::symlink_metadata(account_dir) {
         Ok(meta) => {
             if is_link_like(&meta) {
@@ -862,8 +902,7 @@ fn cleanup_previews_at(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(warnings),
         Err(err) => return Err(err.into()),
     }
-    validate_account_dir_chain(account_dir)?;
-    ensure_private_directory(&locks_dir)?;
+    let _locks_dir_guard = ensure_private_directory(&locks_dir)?;
     let entries = match fs::read_dir(account_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(warnings),
@@ -1152,8 +1191,9 @@ fn ensure_private_chain(root: &Path, components: &[&str]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<()> {
-    ensure_private_chain(data_dir, &["preview", account_hash, ".locks"])
+fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<PreviewDirGuard> {
+    ensure_private_chain(data_dir, &["preview", account_hash, ".locks"])?;
+    Ok(PreviewDirGuard)
 }
 
 #[cfg(windows)]
@@ -1220,7 +1260,7 @@ fn open_pinned_dir_readonly_windows(path: &Path) -> Result<secure_fs::WindowsHan
 /// 从盘符/UNC 根开始逐级以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开并持有全部祖先目录句柄；
 /// 不共享 DELETE，使整条目录链在校验与后续操作期间不能被重命名或替换。
 #[cfg(windows)]
-fn open_dir_chain_pinned_windows(path: &Path) -> Result<Vec<secure_fs::WindowsHandle>> {
+fn open_dir_chain_pinned_windows(path: &Path) -> Result<PreviewDirGuard> {
     let absolute = std::path::absolute(path).map_err(|err| {
         Error::Io(std::io::Error::new(
             err.kind(),
@@ -1231,7 +1271,47 @@ fn open_dir_chain_pinned_windows(path: &Path) -> Result<Vec<secure_fs::WindowsHa
     for prefix in windows_path_prefixes(&absolute) {
         handles.push(open_pinned_dir_readonly_windows(&prefix)?);
     }
-    Ok(handles)
+    Ok(PreviewDirGuard { handles })
+}
+
+/// 先逐级打开/创建普通目录祖先链并持有所有句柄；创建缺失子目录前其父目录已在
+/// 守卫内固定（不共享 DELETE），避免按路径创建时被祖先 junction 交换。
+#[cfg(windows)]
+fn ensure_normal_dir_prefix_chain_windows(absolute: &Path) -> Result<PreviewDirGuard> {
+    let mut handles = Vec::new();
+    for prefix in windows_path_prefixes(absolute) {
+        let handle = match open_pinned_dir_readonly_windows(&prefix) {
+            Ok(handle) => handle,
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                if handles.is_empty() {
+                    return Err(Error::Io(std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "preview directory root {} does not exist: {err}",
+                            prefix.display()
+                        ),
+                    )));
+                }
+                match fs::create_dir(&prefix) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => {
+                        return Err(Error::Io(std::io::Error::new(
+                            create_err.kind(),
+                            format!(
+                                "failed to create preview directory {}: {create_err}",
+                                prefix.display()
+                            ),
+                        )))
+                    }
+                }
+                open_pinned_dir_readonly_windows(&prefix)?
+            }
+            Err(err) => return Err(err),
+        };
+        handles.push(handle);
+    }
+    Ok(PreviewDirGuard { handles })
 }
 
 #[cfg(windows)]
@@ -1281,32 +1361,41 @@ fn open_or_create_private_dir_handle_windows(path: &Path) -> Result<secure_fs::W
 }
 
 #[cfg(windows)]
-fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<()> {
-    if !data_dir.exists() {
-        fs::create_dir_all(data_dir)?;
-    }
-    let mut pins = open_dir_chain_pinned_windows(data_dir)?;
-    let mut current = data_dir.to_path_buf();
+fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<PreviewDirGuard> {
+    let absolute = std::path::absolute(data_dir).map_err(|err| {
+        Error::Io(std::io::Error::new(
+            err.kind(),
+            format!(
+                "failed to resolve preview data directory {}: {err}",
+                data_dir.display()
+            ),
+        ))
+    })?;
+    let mut guard = ensure_normal_dir_prefix_chain_windows(&absolute)?;
+    let mut current = absolute;
     for component in ["preview", account_hash, ".locks"] {
         current.push(component);
-        pins.push(open_or_create_private_dir_handle_windows(&current)?);
+        // 父目录链已在 guard 中固定；按路径创建/打开子目录不会经过可被替换的祖先。
+        guard
+            .handles
+            .push(open_or_create_private_dir_handle_windows(&current)?);
     }
-    Ok(())
+    Ok(guard)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<()> {
+fn ensure_preview_dirs(data_dir: &Path, account_hash: &str) -> Result<PreviewDirGuard> {
     let preview_root = data_dir.join("preview");
     ensure_private_directory(&preview_root)?;
     let account_dir = preview_root.join(account_hash);
     ensure_private_directory(&account_dir)?;
     let locks_dir = account_dir.join(".locks");
     ensure_private_directory(&locks_dir)?;
-    Ok(())
+    Ok(PreviewDirGuard)
 }
 
 #[cfg(unix)]
-fn ensure_private_directory(path: &Path) -> Result<()> {
+fn ensure_private_directory(path: &Path) -> Result<PreviewDirGuard> {
     let parent = path.parent().ok_or_else(|| {
         Error::Config(format!(
             "preview path {} has no parent directory",
@@ -1318,24 +1407,26 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
     })?;
     let parent_dir = open_dir_nofollow(parent)?;
     let _child = open_or_create_private_child_dir(&parent_dir, name, path)?;
-    Ok(())
+    Ok(PreviewDirGuard)
 }
 
 #[cfg(windows)]
-fn ensure_private_directory(path: &Path) -> Result<()> {
+fn ensure_private_directory(path: &Path) -> Result<PreviewDirGuard> {
     let parent = path.parent().ok_or_else(|| {
         Error::Config(format!(
             "preview path {} has no parent directory",
             path.display()
         ))
     })?;
-    let _pins = open_dir_chain_pinned_windows(parent)?;
-    let _target = open_or_create_private_dir_handle_windows(path)?;
-    Ok(())
+    let mut guard = open_dir_chain_pinned_windows(parent)?;
+    guard
+        .handles
+        .push(open_or_create_private_dir_handle_windows(path)?);
+    Ok(guard)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn ensure_private_directory(path: &Path) -> Result<()> {
+fn ensure_private_directory(path: &Path) -> Result<PreviewDirGuard> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_link_like(&meta) {
@@ -1351,11 +1442,11 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
                 )));
             }
             secure_fs::tighten_dir_permissions(path)?;
-            Ok(())
+            Ok(PreviewDirGuard)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             match secure_fs::create_private_dir(path) {
-                Ok(()) => Ok(()),
+                Ok(()) => Ok(PreviewDirGuard),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     ensure_private_directory(path)
                 }
@@ -1373,7 +1464,7 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
+fn create_private_temp_dir(temp_dir: &Path) -> Result<PreviewDirGuard> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -1435,18 +1526,19 @@ fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
         let _ = fs::remove_dir(temp_dir);
         return Err(err);
     }
-    Ok(())
+    Ok(PreviewDirGuard)
 }
 
 #[cfg(windows)]
-fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
+fn create_private_temp_dir(temp_dir: &Path) -> Result<PreviewDirGuard> {
     let parent = temp_dir.parent().ok_or_else(|| {
         Error::Config(format!(
             "preview temp path {} has no parent directory",
             temp_dir.display()
         ))
     })?;
-    let _pins = open_dir_chain_pinned_windows(parent)?;
+    // 只持有父目录链，不持有 temp_dir 自身句柄，保证后续可 rename/发布/清理 temp。
+    let parent_guard = open_dir_chain_pinned_windows(parent)?;
     secure_fs::create_private_dir(temp_dir).map_err(|err| {
         Error::Io(std::io::Error::new(
             err.kind(),
@@ -1457,7 +1549,11 @@ fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
         ))
     })?;
     match open_existing_private_dir_handle_windows(temp_dir) {
-        Ok(_handle) => Ok(()),
+        Ok(handle) => {
+            // 收紧并复核私有 ACL 后立即释放子目录句柄，避免阻塞后续原子 rename。
+            drop(handle);
+            Ok(parent_guard)
+        }
         Err(err) => {
             let _ = fs::remove_dir(temp_dir);
             Err(map_windows_dir_error(err, temp_dir))
@@ -1466,7 +1562,7 @@ fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
+fn create_private_temp_dir(temp_dir: &Path) -> Result<PreviewDirGuard> {
     secure_fs::create_private_dir(temp_dir).map_err(|err| {
         Error::Io(std::io::Error::new(
             err.kind(),
@@ -1475,11 +1571,12 @@ fn create_private_temp_dir(temp_dir: &Path) -> Result<()> {
                 temp_dir.display()
             ),
         ))
-    })
+    })?;
+    Ok(PreviewDirGuard)
 }
 
 #[cfg(unix)]
-fn validate_account_dir_chain(account_dir: &Path) -> Result<()> {
+fn validate_account_dir_chain(account_dir: &Path) -> Result<PreviewDirGuard> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -1527,18 +1624,17 @@ fn validate_account_dir_chain(account_dir: &Path) -> Result<()> {
     }
     // SAFETY: openat 返回本次调用新建的 fd。
     let _fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    Ok(())
+    Ok(PreviewDirGuard)
 }
 
 #[cfg(windows)]
-fn validate_account_dir_chain(account_dir: &Path) -> Result<()> {
-    let _pins = open_dir_chain_pinned_windows(account_dir)?;
-    Ok(())
+fn validate_account_dir_chain(account_dir: &Path) -> Result<PreviewDirGuard> {
+    open_dir_chain_pinned_windows(account_dir)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn validate_account_dir_chain(_account_dir: &Path) -> Result<()> {
-    Ok(())
+fn validate_account_dir_chain(_account_dir: &Path) -> Result<PreviewDirGuard> {
+    Ok(PreviewDirGuard)
 }
 
 fn reject_if_link_like(path: &Path) -> Result<()> {
@@ -2065,6 +2161,8 @@ struct HtmlSanitizer<'a, 'b> {
     allow_remote: bool,
     resolver: &'a mut InlineResolver<'b>,
     styles: Vec<String>,
+    style_bytes_used: usize,
+    style_budget_exceeded: bool,
     remote_blocked: usize,
     warnings: Vec<String>,
 }
@@ -2075,6 +2173,8 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
             allow_remote,
             resolver,
             styles: Vec::new(),
+            style_bytes_used: 0,
+            style_budget_exceeded: false,
             remote_blocked: 0,
             warnings: Vec::new(),
         }
@@ -2115,6 +2215,51 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
         }
     }
 
+    fn note_style_budget_exceeded(&mut self) {
+        if !self.style_budget_exceeded {
+            self.style_budget_exceeded = true;
+            push_warning_unique(
+                &mut self.warnings,
+                "CSS style byte budget exceeded; remaining style blocks skipped",
+            );
+        }
+    }
+
+    /// 收集单个 `<style>` 块；在净化/克隆/入队前检查累计预算。返回 false 表示预算已耗尽，
+    /// 后续 style 块都被跳过。
+    fn collect_style_block(&mut self, el: ElementRef) -> bool {
+        if self.style_budget_exceeded {
+            return false;
+        }
+        let used = self.style_bytes_used;
+        if used >= MAX_TOTAL_STYLE_BYTES
+            || MAX_TOTAL_STYLE_BYTES - used <= STYLE_BLOCK_OVERHEAD_BYTES
+        {
+            self.note_style_budget_exceeded();
+            return false;
+        }
+        let remaining = MAX_TOTAL_STYLE_BYTES - used - STYLE_BLOCK_OVERHEAD_BYTES;
+        let limit = remaining.min(MAX_STYLE_TEXT_BYTES);
+        let (css_text, truncated) = collect_element_text_with_limit(el, limit);
+        if truncated {
+            self.note_style_budget_exceeded();
+            return false;
+        }
+        self.note_css_remote(&css_text);
+        if let Some(css) = sanitize_stylesheet(&css_text) {
+            if !css.trim().is_empty() {
+                let cost = STYLE_BLOCK_OVERHEAD_BYTES.saturating_add(css.len());
+                if cost > remaining {
+                    self.note_style_budget_exceeded();
+                    return false;
+                }
+                self.style_bytes_used += cost;
+                self.styles.push(css);
+            }
+        }
+        true
+    }
+
     fn collect_styles_from(&mut self, head: ElementRef) {
         let mut stack: Vec<ElementTask> = Vec::new();
         push_element_children(&mut stack, head, 0);
@@ -2147,12 +2292,8 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
             }
             let tag = el.value().name().to_ascii_lowercase();
             if tag == "style" {
-                let css_text = collect_element_text(el);
-                self.note_css_remote(&css_text);
-                if let Some(css) = sanitize_stylesheet(&css_text) {
-                    if !css.trim().is_empty() {
-                        self.styles.push(css);
-                    }
+                if !self.collect_style_block(el) {
+                    break;
                 }
             } else if !is_drop_entire_tag(&tag) && tag != "body" {
                 push_element_children(&mut stack, el, depth);
@@ -2215,13 +2356,7 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
                         continue;
                     }
                     if tag == "style" {
-                        let css_text = collect_element_text(el);
-                        self.note_css_remote(&css_text);
-                        if let Some(css) = sanitize_stylesheet(&css_text) {
-                            if !css.trim().is_empty() {
-                                self.styles.push(css);
-                            }
-                        }
+                        let _ = self.collect_style_block(el);
                         continue;
                     }
                     if is_unwrap_tag(&tag) || !is_allowed_tag(&tag) {
@@ -2308,12 +2443,12 @@ impl<'a, 'b> HtmlSanitizer<'a, 'b> {
     }
 
     fn render_anchor_attrs(&self, el: ElementRef, out: &mut String) {
-        // 正文位于 sandbox iframe 内：不输出 href，避免点击导航 iframe 自身离开预览；
-        // 仅保留非导航的 data-eas-link 供用户查看/复制原链接。
+        // 正文位于 sandbox iframe 内（无 allow-top-navigation），保留允许协议的 href
+        // 以便链接可用且不会离开预览页；不输出 target，并固定 rel 防止 opener 泄漏。
         if let Some(href) = el.attr("href").and_then(safe_link_url) {
-            out.push_str(" data-eas-link=\"");
+            out.push_str(" href=\"");
             out.push_str(&html_escape(&href));
-            out.push('"');
+            out.push_str("\" rel=\"noopener noreferrer\"");
         }
     }
 
@@ -2594,7 +2729,12 @@ fn find_element<'a>(root: ElementRef<'a>, tag: &str) -> Option<ElementRef<'a>> {
     None
 }
 
+#[cfg(test)]
 fn collect_element_text(el: ElementRef) -> String {
+    collect_element_text_with_limit(el, MAX_STYLE_TEXT_BYTES).0
+}
+
+fn collect_element_text_with_limit(el: ElementRef, limit: usize) -> (String, bool) {
     enum Task<'a> {
         Element(ElementRef<'a>, usize),
         Text(DomNodeRef<'a>),
@@ -2612,6 +2752,7 @@ fn collect_element_text(el: ElementRef) -> String {
         }
     }
     let mut out = String::new();
+    let mut truncated = false;
     let mut stack: Vec<Task<'_>> = Vec::new();
     push_children(&mut stack, el, 0);
     let mut visited = 0usize;
@@ -2645,8 +2786,9 @@ fn collect_element_text(el: ElementRef) -> String {
                     if raw.is_empty() {
                         continue;
                     }
-                    let remaining = MAX_STYLE_TEXT_BYTES.saturating_sub(out.len());
+                    let remaining = limit.saturating_sub(out.len());
                     if remaining == 0 {
+                        truncated = true;
                         break;
                     }
                     if raw.len() <= remaining {
@@ -2657,6 +2799,7 @@ fn collect_element_text(el: ElementRef) -> String {
                             end -= 1;
                         }
                         out.push_str(&raw[..end]);
+                        truncated = true;
                         break;
                     }
                 }
@@ -2674,7 +2817,7 @@ fn collect_element_text(el: ElementRef) -> String {
             }
         }
     }
-    out
+    (out, truncated)
 }
 
 fn is_remote_resource_url(raw: &str) -> bool {
@@ -3358,7 +3501,7 @@ fn build_body_document(fragment: &str, styles: &[String], allow_remote: bool) ->
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\n",
         csp
     ));
-    out.push_str("<style>html,body{margin:0;padding:16px;}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;line-height:1.45;word-break:break-word;}img{max-width:100%;height:auto;}pre{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;}.eas-image-placeholder{display:inline-block;padding:2px 6px;border:1px solid #c9c9c9;border-radius:4px;color:#666;background:#f6f6f6;font-size:0.9em;}a[data-eas-link]{color:#1d4ed8;text-decoration:underline;cursor:default;}</style>\n");
+    out.push_str("<style>html,body{margin:0;padding:16px;}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;line-height:1.45;word-break:break-word;}img{max-width:100%;height:auto;}pre{white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;}.eas-image-placeholder{display:inline-block;padding:2px 6px;border:1px solid #c9c9c9;border-radius:4px;color:#666;background:#f6f6f6;font-size:0.9em;}a[href]{color:#1d4ed8;text-decoration:underline;cursor:default;}</style>\n");
     for style in styles {
         out.push_str("<style>");
         out.push_str(style);
@@ -3752,6 +3895,7 @@ mod tests {
               <a href="javascript:alert(1)">bad</a>
               <a href="https://example.com/x" target="_blank" ping="https://evil.example/p">good</a>
               <a href="mailto:user@example.com">mail</a>
+              <a href="http://example.com/a?x=1&amp;y=&quot;q&quot;" target="_top" rel="opener">http</a>
             </p>
             <img src="data:image/png;base64,AAAA" onerror="alert(1)" alt="orig-data">
             <img src="https://tracker.example/pixel.png" alt="remote">
@@ -3802,10 +3946,23 @@ mod tests {
         }
         assert!(body.contains("<p style=\"color: red; width: 10px\">Hello"));
         assert!(body.contains("bad"));
-        assert!(body.contains("<a data-eas-link=\"https://example.com/x\">good</a>"));
-        assert!(body.contains("<a data-eas-link=\"mailto:user@example.com\">mail</a>"));
-        assert!(!body.contains("href="), "body={body}");
-        assert!(!body.contains("data-eas-link=\"javascript:"), "body={body}");
+        assert!(
+            body.contains("<a href=\"https://example.com/x\" rel=\"noopener noreferrer\">good</a>")
+        );
+        assert!(body
+            .contains("<a href=\"mailto:user@example.com\" rel=\"noopener noreferrer\">mail</a>"));
+        assert!(body.contains(
+            "<a href=\"http://example.com/a?x=1&amp;y=&quot;q&quot;\" rel=\"noopener noreferrer\">http</a>"
+        ));
+        assert!(!body.contains("href=\"javascript:"), "body={body}");
+        assert!(!body.contains("data-eas-link"), "body={body}");
+        assert_eq!(
+            body.matches(" rel=\"noopener noreferrer\"").count(),
+            3,
+            "body={body}"
+        );
+        assert!(!body.contains("rel=\"opener\""), "body={body}");
+        assert!(!body.contains("target="), "body={body}");
         assert!(body.contains("data-eas-remote-src=\"https://tracker.example/pixel.png\""));
         assert!(body.contains("data-eas-remote-src=\"http://insecure.example/pixel.png\""));
         assert!(!body.contains("<img src=\"https://tracker.example/pixel.png\""));
@@ -4636,6 +4793,63 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_validates_account_and_locks_guards_before_touching_entries() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-05T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let account_hash = stable_hash("sender@example.com");
+
+        // 账号目录缺失时 cleanup 是 no-op，且不会创建任何目录。
+        let dir = TempDir::new("cleanup-missing-account");
+        let missing_account = dir.path.join("preview").join(&account_hash);
+        let warnings = cleanup_previews(&missing_account, &account_hash, now).unwrap();
+        assert!(warnings.is_empty());
+        assert!(!dir.path.join("preview").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // 账号目录本身是符号链接：必须在读取条目/获取锁之前拒绝，且不触碰链接目标。
+            let dir = TempDir::new("cleanup-account-symlink");
+            let outside = TempDir::new("cleanup-account-outside");
+            fs::write(outside.path.join("victim.txt"), b"keep").unwrap();
+            let preview_root = dir.path.join("preview");
+            fs::create_dir_all(&preview_root).unwrap();
+            let account_dir = preview_root.join(&account_hash);
+            symlink(&outside.path, &account_dir).unwrap();
+            let err = cleanup_previews(&account_dir, &account_hash, now).unwrap_err();
+            assert!(err.to_string().contains("symlink"), "err={err}");
+            assert_eq!(fs::read(outside.path.join("victim.txt")).unwrap(), b"keep");
+            assert!(!outside.path.join(".locks").exists());
+
+            // `.locks` 是符号链接：在读取/删除账号目录条目之前拒绝，不写入链接目标。
+            let dir = TempDir::new("cleanup-locks-symlink");
+            let outside = TempDir::new("cleanup-locks-outside");
+            let account_dir = dir.path.join("preview").join(&account_hash);
+            fs::create_dir_all(&account_dir).unwrap();
+            let stale = account_dir.join(format!(
+                ".tmp-101-{}-999-deadbeef",
+                stable_hash("1:EXAMPLE")
+            ));
+            fs::create_dir_all(&stale).unwrap();
+            fs::write(stale.join("partial"), b"x").unwrap();
+            symlink(&outside.path, account_dir.join(".locks")).unwrap();
+            let err = cleanup_previews(&account_dir, &account_hash, now).unwrap_err();
+            assert!(err.to_string().contains("symlink"), "err={err}");
+            assert!(
+                stale.exists(),
+                "entry must not be touched before locks guard"
+            );
+            let entries: Vec<_> = fs::read_dir(&outside.path).unwrap().collect();
+            assert!(
+                entries.is_empty(),
+                "locks symlink target must stay untouched"
+            );
+        }
+    }
+
+    #[test]
     fn cleanup_skips_entries_with_active_lock() {
         let dir = TempDir::new("lock-skip");
         let content = content_with_html(Some("<p>lock</p>"), None, stored_message());
@@ -5069,6 +5283,57 @@ mod tests {
         assert!(text.len() <= MAX_STYLE_TEXT_BYTES);
         assert_eq!(text.len(), (MAX_STYLE_TEXT_BYTES / 3) * 3);
         assert!(text.chars().all(|ch| ch == '中'));
+    }
+
+    #[test]
+    fn multiple_style_blocks_share_cumulative_byte_budget() {
+        let rule = ".aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa{color:red}";
+        let block = rule.repeat(20);
+        let block_count = 800;
+        let mut html = String::from("<!doctype html><html><head>");
+        for _ in 0..block_count {
+            html.push_str("<style>");
+            html.push_str(&block);
+            html.push_str("</style>");
+        }
+        html.push_str("</head><body><p>style-budget-ok</p></body></html>");
+        let dir = TempDir::new("style-total");
+        let content = content_with_html(Some(&html), None, stored_message());
+        let preview = generate(&content, &dir.path, false, None);
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("style") && warning.contains("budget")),
+            "warnings={:?}",
+            preview.warnings
+        );
+        let body = body_html(&preview);
+        assert!(body.contains("style-budget-ok"));
+        let mut user_style_count = 0usize;
+        let mut user_style_bytes = 0usize;
+        let mut rest = body.as_str();
+        while let Some(start) = rest.find("<style>") {
+            let after = &rest[start + "<style>".len()..];
+            let Some(end) = after.find("</style>") else {
+                break;
+            };
+            let css = &after[..end];
+            if !css.starts_with("html,body") {
+                user_style_count += 1;
+                user_style_bytes += css.len();
+            }
+            rest = &after[end + "</style>".len()..];
+        }
+        assert!(user_style_count > 0, "expected at least one style block");
+        assert!(
+            user_style_count < block_count,
+            "style blocks should be truncated: {user_style_count}/{block_count}"
+        );
+        assert!(
+            user_style_bytes <= MAX_TOTAL_STYLE_BYTES,
+            "user style bytes {user_style_bytes} exceeded budget {MAX_TOTAL_STYLE_BYTES}"
+        );
     }
 
     #[test]

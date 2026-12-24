@@ -1420,14 +1420,6 @@ fn is_der_signed_data(bytes: &[u8]) -> bool {
     )
 }
 
-fn cms_kind_from_smime_type(smime_type: &str) -> Option<CmsContentKind> {
-    match smime_type.trim().to_ascii_lowercase().as_str() {
-        "" | "signed-data" => Some(CmsContentKind::SignedData),
-        "enveloped-data" => Some(CmsContentKind::EnvelopedData),
-        _ => None,
-    }
-}
-
 fn der_child_tlvs(bytes: &[u8], mut offset: usize, depth: usize) -> Option<Vec<(u8, &[u8])>> {
     let mut children = Vec::new();
     while offset < bytes.len() {
@@ -1438,10 +1430,16 @@ fn der_child_tlvs(bytes: &[u8], mut offset: usize, depth: usize) -> Option<Vec<(
     Some(children)
 }
 
-/// 判断 PKCS#7 signedData DER 是否内嵌了 eContent（opaque signed-data）。
+/// 判断 PKCS#7/CMS signedData 的结构是否内嵌 eContent。
 ///
+/// 返回 `Some(true)` 表示结构完整且含 eContent（opaque signed-data）；
+/// `Some(false)` 表示结构完整且 EncapsulatedContentInfo 没有 eContent（结构上
+/// 已证明 detached）；`None` 表示不是可解析的 SignedData 结构，调用方必须
+/// fail-closed，不能把它当作 detached。
+///
+/// `SignedData ::= SEQUENCE { version, digestAlgorithms, encapContentInfo,
+/// certificates?, crls?, signerInfos }`；
 /// `EncapsulatedContentInfo ::= SEQUENCE { eContentType OID, eContent [0] EXPLICIT OCTET STRING OPTIONAL }`。
-/// detached 签名（如 multipart/signed 的 `smime.p7s`）没有 eContent，需要外部原文。
 fn der_sequence_children(bytes: &[u8], depth: usize) -> Option<Vec<(u8, &[u8])>> {
     let top = ber_tlv(bytes, 0, depth)?;
     if top.tag != 0x30 || top.next != bytes.len() {
@@ -1450,39 +1448,49 @@ fn der_sequence_children(bytes: &[u8], depth: usize) -> Option<Vec<(u8, &[u8])>>
     der_child_tlvs(top.value, 0, depth + 1)
 }
 
-fn signed_data_has_embedded_content(der: &[u8]) -> bool {
-    let Some(ci_children) = der_sequence_children(der, 0) else {
-        return false;
-    };
+fn signed_data_embedding(der: &[u8]) -> Option<bool> {
+    let ci_children = der_sequence_children(der, 0)?;
     if ci_children.len() != 2
         || ci_children[0].0 != 0x06
         || ci_children[0].1 != &DER_SIGNED_DATA_OID[2..]
         || ci_children[1].0 != 0xa0
     {
-        return false;
+        return None;
     }
-    let Some(sd_seq) = der_child_tlvs(ci_children[1].1, 0, 2) else {
-        return false;
-    };
+    let sd_seq = der_child_tlvs(ci_children[1].1, 0, 2)?;
     if sd_seq.len() != 1 || sd_seq[0].0 != 0x30 {
-        return false;
+        return None;
     }
-    let Some(sd_children) = der_child_tlvs(sd_seq[0].1, 0, 3) else {
-        return false;
-    };
-    let Some((0x30, encap)) = sd_children.get(2) else {
-        return false;
-    };
-    let Some(encap_children) = der_child_tlvs(encap, 0, 4) else {
-        return false;
-    };
-    match encap_children.get(1) {
-        Some((0xa0, explicit)) => matches!(
-            der_child_tlvs(explicit, 0, 5)
-                .and_then(|children| children.first().map(|(tag, _)| *tag)),
-            Some(0x04 | 0x24)
-        ),
-        _ => false,
+    let sd_children = der_child_tlvs(sd_seq[0].1, 0, 3)?;
+    // version INTEGER, digestAlgorithms SET, encapContentInfo SEQUENCE,
+    // 可选 certificates/crls，最后 signerInfos SET。
+    if sd_children.len() < 4
+        || sd_children[0].0 != 0x02
+        || sd_children[1].0 != 0x31
+        || sd_children[2].0 != 0x30
+        || sd_children.last().map(|(tag, _)| *tag) != Some(0x31)
+    {
+        return None;
+    }
+    let encap_children = der_child_tlvs(sd_children[2].1, 0, 4)?;
+    if encap_children.is_empty() || encap_children[0].0 != 0x06 {
+        return None;
+    }
+    match encap_children.len() {
+        1 => Some(false),
+        2 => {
+            let (tag, explicit) = encap_children[1];
+            if tag != 0xa0 {
+                return None;
+            }
+            let inner = der_child_tlvs(explicit, 0, 5)?;
+            if inner.len() == 1 && matches!(inner[0].0, 0x04 | 0x24) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1524,52 +1532,50 @@ fn classify_raw_pkcs7(bytes: &[u8], max_bytes: usize) -> Option<RawPkcs7Kind<'_>
     }
     Some(match kind {
         CmsContentKind::EnvelopedData => RawPkcs7Kind::Enveloped,
-        CmsContentKind::SignedData => {
-            if signed_data_has_embedded_content(bytes) {
-                RawPkcs7Kind::Opaque(bytes)
-            } else {
-                RawPkcs7Kind::Detached
-            }
-        }
+        CmsContentKind::SignedData => match signed_data_embedding(bytes) {
+            Some(true) => RawPkcs7Kind::Opaque(bytes),
+            Some(false) => RawPkcs7Kind::Detached,
+            None => return None,
+        },
     })
 }
 
 fn classify_normalized_der(der: Vec<u8>) -> Pkcs7PayloadKind {
     match cms_content_info_kind(&der) {
-        Some(CmsContentKind::SignedData) => {
-            if signed_data_has_embedded_content(&der) {
-                Pkcs7PayloadKind::Opaque(der)
-            } else {
-                Pkcs7PayloadKind::Detached(der)
-            }
-        }
+        Some(CmsContentKind::SignedData) => match signed_data_embedding(&der) {
+            Some(true) => Pkcs7PayloadKind::Opaque(der),
+            Some(false) => Pkcs7PayloadKind::Detached(der),
+            None => Pkcs7PayloadKind::Invalid(
+                "signature data is not a structurally valid PKCS#7 SignedData".to_string(),
+            ),
+        },
         Some(CmsContentKind::EnvelopedData) => Pkcs7PayloadKind::Enveloped,
-        // 规范化得到的 DER 仍交给 detached 验签路径处理（与旧行为一致），
-        // 由验签阶段给出具体失败原因。
-        None => Pkcs7PayloadKind::Detached(der),
+        // 未知/非 CMS ContentInfo 结构必须 fail-closed，不能降级为结构上已证明 detached。
+        None => Pkcs7PayloadKind::Invalid(
+            "signature data is not a supported PKCS#7 ContentInfo (signed-data/enveloped-data)"
+                .to_string(),
+        ),
     }
 }
 
-fn classify_pkcs7_mime_entity(
-    entity: &MimeEntity<'_>,
-    smime_type: &str,
-    max_bytes: usize,
-) -> Pkcs7PayloadKind {
+fn classify_pkcs7_mime_entity(entity: &MimeEntity<'_>, max_bytes: usize) -> Pkcs7PayloadKind {
     match decode_pkcs7_entity_with_limit(entity, max_bytes) {
-        Ok(Some(der)) => {
-            let kind = cms_content_info_kind(&der).or_else(|| cms_kind_from_smime_type(smime_type));
-            match kind {
-                Some(CmsContentKind::SignedData) => {
-                    if signed_data_has_embedded_content(&der) {
-                        Pkcs7PayloadKind::Opaque(der)
-                    } else {
-                        Pkcs7PayloadKind::Detached(der)
-                    }
-                }
-                Some(CmsContentKind::EnvelopedData) => Pkcs7PayloadKind::Enveloped,
-                None => Pkcs7PayloadKind::Detached(der),
-            }
-        }
+        Ok(Some(der)) => match cms_content_info_kind(&der) {
+            Some(CmsContentKind::SignedData) => match signed_data_embedding(&der) {
+                Some(true) => Pkcs7PayloadKind::Opaque(der),
+                Some(false) => Pkcs7PayloadKind::Detached(der),
+                None => Pkcs7PayloadKind::Invalid(
+                    "MIME-wrapped signature is not a structurally valid PKCS#7 SignedData"
+                        .to_string(),
+                ),
+            },
+            Some(CmsContentKind::EnvelopedData) => Pkcs7PayloadKind::Enveloped,
+            // 不能信任伪造的 MIME `smime-type` 参数；只按 DER OID 结构判定。
+            None => Pkcs7PayloadKind::Invalid(
+                "MIME-wrapped signature is not a supported PKCS#7 ContentInfo (signed-data/enveloped-data)"
+                    .to_string(),
+            ),
+        },
         Ok(None) => Pkcs7PayloadKind::Oversized,
         Err(message) => Pkcs7PayloadKind::Invalid(message),
     }
@@ -1581,13 +1587,9 @@ fn classify_pkcs7_mime_entity(
 pub(crate) fn classify_top_level_pkcs7_payload(bytes: &[u8], max_bytes: usize) -> Pkcs7PayloadKind {
     if looks_like_mime(bytes) {
         if let Ok(entity) = parse_entity(bytes) {
-            let (mime, params) = entity_content_type(&entity);
+            let (mime, _params) = entity_content_type(&entity);
             if mime == "application/pkcs7-mime" || mime == "application/x-pkcs7-mime" {
-                let smime_type = param_value(&params, "smime-type")
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                return classify_pkcs7_mime_entity(&entity, &smime_type, max_bytes);
+                return classify_pkcs7_mime_entity(&entity, max_bytes);
             }
         }
     }
@@ -1602,7 +1604,7 @@ pub(crate) fn classify_top_level_pkcs7_payload(bytes: &[u8], max_bytes: usize) -
 #[cfg(test)]
 pub(crate) fn opaque_signed_data_der(bytes: &[u8]) -> Option<Vec<u8>> {
     let der = normalize_der_bytes(bytes, MAX_MIME_TOTAL_BYTES).ok()?;
-    signed_data_has_embedded_content(&der).then_some(der)
+    (signed_data_embedding(&der) == Some(true)).then_some(der)
 }
 
 fn normalize_der_bytes(
@@ -3653,8 +3655,7 @@ impl<'a> InnerMimeParser<'a> {
             return match decoded {
                 Ok(None) => Ok(()),
                 Ok(Some(der)) => {
-                    let kind = cms_content_info_kind(&der)
-                        .or_else(|| cms_kind_from_smime_type(&smime_type));
+                    let kind = cms_content_info_kind(&der);
                     match kind {
                         Some(CmsContentKind::SignedData) => {
                             self.process_opaque_signed_der(&der, depth, out)
@@ -4568,8 +4569,7 @@ fn inspect_decrypted_payload_with_limits(
         };
         return match decoded {
             Ok(der) => {
-                let kind =
-                    cms_content_info_kind(&der).or_else(|| cms_kind_from_smime_type(&smime_type));
+                let kind = cms_content_info_kind(&der);
                 match kind {
                     Some(CmsContentKind::SignedData) => {
                         let opaque = verify_opaque_signed_data(&der, config, runner);
@@ -5195,11 +5195,13 @@ mod tests {
         }
     }
 
-    /// 最小但结构完整的 DER ContentInfo(signedData)，用于触发内层 DER 验签分支。
+    /// 最小但结构完整的 DER ContentInfo(signedData)，EncapsulatedContentInfo 无 eContent
+    ///（结构上已证明 detached），用于触发内层 DER 验签分支。
     fn signed_data_content_info_der() -> Vec<u8> {
         vec![
-            0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
-            0x03, 0x02, 0x01, 0x00,
+            0x30, 0x23, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
+            0x16, 0x30, 0x14, 0x02, 0x01, 0x01, 0x31, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86,
+            0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0x31, 0x00,
         ]
     }
 
@@ -8962,6 +8964,78 @@ Content-Transfer-Encoding: base64\r\n\r\n\
             classify_top_level_pkcs7_payload(wrapped_enveloped.as_bytes(), enveloped_len - 1),
             Pkcs7PayloadKind::Oversized
         );
+    }
+
+    #[test]
+    fn pkcs7_classification_fails_closed_for_malformed_empty_and_forged_smime_type() {
+        let malformed_cases: Vec<(&str, Vec<u8>)> = vec![
+            ("truncated-tlv", vec![0x30, 0x82, 0x01, 0x00, 0x06]),
+            (
+                "older-minimal-signed-data-without-signer-infos",
+                vec![
+                    0x30, 0x10, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+                    0xa0, 0x03, 0x02, 0x01, 0x00,
+                ],
+            ),
+            (
+                "signed-data-wrong-inner-tags",
+                vec![
+                    0x30, 0x17, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+                    0xa0, 0x0a, 0x30, 0x08, 0x02, 0x01, 0x01, 0x31, 0x00, 0x30, 0x00, 0x30, 0x00,
+                ],
+            ),
+            (
+                "unknown-content-info-oid",
+                vec![
+                    0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+                ],
+            ),
+        ];
+        for (name, bytes) in malformed_cases {
+            let kind = classify_top_level_pkcs7_payload(&bytes, MAX_MIME_TOTAL_BYTES);
+            assert!(
+                matches!(kind, Pkcs7PayloadKind::Invalid(_)),
+                "case={name} kind={kind:?}"
+            );
+        }
+
+        for empty in [
+            Vec::new(),
+            b" \n\t\r\n ".to_vec(),
+            b"Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\r\n"
+                .to_vec(),
+        ] {
+            let kind = classify_top_level_pkcs7_payload(&empty, MAX_MIME_TOTAL_BYTES);
+            assert!(
+                matches!(kind, Pkcs7PayloadKind::Invalid(_)),
+                "empty kind={kind:?}"
+            );
+        }
+
+        // 伪造 `smime-type=signed-data`：实际载荷不是 signed-data（任意垃圾/仅 data OID），
+        // 必须按 DER 结构 fail-closed，不能降级为 detached。
+        let forged_payloads: Vec<(&str, Vec<u8>)> = vec![
+            ("not-der", b"not a CMS payload".to_vec()),
+            (
+                "data-oid-only",
+                vec![
+                    0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+                ],
+            ),
+        ];
+        for (name, payload) in forged_payloads {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+            let wrapped = format!(
+                "Content-Type: application/pkcs7-mime; smime-type=signed-data; name=\"smime.p7s\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
+            );
+            let kind = classify_top_level_pkcs7_payload(wrapped.as_bytes(), MAX_MIME_TOTAL_BYTES);
+            assert!(
+                matches!(kind, Pkcs7PayloadKind::Invalid(_)),
+                "case={name} kind={kind:?}"
+            );
+        }
     }
 
     #[test]
