@@ -285,39 +285,113 @@ pub fn top_level_to_cc_addresses(mime: &[u8]) -> Result<(Vec<String>, Vec<String
     ))
 }
 
-/// 提取顶层 Bcc 的全部错误脱敏源：原始展开头值、显示名、合法裸地址与非法项。
+/// 提取顶层 Bcc 的全部错误脱敏源：原始未折叠头值（含物理折行 CRLF+WSP 与空白长度）、
+/// 按 transport 控制字符清洗后形式、显示名、合法裸地址与非法项。
 /// 不用于结构化收件人解析（`parse_top_level_recipients` 规则不变），也不落本地行。
 pub fn top_level_bcc_redaction_terms(mime: &[u8]) -> Result<Vec<String>> {
     let structure = parse_structure(mime)?;
     let fields = collect_fields(&structure.lines);
     let mut out = Vec::new();
+    // 从物理头行恢复未折叠值，避免 collect_fields 折叠成单空格后丢失
+    // CRLF+WSP 的字符数与 transport 清洗后的回显形式。
+    for raw_value in collect_raw_bcc_values(&structure) {
+        collect_bcc_field_redaction_terms(&raw_value, &mut out);
+    }
     for field in fields.iter().filter(|field| field.name == "bcc") {
-        let raw_value = field.value.trim();
-        if !raw_value.is_empty() {
-            out.push(raw_value.to_string());
-        }
-        for raw_item in crate::address::split_address_items(&field.value) {
-            let item = raw_item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if let Some(open) = item.find('<') {
-                let display = item[..open].trim();
-                collect_display_redaction_terms(display, &mut out);
-            }
-        }
+        collect_bcc_field_redaction_terms(&field.value, &mut out);
         let parsed = parse_address_list(&field.value);
-        out.extend(parsed.addresses);
-        out.extend(parsed.invalid);
-    }
-    let mut deduped = Vec::new();
-    for term in out {
-        let trimmed = term.trim();
-        if !trimmed.is_empty() && !deduped.iter().any(|existing: &String| existing == trimmed) {
-            deduped.push(trimmed.to_string());
+        for address in parsed.addresses {
+            push_unique_redaction_term(&mut out, &address);
+        }
+        for invalid in parsed.invalid {
+            push_unique_redaction_term(&mut out, &invalid);
         }
     }
-    Ok(deduped)
+    Ok(out)
+}
+
+fn push_unique_redaction_term(out: &mut Vec<String>, term: &str) {
+    let trimmed = term.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+/// 收集顶层 Bcc 字段的空白变体与显示名脱敏源：
+/// - 未折叠原文（保留 CRLF+WSP 与空白长度）
+/// - 仅 CR/LF 各变空格形式（保持字符长度）
+/// - transport 清洗后形式（所有控制字符变空格，含 TAB）
+/// - 上述形式的空白折叠与去空白变体
+/// - 各形式中提取的显示名变体
+fn collect_bcc_field_redaction_terms(raw_value: &str, out: &mut Vec<String>) {
+    let raw_value = raw_value.trim();
+    if raw_value.is_empty() {
+        return;
+    }
+    let crlf_spaces = sanitize_crlf_to_spaces(raw_value);
+    let transport = sanitize_control_to_spaces(raw_value);
+    for form in [raw_value, crlf_spaces.as_str(), transport.as_str()] {
+        push_unique_redaction_term(out, form);
+        push_unique_redaction_term(out, &collapsed_words(form));
+        let compact: String = form.chars().filter(|ch| !ch.is_whitespace()).collect();
+        push_unique_redaction_term(out, &compact);
+        collect_bcc_display_redaction_terms(form, out);
+    }
+}
+
+fn collect_raw_bcc_values(structure: &ParsedRaw<'_>) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in &structure.lines {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some((_, value)) = current.as_mut() {
+                value.push_str("\r\n");
+                value.push_str(line);
+            }
+            continue;
+        }
+        if let Some((name, value)) = current.take() {
+            if name == "bcc" {
+                values.push(value);
+            }
+        }
+        current = line
+            .split_once(':')
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()));
+    }
+    if let Some((name, value)) = current {
+        if name == "bcc" {
+            values.push(value);
+        }
+    }
+    values
+}
+
+fn sanitize_crlf_to_spaces(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+        .collect()
+}
+
+fn sanitize_control_to_spaces(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+fn collect_bcc_display_redaction_terms(value: &str, out: &mut Vec<String>) {
+    for raw_item in crate::address::split_address_items(value) {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(open) = item.find('<') {
+            let display = item[..open].trim();
+            collect_display_redaction_terms(display, out);
+        }
+    }
 }
 
 /// 收集显示名的多种脱敏形式：原文（含引号/去引号）、带空白解码、按 RFC 2047
@@ -345,10 +419,7 @@ fn collect_display_redaction_terms(display: &str, out: &mut Vec<String>) {
             }
         }
         for form in forms {
-            let trimmed = form.trim();
-            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-                out.push(trimmed.to_string());
-            }
+            push_unique_redaction_term(out, &form);
         }
     }
 }
@@ -2052,6 +2123,52 @@ mod tests {
             "hidden-bcc@example.com",
             "multi-bcc@example.com",
             "folded-bcc@example.com",
+        ] {
+            assert!(
+                terms.contains(&expected.to_string()),
+                "missing {expected:?} in {terms:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_level_bcc_redaction_terms_preserve_folded_raw_and_transport_cleaned_forms() {
+        let mime = raw(concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Bcc: =?UTF-8?Q?Hidden?=\r\n =?UTF-8?Q?Name?= <folded-space@example.com>\r\n",
+            "Bcc: =?UTF-8?Q?Tab?=\r\n\t=?UTF-8?Q?Name?= <folded-tab@example.com>\r\n",
+            "Bcc: =?UTF-8?Q?Deep?=\r\n    =?UTF-8?Q?Indent?= <indented@example.com>\r\n",
+            "\r\n",
+            "body\r\n"
+        ));
+        let terms = top_level_bcc_redaction_terms(&mime).unwrap();
+        for expected in [
+            // CRLF+SP：保留物理折行，以及 CR/LF 各变空格后的三空格形式。
+            "=?UTF-8?Q?Hidden?=\r\n =?UTF-8?Q?Name?= <folded-space@example.com>",
+            "=?UTF-8?Q?Hidden?=   =?UTF-8?Q?Name?= <folded-space@example.com>",
+            "=?UTF-8?Q?Hidden?=   =?UTF-8?Q?Name?=",
+            "Hidden   Name",
+            "Hidden Name",
+            "HiddenName",
+            // CRLF+TAB：保持 TAB 的 CR/LF→空格形式，以及 transport 将 TAB 也变空格的三空格形式。
+            "=?UTF-8?Q?Tab?=\r\n\t=?UTF-8?Q?Name?= <folded-tab@example.com>",
+            "=?UTF-8?Q?Tab?=  \t=?UTF-8?Q?Name?= <folded-tab@example.com>",
+            "=?UTF-8?Q?Tab?=   =?UTF-8?Q?Name?= <folded-tab@example.com>",
+            "Tab  \tName",
+            "Tab   Name",
+            "Tab Name",
+            "TabName",
+            // 多空格缩进：CRLF+4 空格 → 6 空格。
+            "=?UTF-8?Q?Deep?=\r\n    =?UTF-8?Q?Indent?= <indented@example.com>",
+            "=?UTF-8?Q?Deep?=      =?UTF-8?Q?Indent?= <indented@example.com>",
+            "Deep\r\n    Indent",
+            "Deep      Indent",
+            "Deep Indent",
+            "DeepIndent",
+            "folded-space@example.com",
+            "folded-tab@example.com",
+            "indented@example.com",
         ] {
             assert!(
                 terms.contains(&expected.to_string()),
