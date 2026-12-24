@@ -150,6 +150,16 @@
 - **帮助/文档一致性**：`draft new/edit/send/delete --help` 与 `skills/eas-cli/SKILL.md`、`skills/eas-cli/references/commands.md` 对照一致（new/edit 无 `--bcc`；send 含 `--bcc/--sign/--encrypt/--pfx/--pfx-pass-stdin/--dry-run`；delete 含 `--local`）；离线解析测试覆盖选项规则与连字符值。
 - **未执行**：可选 `--sign/--encrypt` 真实验收未执行（当前环境未配置 S/MIME 身份）；S/MIME 草稿拒绝编辑/发送与发送管线由既有离线测试覆盖。
 
+## P11 Windows 兼容验收（2026-12-24）
+
+目的：在 4090-1wt（Windows 11 Pro，Rust 1.98.1 MSVC，离线 vendor）上验证 P11 草稿功能与当前 main `0c7529b` 的 Windows 兼容性。`EAS_PASSWORD` 仅经 stdin 注入脚本，不写文件/日志；所有测试 subject 使用 `P11win-*` 合成前缀。
+
+- **离线**：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（838 单元 + 25 CLI）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；`target\debug\eas-cli.exe version --json` 与 `draft --help` 正常。
+- **创建/编辑/删除（含 Windows 路径附件）**：`draft new` 带 `%TEMP%` 绝对路径附件 → 回读 Subject/正文/附件一致（attachments=1）；`draft edit` 替换式编辑 → `old_draft_deleted=true`、新 id、附件保留；`draft delete` → `deleted=true, local_removed=true`；同步后草稿消失。
+- **HTML**：`draft new --html` → sync + `read --html` → `body_is_html=true`、`html_state=full`、`body_html` 与写入完全一致；`draft delete` 永久删除。
+- **发送**：`draft send` → `sent=true, draft_deleted=true, local_removed=true`；sync 收件箱命中测试信 1 封，`delete --id --permanent` 后 sync 后 `search P11win` 为空、Trash 0。
+- **共用修复**：Windows debug 主线程栈溢出、测试夹具 Unix 路径与 `smime_windows` 测试函数 cfg 已由 `fe1dc74` 修复；P11 草稿生产代码无额外平台改动。
+
 ## P14c 回复功能真实环境验收（2026-12-24）
 
 目的：用真实 EAS 12.0 账号验收 P14b 回复链路（仅自发自收）。使用 release 构建与既有账号配置，账号密码仅经 `EAS_PASSWORD` 环境变量传入，不写文件/日志；所有测试邮件主题使用合成前缀 `P14c-*`，测试脚本与原始 MIME 仅存本地 scratch，不入库。测试前基线：草稿箱 8 封（记录 server_id 集合）、Inbox 3342、Sent 147、Trash 0。

@@ -21,7 +21,7 @@
 | P8 | S/MIME 解密/验签 | ✅ 8a/8b 完成 2026-12-22（钥匙串解密 + 真实公司 pfx 签名+加密实测通过） | 用钥匙串身份解密 smime.p7m 并打印正文 |
 | P9 | 凭据/配置收尾 + 发布 | ✅ 已完成 2026-12-22 | `login` 存 Keychain；README/帮助完整 |
 | P10 | Windows 兼容 | ✅ 10a–10d 完成 2026-12-22（两平台测试与构建全绿；4090-1win 交互式桌面会话下的真实联网/Credential Manager/原生证书库 S/MIME 全链路验收通过） | Windows 上 `login → sync → read → send`、原生证书库 S/MIME、两种配置路径通过；macOS 现有测试不回归 |
-| P11 | 草稿功能（创建/编辑/发送/删除） | ✅ 已完成（2026-12-23） | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
+| P11 | 草稿功能（创建/编辑/发送/删除） | ✅ 已完成（macOS 2026-12-23；Windows 4090-1wt 2026-12-24） | `draft new → sync/list/read → draft edit → draft send 自发自收 → draft delete` 全链条服务器回读一致 |
 | P12 | EML 导出（原始 MIME） | ✅ **完整验收通过**（macOS 2026-12-23；Windows 4090-1wt 2026-12-24） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（评估） | 📋 待 13a spike 决策；暂不实现 | 13a spike 结论决定是否立项/选哪种形态；13a 前不写实现 |
 | P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | ✅ 已完成（P14a/P14b/P14c + Windows 兼容验收，2026-12-24） | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，S/MIME 签名/加密保留线程头，测试邮件清理无残留 |
@@ -468,6 +468,15 @@ eas-cli draft delete <TARGET>
 - 帮助/文档一致性：`draft new/edit/send/delete --help` 参数与 `skills/eas-cli/SKILL.md`、`skills/eas-cli/references/commands.md` 一致（new/edit 无 `--bcc`，send 含 `--bcc/--sign/--encrypt/--pfx/--pfx-pass-stdin/--dry-run`，delete 含 `--local`）；离线解析测试 `src/main.rs::cli_parses_draft_subcommands_and_option_rules` 与 `src/cli.rs::draft_commands_accept_hyphen_leading_values_and_local_flag` 覆盖选项规则与连字符值。
 - 未执行项：可选 `--sign/--encrypt` 真实验收未执行（环境未配置 S/MIME 身份）；S/MIME 草稿拒绝与发送管线由既有离线测试覆盖（P8/P11b）。
 - 完整记录见 `docs/eas-notes.md`「P11c 草稿功能真实环境验收（2026-12-23）」。
+
+**Windows 兼容验收记录**（2026-12-24，主控，4090-1wt Windows 11 Pro，当前 main `0c7529b`，Rust 1.98.1 x86_64-pc-windows-msvc，离线 vendor）：
+- 离线：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（838 单元 + 25 CLI 全通过）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；`target\debug\eas-cli.exe version --json` / `draft --help` 正常（`build.rs` 的 Windows 主线程 8 MiB 栈修复生效）。
+- 真实环境（release、自发自收、凭据仅经 stdin 注入脚本、不写文件/日志）：所有测试 subject 使用 `P11win-*` 合成前缀：
+  - `draft new` 带附件（Windows 临时目录绝对路径）→ sync/read 回读 Subject/正文/附件一致（`body_is_html=false`, attachments=1）；`draft edit` 替换式编辑 → `old_draft_deleted=true`、新 id 且保留附件；sync/read 新草稿内容与附件一致；`draft delete` → `deleted=true, local_removed=true`。
+  - HTML 草稿：`draft new --html` → sync + `read --html` 返回 `body_is_html=true`、`html_state=full`、`body_html` 与写入完全一致；`draft delete` 永久删除。
+  - `draft send`：`sent=true, draft_deleted=true, local_removed=true`；sync 收件箱命中测试信 1 封，`delete --id --permanent` 后 sync 四文件夹均无残留；`search P11win` 为空、Trash `0`。
+- Windows 共用修复见 `fe1dc74`（debug 主线程栈、测试夹具平台绝对路径、`smime_windows` 测试函数 cfg）；P11 草稿生产代码无需额外平台改动。
+
 
 ---
 
