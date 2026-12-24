@@ -266,5 +266,22 @@
   - `read 6 --open --print-path` 输出单行 `index.html` 绝对路径、exit 0；预览目录生成 `index.html`/`body.html`/`.eas-cli-preview.json`，marker 的 `account_hash`/`message_id`/`server_id_hash` 与目录一致；`icacls` 验证目录仅当前用户/SYSTEM/Administrators 且带 `(OI)(CI)` 继承、文件无继承；重复生成后无 `.tmp`/`.old` 残留。
   - `read 6 --open` 经 `ShellExecuteW` 成功拉起 Chrome 并输出 `opened: <index.html>`（SSH 会话中进程随后关闭）；HTML 缺失/凭据解析失败走降级路径 warning + exit 0。
 - **交互桌面会话（用户执行）**：`read 6 --open`、`read 6 --open --allow-remote`、`read 6 --agent`、`read 14 --agent`、`read 6 --open --print-path` 完成。主控复核消息 6 预览产物：`body.html` 245173 B（在线 HTML 已 Fetch）、1 张 `data:image/` 内嵌图、0 个 `<script>`/`<iframe>`、CSP 仍存在；`index.html` 含 `sandbox=""` 的 `mail-body` iframe；预览目录 3 个文件、marker 一致、无 `.tmp`/`.old`。
-- **限制**：Windows 本机 `CurrentUser\My` 证书库为空，S/MIME 加密邮件未在本机解密验收（由离线测试与 P10 原生证书库验收覆盖）；在线 S/MIME signed 验签输出未单独落盘。临时测试目录、预览目录与浏览器进程待清理。
+- **限制**：Windows 本机 `CurrentUser\My` 证书库为空，S/MIME 加密邮件未在本机解密验收（由离线测试与 P10 原生证书库验收覆盖）；在线 S/MIME signed 验签输出未单独落盘。已清理：7 个本次拉起的 Chrome 进程、`eas-cli-p15*`/`p15-win-offline*`/tar 包/脚本/`win-p15-list.json` 与预览目录（含空 preview 根），原 `%USERPROFILE%\eas-cli` 未动；本地 `/tmp` 新建临时文件已删。
 - **结论**：P15 的 Windows 离线门禁、预览目录 ACL/marker/清理、`--print-path`、`ShellExecuteW` 启动与交互桌面在线预览均通过；Windows 兼容修复已提交 `609d9fa`。
+
+## P15 主控真实环境验收（2026-12-24，macOS）
+
+目的：在 macOS 主 checkout（main `90b00b2`，`eas-cli 0.1.2`，本地已同步邮箱 + 真实在线 Fetch）验证 P15 的默认 human、`--agent`、`--open`、S/MIME 内层 MIME 与旧模式回归。凭据沿用本机系统凭据库，未写入文件/日志；测试期间未向仓库写入真实邮件内容或凭据。
+
+- **样本**：
+  - 普通 HTML + 表格：消息 3586（18 行、5 个合并 spans；另抽查 2214/38/459 表格与 3044 超宽卡片降级）、普通 HTML + 内嵌图：3650。
+  - HTML-only：271（`body_text` 缺失、仅 HTML 内嵌图片）。
+  - 纯文本：S/MIME 解密内层纯文本消息 1（仅 plain text，warning 提示无 HTML）；`body_text` 非空但 `html_state` 缺失的消息 3655/3647/3639 触发 Type=2 Fetch（3655 `html_state` missing→full、缓存 HTML 3543 B、exit 0）。服务端对抽样非 S/MIME 通知均返回 HTML，未找到非 S/MIME 的纯文本-only 样本。
+  - S/MIME 加密：726（`decrypted_and_verified`，HTML + 2 张内嵌图 + 1 个普通内层附件）、3651（HTML + 表格 + 2 个普通内层 PDF）、2734（HTML + 内嵌图）、1（纯文本）；签名：5（detached，`verification_failed` + signer 信息，正文正常展示，exit 0）。另 2302（12.4 MiB p7m）Fetch 超时，输出 `unverified` + warning、exit 0（降级路径）。
+- **默认 human**：邮件头/附件/S/MIME/警告与 `[内嵌图片: ...]` 占位完整；表格网格宽度 ≤100 列并保持 CJK 对齐，3044 超宽降级逐行卡片并提示 `--open`；PTY 下 18 个 ANSI 转义，`NO_COLOR=1` 为 0；HTML 内嵌图不联网取图。
+- **`--agent`**：顶层字段与 `schema_version=1`/`body.format=eas-blocks-v1` 一致，`date` 为 RFC3339 UTC，表格 `headers/rows/spans` 正确，附件对象统一（`source=message`/`smime_inner`、`id`/`index`），`inline_images` 与独立 `smime` 投影（不含 `body_text`）正确；无 ANSI/原始 HTML/CSS 泄漏（引用纯文本中的 `<邮箱>` 属于正文文本）。
+- **`--open`**：8 封样本均生成预览；marker 的 `account_hash`/`message_id`/`server_id_hash` 与目录一致，目录 0700/文件 0600，无 `.tmp`/`.old` 残留；`index.html` 含 `sandbox=""` 的 `mail-body` iframe，外壳/正文 CSP 完整，正文 0 个 `<script>`/`<iframe>`/`on*`/`javascript:`；3655 远程图片默认转 `data-eas-remote-src` 占位并提示，`--allow-remote` 后正文 CSP 为 `img-src data: https:`、仅 HTTPS 图片加载；726 内层光栅图写 `attachment-1.png` 并可点击，普通内层附件与未通过三校验项写 `attachment-*.bin` 无链接，3651 内层 PDF 写 `.bin` 无链接；Chrome headless 截图确认 726/3586/3650 排版与内嵌图显示、Safari 打开预览 URL 成功；默认启动输出 `opened: <绝对路径>`，`PATH` 缺少 `open` 时输出 `preview: <路径>` + warning、exit 0；持锁 30s 超时输出错误、exit 1；`--fetch` 对 encrypted/detached/普通 HTML 均 exit 0。
+- **旧模式与兼容矩阵**：`--html` 保留头+原始 HTML，`--json`/`--html --json` 保留旧字段（含 `body_text`/`body_html`/`smime.body_text`）；`--agent`/`--open`/`--allow-remote`/`--print-path` 非法组合均 exit 2。
+- **清理**：删除本次 `preview/<account_hash>/`（含 `.locks`）与空预览根目录、`/tmp/p15-*` 截图/日志/Chrome profile；`git status` 干净，仓库无真实邮件内容或凭据；本地 DB 仅正常缓存了本次读取的 HTML。
+- **观察（非阻塞）**：S/MIME 内层非 ASCII 附件文件名若为 RFC 2047 encoded-word，`--agent`/`--open` 保留原始编码串（如 `=?utf-8?B?...?=`）；不影响正文、解密验签或预览安全文件名，后续可单独处理。Windows 兼容验收此前已记录（`ShellExecuteW` 拉起 Chrome），Edge 未单独列出复测。
+- **结论**：P15 主控 macOS 真实环境验收通过，P15 已完成。

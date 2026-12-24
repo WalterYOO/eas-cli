@@ -25,7 +25,7 @@
 | P12 | EML 导出（原始 MIME） | ✅ **完整验收通过**（macOS 2026-12-23；Windows 4090-1wt 2026-12-24） | `export` 导出普通/签名/加密/附件信，签名 `.eml` 验签通过、字节与 CRLF 一致 |
 | P13 | EML 导入（`draft import` / `send --eml`） | ✅ **已完成**（13a/13b/13c，macOS 2026-12-24；Windows 4090-1wt 功能验收通过 2026-12-24；整仓 Windows 门禁阻塞已由 P15 兼容修复 `609d9fa` 解除） | 两命令强制校验 From（不符/缺失/多个/非法拒绝，`--fix-from` 显式修正）；`draft import` 原始 MIME 建草稿并持久保护，`send --eml` 原始 MIME 单次 SendMail；离线 989 测试与 macOS/Windows 自发自收验收通过，测试数据已清理 |
 | P14 | 回复功能（`reply` / `send --reply-to` / `draft new --reply-to`） | ✅ 已完成（P14a/P14b/P14c + Windows 兼容验收，2026-12-24） | 离线测试全绿；协调者自发自收回读 MIME 确认 `In-Reply-To`/`References`，草稿 edit/send 保留线程头，S/MIME 签名/加密保留线程头，测试邮件清理无残留 |
-| P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | 🔄 15a–15f 已完成并合并（15c–15f 九轮 Codex 复审+集成复审）；Windows 兼容验收通过 2026-12-24（`609d9fa`）；15g 文档已补齐（2026-12-24），其余真实验收待收尾 | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
+| P15 | 读信展示双模式（human / `--agent`）+ `--open` 可视化预览 | ✅ **已完成**（15a–15f 九轮 Codex 复审+集成复审；Windows 兼容验收 2026-12-24（`609d9fa`）；15g 文档与 macOS 真实环境验收 2026-12-24 完成） | 默认 human 终端富文本、`--agent` 结构化 JSON（表格为行列）、`--open` 浏览器完整邮件页（头信息+附件+内嵌图） |
 
 > 依赖链：P1 → P2 → P3 → {P4, P5, P6} → P7 → P8 → P9 → P10 → P11；P12 独立（只读导出），P12a 已完成，P12b 可与 P11b 并行。P13 依赖 P12（复用原始 MIME 读取）与 P11（复用草稿 Add/本地缓存流程）；13a/13b/13c 均已完成（2026-12-24）。P10a/P10b 可并行，P10c 依赖 P10a。P11a（协议 spike，主控联网）先于 P11b（开发 worker 离线实现）与 P11c（主控真实验收）。P14 依赖 P5（发信）、P8（S/MIME）与 P11（草稿基线，尤其 `draft edit/send` 与 P11b 修复）；P14a（只读协议确认）已完成，P14b（开发 worker 离线实现）在 P11b 基线就绪后开始，P14c（主控真实验收）在集成后执行。P15 依赖 P3/P4/P8（读信/附件/S/MIME 管线），不依赖 P11/P12/P14：15a（`smime.rs` 内层 MIME）与 15b（`html_doc.rs` 独立模块）可并行；涉及 `cli.rs`/`main.rs`/`service/read.rs` 的 15c–15f 基于当前 main 串行合入冲突文件；P15 不新增 SQLite schema（沿用当前 main schema）。
 
@@ -955,7 +955,7 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 ## P15 · 读信展示双模式（human / `--agent`）+ `--open` 可视化预览
 
 设计依据：[DESIGN.md](DESIGN.md) §6.1（read 双模式与 `--open`）、§6.1.6（S/MIME 内层 MIME）、§8.1、§3.1/§3.2（模块与依赖）、§2（正文承载格式抽样）。
-状态：**设计已定并经七轮 Codex 审查（2026-12-23）；15a–15f 已完成并合并（15c–15f 经九轮 Codex 复审及集成复审）；Windows 兼容验收通过 2026-12-24（`609d9fa`）；15g 文档已补齐（2026-12-24：README / `skills/eas-cli/*` / CHANGELOG / PLAN / `docs/eas-notes.md`），其余真实验收待收尾**。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
+状态：**已完成**（设计经七轮 Codex 审查 2026-12-23；15a–15f 已完成并合并，15c–15f 经九轮 Codex 复审及集成复审；15g 文档已补齐 2026-12-24：README / `skills/eas-cli/*` / CHANGELOG / PLAN / `docs/eas-notes.md`；Windows 兼容验收通过 2026-12-24（`609d9fa`）；macOS 主控真实环境验收通过 2026-12-24，详见 `docs/eas-notes.md`「P15 主控真实环境验收」）。设计基于 2026-12-23 本地库 3493 封抽样的结论：HTML 是主要正文承载格式，纯文本为失真降级视图；约 48.5% 邮件为 S/MIME 加密、附件中 46.3% 为内嵌图片（详见 DESIGN §2）。
 历史清理边界：真实 spike 邮件主题片段已从工作树移除（DESIGN §8.1 改为 `<redacted-subject>`，自 `aae4bee` 起生效），但其原文仍存在于 main 基线 `3ddf584` 及更早历史，以及本 P15 分支脱敏前提交 `e5db62d`、`efc5a51`、`d94a06a` 的 DESIGN.md 历史中。本轮按约定不重写历史；彻底清除需用户批准并重写所有受影响历史及引用，本文不复述主题内容。
 
 实现前置（协调者，联网）：
@@ -1023,15 +1023,24 @@ cmp -s "$OUT/db.before" "$OUT/db.after"
 ### 15g 文档与验收
 
 - [x] 协调者在代码集成后更新 README / `skills/eas-cli/*` / CHANGELOG：`read` 默认输出变更、`--agent` schema v1、`--open`/`--allow-remote`/`--print-path`、模式兼容矩阵（含 `--html --json` 保持旧语义）、Fetch 策略、S/MIME 内层附件获取方式、预览目录生命周期；开发 worker 不改文档。（2026-12-24 已完成：README、`SKILL.md`、`references/commands.md` / `smime.md` / `troubleshooting.md`、CHANGELOG、PLAN、`docs/eas-notes.md`）
-- 离线验收（开发 worker）：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；测试不联网、不用真实凭据/真实邮件，夹具脱敏/合成。
-- 真实环境验收（主控，联网，抽样）：普通 HTML 邮件（含表格/内嵌图）、纯 HTML-only、纯文本通知、S/MIME 加密（含 HTML/内嵌图/普通附件）与签名邮件各至少 1 封，核对：
+- [x] 离线验收（开发 worker）：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；测试不联网、不用真实凭据/真实邮件，夹具脱敏/合成。
+- [x] 真实环境验收（主控，联网，抽样）：普通 HTML 邮件（含表格/内嵌图）、纯 HTML-only、纯文本通知、S/MIME 加密（含 HTML/内嵌图/普通附件）与签名邮件各至少 1 封，核对：
   - 默认 `read` 终端富文本可读、CJK 表格对齐、内嵌图占位、S/MIME 状态/退出码正确；非空 `body_text` 但缺 HTML 的邮件能触发 Fetch；
   - `read --agent` JSON 可解析、表格 `headers/rows/spans` 与 Webmail 一致、无原始 HTML/CSS 噪声、字段兜底/`warnings`/`smime` 投影正确；
   - `read --open` 在 macOS Safari/Chrome 与 Windows Edge 浏览器页面显示头信息栏/附件/内嵌图片/正文排版，正文 iframe 正常显示且嵌套 iframe/脚本被阻止；默认阻止远程资源并提示，`--allow-remote` 仅 HTTPS 图片生效，`--print-path` 输出 `index.html` 的绝对路径，预览目录清理/diff 无残留；
   - `read --html`、`read --json`、`read --html --json` 旧行为不回归；
   - 清理预览目录/临时附件，确认无真实邮件内容/凭据入库；
   - Windows 真机（交互式桌面会话）核验 `--open` `ShellExecuteW` 启动、预览目录 ACL/marker 清理、`--open --print-path`（输出 `index.html` 绝对路径）；Linux 仅 best-effort 不作验收门槛。
-- 独立审查（新 review worker，Codex）审查 P15 提交；按 findings 裁决修复后复审。
+- [x] 独立审查（新 review worker，Codex）审查 P15 提交；按 findings 裁决修复后复审（15a–15f 分支/集成阶段已完成多轮审查与复审）。
+
+**主控真实环境验收记录（2026-12-24，macOS，main `90b00b2`）**：
+- 样本：普通 HTML+表格（消息 3586：18 行、5 个合并 spans；另抽查 2214/38/459 表格与 3044 超宽卡片降级）、HTML+内嵌图（3650）、HTML-only（271：`body_text` 缺失、仅 HTML 内嵌图）；纯文本路径用 S/MIME 解密内层纯文本（1）与 `body_text` 非空但缺失 HTML 的消息（3655/3647/3639，触发 Type=2 Fetch 后 `html_state` missing→full、3655 缓存 3543 B、exit 0；服务端抽样通知均返回 HTML，未找到非 S/MIME 纯文本-only 样本）；S/MIME 加密（726：HTML+内嵌图+普通内层附件；3651：HTML+表格+2 个普通内层 PDF；2734：HTML+内嵌图；1：纯文本）、签名（5：detached，`verification_failed` + signer 信息，正文正常展示、exit 0）。
+- 默认 human：邮件头/附件/S/MIME 行/`[内嵌图片: ...]` 占位完整；表格网格宽度 ≤100 列并保持 CJK 对齐，3044 超宽降级逐行卡片并提示 `--open`；PTY 下输出 18 个 ANSI 转义，`NO_COLOR=1` 为 0。
+- `--agent`：顶层 schema v1 字段齐全、`body.format=eas-blocks-v1`、`date` RFC3339 UTC、表格 `headers/rows/spans`、统一附件对象（`source=message`/`smime_inner`、`id`/`index`）、`inline_images`、独立 `smime` 投影（不含 `body_text`）、无 ANSI/原始 HTML/CSS 泄漏（引用纯文本中的 `<邮箱>` 不算标签）。
+- `--open`：对 8 封样本生成预览，marker 的 account/message/server_hash 与目录一致，目录 0700/文件 0600，无 `.tmp`/`.old` 残留；`index.html` 头栏 + `sandbox=""` iframe，外壳/正文 CSP 完整，正文 0 个 `<script>`/`<iframe>`/`on*`/`javascript:`；3655 远程图片默认占位并提示，`--allow-remote` 后正文 CSP 为 `img-src data: https:` 且仅 HTTPS 图片加载；726 内层光栅图生成 `attachment-1.png` 可点击，普通内层附件/未通过三校验项写 `attachment-*.bin` 无链接，3651 内层 PDF 写 `.bin` 无链接；Chrome headless 截图确认 726（头栏/内嵌图）、3586（合并单元格/配色表格）、3650（内嵌图）正常显示，Safari 成功打开预览 URL；默认启动输出 `opened: <绝对路径>`，`PATH` 无 `open` 时输出 `preview: <路径>` + warning、exit 0；持锁 30s 超时输出错误、exit 1；`--fetch` 对 encrypted/detached/普通 HTML 均 exit 0。
+- 旧模式与兼容矩阵：`--html` 保留头+原始 HTML，`--json`/`--html --json` 保留旧字段（含 `body_text`/`body_html`/`smime.body_text`），`--agent`/`--open`/`--allow-remote`/`--print-path` 非法组合均 exit 2。
+- 清理：删除本次 `preview/<account_hash>/`（含 `.locks`）与预览根目录、`/tmp/p15-*` 截图/日志/Chrome profile；`git status` 干净，仓库无真实邮件内容或凭据；本地 DB 仅正常缓存了本次读取的 HTML。
+- 观察（非阻塞）：S/MIME 内层非 ASCII 附件文件名若使用 RFC 2047 encoded-word，`--agent`/`--open` 显示原始编码串（如 `=?utf-8?B?...?=`）；不影响正文、解密验签或预览安全文件名，后续可单独处理。Windows 兼容验收此前已记录（`ShellExecuteW` 拉起 Chrome；Edge 未单独列出复测）。
 
 **Windows 兼容验收记录（2026-12-24，主控，4090-1wt Windows 11 Pro）**：
 - 离线门禁（当前 main `609d9fa`，独立目录 + 本机离线 vendor；Strawberry OpenSSL 因编译期 `OPENSSLDIR` 损坏需 `OPENSSL_CONF=NUL`）：`cargo fmt --all -- --check`、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --offline --locked`、`cargo build --release --offline --locked`、`cargo test --offline --locked`（单元 925 + CLI 28）全通过；`eas-cli.exe --version` 与 `read --help` 正常。
