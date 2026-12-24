@@ -149,3 +149,62 @@
 - **清理与最终校验**：sync 后草稿箱 7 封且 server_id 集合与基线一致；sync 后 Drafts/Inbox/Sent/Trash 列表均无测试残留，Trash total=0；由于所有测试 subject（含 HTML `P11c-HTML-<ts>`）均带 `P11c`/`待删草稿-P11c` 前缀，辅助执行本地 `search P11c` 亦为 0 条。测试脚本/中间输出仅在本地 `/tmp`，不入库。
 - **帮助/文档一致性**：`draft new/edit/send/delete --help` 与 `skills/eas-cli/SKILL.md`、`skills/eas-cli/references/commands.md` 对照一致（new/edit 无 `--bcc`；send 含 `--bcc/--sign/--encrypt/--pfx/--pfx-pass-stdin/--dry-run`；delete 含 `--local`）；离线解析测试覆盖选项规则与连字符值。
 - **未执行**：可选 `--sign/--encrypt` 真实验收未执行（当前环境未配置 S/MIME 身份）；S/MIME 草稿拒绝编辑/发送与发送管线由既有离线测试覆盖。
+
+## P11 Windows 兼容验收（2026-12-24）
+
+目的：在 4090-1wt（Windows 11 Pro，Rust 1.98.1 MSVC，离线 vendor）上验证 P11 草稿功能与当前 main `0c7529b` 的 Windows 兼容性。`EAS_PASSWORD` 仅经 stdin 注入脚本，不写文件/日志；所有测试 subject 使用 `P11win-*` 合成前缀。
+
+- **离线**：`cargo fmt --all -- --check`、`cargo build --offline --locked`、`cargo test --offline --locked`（838 单元 + 25 CLI）、`cargo clippy --offline --locked --all-targets -- -D warnings`、`cargo build --release --offline --locked` 全绿；`target\debug\eas-cli.exe version --json` 与 `draft --help` 正常。
+- **创建/编辑/删除（含 Windows 路径附件）**：`draft new` 带 `%TEMP%` 绝对路径附件 → 回读 Subject/正文/附件一致（attachments=1）；`draft edit` 替换式编辑 → `old_draft_deleted=true`、新 id、附件保留；`draft delete` → `deleted=true, local_removed=true`；同步后草稿消失。
+- **HTML**：`draft new --html` → sync + `read --html` → `body_is_html=true`、`html_state=full`、`body_html` 与写入完全一致；`draft delete` 永久删除。
+- **发送**：`draft send` → `sent=true, draft_deleted=true, local_removed=true`；sync 收件箱命中测试信 1 封，`delete --id --permanent` 后 sync 后 `search P11win` 为空、Trash 0。
+- **共用修复**：Windows debug 主线程栈溢出、测试夹具 Unix 路径与 `smime_windows` 测试函数 cfg 已由 `fe1dc74` 修复；P11 草稿生产代码无额外平台改动。
+
+## P14c 回复功能真实环境验收（2026-12-24）
+
+目的：用真实 EAS 12.0 账号验收 P14b 回复链路（仅自发自收）。使用 release 构建与既有账号配置，账号密码仅经 `EAS_PASSWORD` 环境变量传入，不写文件/日志；所有测试邮件主题使用合成前缀 `P14c-*`，测试脚本与原始 MIME 仅存本地 scratch，不入库。测试前基线：草稿箱 8 封（记录 server_id 集合）、Inbox 3342、Sent 147、Trash 0。
+
+- **`reply --dry-run`（未缓存线程头）**：选本地收件箱一封非自身发件人的既有邮件（本地 id 3655，已有缓存正文），`reply 3655 --id --dry-run --json` 与 `--html` 均 exit 0；Subject 自动加 `Re:`，`to` 由本地 From 推导，`threading_unavailable=true` 且 warning 说明线程头未缓存、dry-run 不 Fetch；输出含 7 个回复字段、正确的 `mime_bytes`/纯文本与 HTML 头摘要；未联网 Fetch、未写缓存列（库内 `internet_message_id` 仍为 NULL）。
+- **`reply --dry-run`（已缓存线程头）**：对后续已缓存线程头的自发测试邮件执行 `reply 3656 --id --bcc <自身> --dry-run --json`，exit 0，`threading_unavailable=false`、无 warning，`original_message_id`/`in_reply_to`/`references` 均从缓存返回；`reply` 自身发件人无自动收件人时按预期拒绝（显式 Bcc 仅用于 dry-run 元数据核对）。
+- **自发送原邮件 + `send --reply-to`**：`send --to <自身> --subject "P14c-原邮件-<ts>"` exit 0；sync 后本地 id 3656，`export --id` 得原邮件 Message-ID `<orig-mid>`，原邮件无 In-Reply-To/References/Reply-To。`send --reply-to 3656 --to <自身> --body ...` exit 0，输出固定 7 项：`original_message_id=<orig-mid>`、`in_reply_to=<orig-mid>`、`references=[<orig-mid>]`、`threading_unavailable=false`、`warnings=[]`、Subject `Re: ...`；原邮件 4 列线程头已缓存。sync 收件箱后 `export --id` 读回收到的回复原始 MIME：`In-Reply-To` 与原邮件 Message-ID 完全一致，`References` 解析为 `[<orig-mid>]`，符合 §7.3 算法。
+- **先有 References 的回复链**：对刚收到的回复（本地 id 3657，其 Message-ID `<r1-mid>`，References `[<orig-mid>]`）执行 `send --reply-to 3657 --to <自身> --body ...`，exit 0；sync 后 export 读回：`In-Reply-To=<r1-mid>`，`References=[<orig-mid>, <r1-mid>]`，验证“原 References 非空时优先原 References 再追加原 Message-ID”分支。
+- **`draft new --reply-to` → `draft edit` → `draft send`**：
+  - `draft new --reply-to 3656 --to <自身> --subject "P14c-草稿-<ts>" --body ...` exit 0，输出含 `reply_to_id=3656`、`original_message_id=<orig-mid>`、`in_reply_to=<orig-mid>`、`references=[<orig-mid>]`、`warnings=[]`；`export --id` 读回草稿 MIME 的 `In-Reply-To`/`References` 与预期一致。
+  - `draft edit <server_id> --id --subject ...edit --body ...` exit 0，`old_draft_deleted=true`，新 `server_id`；export 读回新草稿 MIME 仍保留 `In-Reply-To`/`References`。
+  - `draft send <id> --id` exit 0，`sent=true`、`draft_deleted=true`、`local_removed=true`，输出 `in_reply_to`/`references` 仍正确；sync 收件箱后 export 读回收到的邮件 MIME：`In-Reply-To=<orig-mid>`、`References=[<orig-mid>]`，Subject/正文为编辑后内容。
+- **S/MIME 签名（`--sign`）**：在本地 scratch 生成临时合成自签 pfx（CN=P14c Test Signer），密码仅经 `--pfx-pass-stdin` stdin 传入；`send --reply-to 3656 --to <自身> --body ... --sign --pfx ... --pfx-pass-stdin` exit 0，`mode=sign`；sync 后 export 外层 `application/pkcs7-mime; smime-type="signed-data"`，外层头含正确 `In-Reply-To`/`References`；`openssl cms -verify -noverify` 解出的内层 MIME 头同样含正确 `In-Reply-To`/`References`；`smime show --json` 返回 `kind=signed,status=verified,backend=openssl`，warning 为无 `ca_file` 未校验证书链（预期）。
+- **S/MIME 加密（`--encrypt`）**：`send --reply-to 3656 --to <自身> --body ... --encrypt` exit 0，`mode=encrypt`；sync 后 export 外层 `application/pkcs7-mime; smime-type="enveloped-data"`，外层头含正确 `In-Reply-To`/`References`；`smime show --json` 经 `security_cms` 解密成功（`status=decrypted`）；取出 p7m 载荷以 `security cms -D` 解密后内层 MIME 头含正确 `In-Reply-To`/`References`，正文为测试正文。
+- **`reply` 真发未执行**：用户未提供第二个自有测试地址，按任务书接受 `reply` 发送路径由离线 mock 测试覆盖（与 `send --reply-to` 共用发送管线）；真实环境对 `reply` 仅执行 `--dry-run` 元数据验收。
+- **清理与最终校验**：6 封收件箱测试邮件（原邮件、回复、草稿发送邮件、签名邮件、加密邮件等）逐封 `delete <server_id> --id --permanent` 均 exit 0、`item_status=1`；sync Inbox/Drafts/Sent/Trash 后，四者 `search P14c` 均为 0，本地库 `subject like '%P14c%'` 为 0；草稿箱 8 封且 server_id 集合与基线一致，Trash 0；Inbox 收尾 3343（测试期间有一封与测试无关的新邮件到达，未查看/未改动），Sent 147。临时合成 pfx/key/cert 与中间脚本输出仅存本地 scratch 并在结束后删除。
+
+## P13a EML 导入协议 spike（2026-12-24）
+
+目的：评估 EML 导入两种形态（`draft import` 草稿 Add / `send --eml` raw SendMail）的服务器行为与风险。仅使用合成 `.eml`/合成自签证书、只向当前账号自身发信；测试前缀 `EAS-SPIKE-P13-20261224-0925`；密码仅经环境变量传入脚本，不写文件/日志；CLI 测试使用临时 HOME/临时配置与既有 DB 副本，原 DB 未改动（mtime/大小保持不变）。样本：普通带附件 794B、HTML 373B、含 From 不一致/Cc/Bcc canary/固定 Date/Message-ID 447B、S/MIME 签名（`multipart/signed`，3171B）、S/MIME 加密（`application/pkcs7-mime` enveloped-data，1777B）、20MiB 附件（28,698,613B）等；样本原始 MIME 均为 ASCII/UTF-8，CRLF 行尾。
+
+- **草稿形态（Sync Add `Body.Type=4, Data=<raw MIME>`）**：
+  - 6 个样本 Add 均 HTTP 200、`Responses/Add Status=1`、分配 ServerId；普通 Sync 读回可见 Subject/From/To/Cc/DateReceived/MessageClass 与附件清单（签名样本含 `smime.p7s`，加密样本含 `smime.p7m` 且正文为空）。`headers` 样本的 Sync 不返回 Bcc（Bcc canary 仅在 raw MIME 中）；`DateReceived` 反映原 Date（`2030-01-01T00:00:00.000Z`）。
+  - 对新建草稿执行 P12 `Body.Type=4 + MIMESupport=2` Fetch：6 个样本（含 20MiB 附件）返回原始 MIME 均与输入**逐字节相等**（大小 794/373/447/3171/1777/28,698,613B，SHA-256 一致）；未观察到服务器剥离或改写。
+  - 签名样本：raw Fetch 顶层为 `multipart/signed`，`openssl cms -verify -inform SMIME -noverify` 通过（`cms_integrity_ok=true`），显式合成根校验通过（`chain_trusted=true`）；附件与 `smime.p7s` 部件大小/内容一致。
+  - 加密样本：raw Fetch 顶层 `application/pkcs7-mime`、`smime-type=enveloped-data`，`openssl cms -cmsout -print` 识别 `pkcs7-envelopedData`，用合成 leaf 私钥 `cms -decrypt` 成功且解密内层与原始一致（570B，`inner_equal=true`）。
+  - 大样本：20MiB 附件（`p13-large-20m.bin`，Sync 附件大小 20971521）Add/Fetch 均成功，raw Fetch 字节数 28,698,613；未测到草稿大小上限。
+  - 普通 Sync 与 raw Fetch 对字段可见性：Bcc 仅 Sync 不可见；其余样本头（From/To/Cc/Subject/Date/Message-ID/Content-Type）raw Fetch 均逐项一致；未出现两条路径均不可见的字段。
+  - 草稿 Delete：6 次均 HTTP 200、`Status=1`；之后 Drafts sync 无测试前缀残留，基线 8 封不变。
+- **P11 `draft edit`/`draft send` 对导入草稿的影响（真实 CLI，临时 DB）**：
+  - signed/encrypted：`draft edit` 与 `draft send` 均 exit 1，错误为 `draft <id> appears to be S/MIME signed or encrypted; ... not supported for S/MIME drafts`；草稿保留、raw Fetch 原字节不变；`draft send` 未产生收件箱邮件。
+  - plain 带附件：`draft edit --subject ...-edited` exit 0，`old_draft_deleted=true`，ServerId 变化；附件解码内容 SHA 与大小保留（34B）、To 保留、From 保持自身；但正文由 `text/plain`（30B）变为 `text/html`（32B，含 `<br>`），`body_is_html=true`；Date/Message-ID 重新生成，Content-Type 边界变化。直接 `draft send` 导入的 plain 草稿同样把正文变为 `text/html` + `<br>`，附件保留、Date/Message-ID 重新生成，收件箱回读内容与重建后一致。
+  - HTML 导入草稿 `draft send`：exit 0，HTML 部件 64B 保持不变；From/To/Subject 保留，Date/Message-ID 重新生成。
+  - headers 导入草稿 `draft edit`（含 From 不一致、Cc、Bcc canary）：exit 0；From 被改写为账号地址，To/Cc 保留，Bcc 头丢失（Sync 不返回 Bcc，重建后无 Bcc），正文变 HTML `<br>`，Date/Message-ID 重新生成；`draft send` 同差异（`bcc_count=0`，投递 MIME 无 Bcc）。
+  - 大草稿：`draft edit` 20MiB 附件样本约 120.2s 后 exit 4（`Draft Sync Add ... timed out reading response`）；旧草稿仍在且 raw Fetch 字节不变；按非幂等要求未重试，随后 sync 核查无新草稿/残留。
+  - 误判原因直接探针：对导入 plain 草稿执行 ItemOperations Fetch，`Body.Type=1` 返回 `EAS P13 synthetic plain body\r\n`（30B），`Body.Type=2` 返回 `EAS P13 synthetic plain body<br>`（32B）；两者不同触发 P11 外部草稿 HTML 判定，导致纯文本被当 HTML 重建。
+- **直接发信形态（raw `SendMail`, `Content-Type: message/rfc822`）**：
+  - 所有样本 SendMail 返回 HTTP 200（响应体 0B）；sync 收件箱后按主题命中并 P12 raw Fetch 比对。`plain_att`（794→1216B）、`html`（373→795B）、`send_headers`（445→873B）、`signed`（3171→3591B）、`encrypted`（1777→2194B）、`large2` 20MiB（28,698,616→28,699,037B）均送回自身；字节差来自服务器新增 `Received`/消息头与 Message-ID 改写。`SaveInSentItems=1` 时 Sent 计数保持 147，未观察到 Sent 新增。
+  - 头处理：From 原样保留（含与认证账号不一致的合成显示名/地址；服务器另加 `Sender: <账号自身地址>`）；To/Cc/Subject/Date/MIME 头保留；*提供 Date 时原值保留*（`2030-01-01`），缺失 Date 时补服务器当前时间（`Thu, 24 Dec 2026 09:36:28 +0800`）；**Message-ID 总被改写**为服务器 Coremail 形式；Bcc 头在投递 MIME 与 Sync 行中均不存在（被剥离）。
+  - 签名样本：顶层仍 `multipart/signed`，正文/附件/`smime.p7s` 部件大小一致，`cms_integrity_ok=true`、`chain_trusted=true`（合成根）；外层 From/To/Cc/Subject/Date 保留，Message-ID 改写；外层头不在 CMS 保护范围。
+  - 加密样本：顶层 `application/pkcs7-mime; smime-type=enveloped-data`，`pkcs7-envelopedData` 识别成功，合成 leaf 解密成功且内层一致（570B，`inner_equal=true`）；外壳头同上，Message-ID 改写。
+  - 20MiB 附件：原始 MIME 约 28.7MB 经 raw SendMail 成功（单次约 105–128s）；送达后 raw Fetch 顶层头 From/To/Cc/Subject/Date/Content-Type 逐项一致、Message-ID 改写、正文与附件部件大小/SHA 完全一致，附件 20,971,520B；未测到上限。另一次相同原始 Message-ID 的重发 HTTP 200 但 180s 内未送达；`send_headers` 同内容重发同 Message-ID 也 HTTP 200 未送达，而更换 Message-ID 后立即送达（疑似服务器按原始 Message-ID 去重；未定位机制）。
+  - DKIM/自定义头：`dkim_nodate` 样本（无 Date/Message-ID，带 `DKIM-Signature`、`X-P13-Custom`）送达后原 `DKIM-Signature` 与 `X-P13-Custom` 值保留；服务器补 `Sender`、Date、Message-ID 与 `Received`；因 Message-ID/Sender 变化，不能假定原 DKIM 签名仍有效（测试用合成 DKIM 头，未做 DKIM 验签）。
+  - 收件人来源：SendMail 请求无任何收件人参数，实际投递按 MIME 头进行；本次 To/Cc/Bcc 均为同一自身地址，无法验证 Bcc 独立送达/去重行为。
+- **Bcc 独立性与安全/隐私**：单账号环境无第二个可控自有地址/别名，**Bcc 独立性未验证**，且不向外部地址发信；可确认的仅为草稿 Sync 不返回 Bcc（raw Fetch 保留）、raw SendMail 投递 MIME 剥离 Bcc 头、P11 draft send 重建时丢失 Bcc。From 不一致未被服务器拒绝，而是保留 From + 补 `Sender`（存在被用于伪造显示名的风险）；服务器改写 Message-ID 与原 DKIM 头保留需在客户端展示/合规层面提示。
+- **清理与最终校验**：所有测试草稿与测试邮件均逐封删除（草稿 `draft delete --id`、邮件 `delete --id --permanent`），每轮及收尾 sync Inbox/Drafts/Sent/Trash 后无测试前缀残留；四文件夹计数回到基线（Inbox 3343、Drafts 8、Sent 147、Trash 0）；草稿箱 8 封 server_id 与基线一致；原始 DB 未改动（mtime/大小不变）。临时 HOME/DB 副本、合成 root/leaf 密钥、样本与日志仅存本地 scratch 并在结束后清理/删除（合成密钥不入库/响应日志不提交）。
+- **当时决策（2026-12-24，spike 后）**：暂不实现 EML 导入（不立项 13b/13c；不提供 `draft import` / `send --eml`），保留 P12 只读导出。理由：草稿导入字节保真但 P11 edit/send 对纯文本/Bcc/S/MIME 不安全且大草稿超时；raw SendMail 虽透传 MIME 实体/签名/加密，但 Message-ID 改写、From/Sender 与 DKIM 风险、重复 Message-ID 疑似静默不送达、Bcc 独立性未验证、大文件耗时与 HTTP 200 无送达确认均未解决。
+- **决策更新（2026-12-24）**：用户需要导入 EML 验证实际发出信件的格式兼容性，故重启 P13，实现 13b/13c 的 `draft import` 与 `send --eml`。新增统一强制 From 校验：顶层 From 与当前登录账号不符（含缺失/多个/非法）默认明确拒绝，显式 `--fix-from` 接受建议修正时仅重写 From 并保留其余字节；已知服务器行为以 warning/文档提示，P11 对导入草稿的编辑/发送限制保持并在输出提示。详见 DESIGN.md §7.2 与 PLAN.md P13。

@@ -1387,10 +1387,14 @@ mod tests {
         assert!(err.to_string().contains("real directory"), "{err}");
 
         // data_dir 自身为 symlink。
-        let fixture = setup_fixture("symlink-data");
+        let mut fixture = setup_fixture("symlink-data");
         let real_data = fixture.root.path().join("real-data");
+        // Windows 不允许重命名仍被 SQLite 打开的数据目录；先关闭连接，
+        // 建立目录链接后按原路径重新打开。
+        drop(fixture.store);
         fs::rename(&fixture.data_dir, &real_data).unwrap();
         create_dir_link(&fixture.data_dir, &real_data);
+        fixture.store = Store::open(&fixture.db_path).unwrap();
         let err = prepare_export(
             &fixture.store,
             &fixture.account,
@@ -1537,11 +1541,11 @@ mod tests {
         }
 
         // symlink 目标（含悬空）与 symlink 父目录在 prepare 拒绝。
-        let link_target = fixture.root.path().join("link.eml");
         let real_file = fixture.root.path().join("real.eml");
         fs::write(&real_file, b"real").unwrap();
         #[cfg(unix)]
         {
+            let link_target = fixture.root.path().join("link.eml");
             std::os::unix::fs::symlink(&real_file, &link_target).unwrap();
             let err = prepare_export(
                 &fixture.store,

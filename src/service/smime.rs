@@ -1367,7 +1367,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
 
     #[test]
     fn missing_local_file_falls_back_to_fetch() {
-        let (_db, store, folder_id) = setup("stale_local_path");
+        let (db, store, folder_id) = setup("stale_local_path");
         let id = insert_message(
             &store,
             folder_id,
@@ -1377,7 +1377,8 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
             vec![attachment("smime.p7m", "ref-p7m", Some(9))],
         );
         // 本地路径指向不存在的文件。
-        mark_attachment_local(&store, id, "/nonexistent/eas-cli/smime.p7m");
+        let missing = db.dir.join("nonexistent").join("smime.p7m");
+        mark_attachment_local(&store, id, missing.to_str().unwrap());
         let message = store.get_message(id).unwrap().unwrap();
         assert!(!has_local_smime_attachment(&message));
         let pfx_dir = TempDb::new("stale_pfx");
