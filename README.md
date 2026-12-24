@@ -21,11 +21,56 @@
 
 ## 依赖
 
+运行预编译二进制：
+
 - macOS 或 Windows 10/11（macOS 使用系统自带 `security` 命令访问 Keychain；Windows 通过系统证书库 / Credential Manager 原生 API，未配置 pfx 的原生 S/MIME 不依赖 openssl）
-- Rust 工具链（edition 2021，离线构建使用仓库内 `Cargo.lock`）；Windows 需要 MSVC Build Tools（`rusqlite` bundled / `ring` 需要 C 编译器）
 - `openssl`（可选：`pfx_path` 路径、收件人证书元数据解析与测试；合成证书测试需 OpenSSL >= 3.5 才启用部分用例，否则自动跳过）。Windows 使用 Strawberry OpenSSL 等时如遇编译期配置路径错误，设置 `OPENSSL_CONF=NUL`
 
-## 构建与安装
+从源码构建还需要：
+
+- Rust 工具链（edition 2021，离线构建使用仓库内 `Cargo.lock`）；Windows 需要 MSVC Build Tools（`rusqlite` bundled / `ring` 需要 C 编译器）
+
+## 安装
+
+### 预编译二进制（推荐）
+
+从 [GitHub Releases](https://github.com/WalterYOO/eas-cli/releases) 下载对应系统和架构的资产，并校验同名 `.sha256`：
+
+- macOS arm64：`eas-cli-v0.1.3-aarch64-apple-darwin.tar.gz`
+- macOS x86_64：`eas-cli-v0.1.3-x86_64-apple-darwin.tar.gz`
+- Windows x64：`eas-cli-v0.1.3-x86_64-pc-windows-msvc.zip`
+
+macOS（arm64；x86_64 替换资产名）：
+
+```bash
+base="https://github.com/WalterYOO/eas-cli/releases/download/v0.1.3"
+asset="eas-cli-v0.1.3-aarch64-apple-darwin.tar.gz"
+curl -fsSLO "$base/$asset"
+curl -fsSLO "$base/${asset}.sha256"
+shasum -a 256 -c "${asset}.sha256"
+tar -xzf "$asset"
+mkdir -p ~/.local/bin
+install -m 755 eas-cli ~/.local/bin/eas-cli
+~/.local/bin/eas-cli --version
+```
+
+Windows（PowerShell）：
+
+```powershell
+$base = "https://github.com/WalterYOO/eas-cli/releases/download/v0.1.3"
+$asset = "eas-cli-v0.1.3-x86_64-pc-windows-msvc.zip"
+Invoke-WebRequest -UseBasicParsing -Uri "${base}/${asset}" -OutFile $asset
+Invoke-WebRequest -UseBasicParsing -Uri "${base}/${asset}.sha256" -OutFile "${asset}.sha256"
+$expected = (Get-Content "${asset}.sha256").Split()[0].ToLower()
+$actual = (Get-FileHash -Algorithm SHA256 -Path $asset).Hash.ToLower()
+if ($actual -ne $expected) { throw "SHA-256 mismatch" }
+Expand-Archive -Force -Path $asset -DestinationPath pkg
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\eas-cli" | Out-Null
+Copy-Item "pkg\eas-cli.exe" "$env:LOCALAPPDATA\Programs\eas-cli\eas-cli.exe" -Force
+& "$env:LOCALAPPDATA\Programs\eas-cli\eas-cli.exe" --version
+```
+
+### 从源码构建（开发）
 
 macOS / Linux：
 

@@ -12,7 +12,7 @@ description: >-
   recipient S/MIME certificates. Use when the
   user mentions eas-cli, EAS 邮箱, 公司邮箱, 工作邮箱, 同步邮箱/同步公司邮箱, 收件箱,
   读邮件, 发邮件, 搜索邮件, 查看文件夹, 附件/下载附件, 草稿/草稿箱, 导入 EML/EML 导入,
-  发 EML/原始邮件, 标记已读/未读, 移动邮件,
+  发 EML/原始邮件, 标记已读/未读, 移动邮件, 安装 eas-cli/找不到 eas-cli,
   删除邮件, 监听新邮件/watch, S/MIME 加密或签名邮件, 证书/certs, or asks to
   access a company mailbox from the command line.
 ---
@@ -35,9 +35,13 @@ description: >-
 
 ## 调用前检查
 
-1. 找二进制：`command -v eas-cli`；仓库内用 `./target/release/eas-cli`（不存在先
-   `cargo build --release --offline --locked`）。用 `eas-cli --version` 或
-   `eas-cli --json version`（输出 `{"name","version"}`）确认可用。
+1. 找二进制：Unix 用 `command -v eas-cli`，Windows 用
+   `Get-Command eas-cli -ErrorAction SilentlyContinue`；若 `PATH` 中没有但
+   `~/.local/bin/eas-cli`（Windows `%LOCALAPPDATA%\Programs\eas-cli\eas-cli.exe`）存在，直接用绝对路径。
+   若当前仓库已有可用构建（如 `./target/release/eas-cli` 或 `.\target\release\eas-cli.exe`）也可直接用。
+   **不要为了使用 skill 去 clone 仓库或执行 `cargo build`**。找不到时按下方「安装 eas-cli（GitHub
+   Release）」先询问用户，确认后安装；不得自动下载。用 `<eas-cli> --version` 或
+   `<eas-cli> --json version`（输出含 `name`/`version`）确认可用。
 2. 确认账号（离线）：`eas-cli whoami`（或 `--json`）。默认配置路径：
    - macOS/Linux（Linux 仅有限支持）：`~/.config/eas-cli/config.toml`；
    - Windows：`%APPDATA%\eas-cli\config.toml`（canonical，兼容 `%USERPROFILE%\.config\eas-cli\config.toml`）；
@@ -56,6 +60,54 @@ description: >-
    Keychain / Windows Credential Manager 或真实邮箱。全局选项：`--config PATH`、`--json`、
    `-q/--quiet`（只影响 `sync`/`watch` 的 human 输出；`--json` 仍输出，错误/警告仍写 stderr；
    human `sync` 写在 stdout 的 `max_pages` 警告也会被 `--quiet` 抑制）。
+
+### 安装 eas-cli（GitHub Release）
+
+本 skill 对应的 release 版本为 **v0.1.3**。只从官方仓库
+`https://github.com/WalterYOO/eas-cli/releases` 下载。
+
+**触发条件**：找不到可执行二进制，且安装路径下也没有可用的 `eas-cli`。不要自动下载、不要 clone、
+不要执行 `cargo build`。
+
+**1. 确定资产与安装路径**
+
+| 系统 | 判断 | target | 资产（版本 `v0.1.3`） | 安装路径 |
+| --- | --- | --- | --- | --- |
+| macOS | `uname -m` = `arm64` | `aarch64-apple-darwin` | `eas-cli-v0.1.3-aarch64-apple-darwin.tar.gz` | `~/.local/bin/eas-cli` |
+| macOS | `uname -m` = `x86_64` | `x86_64-apple-darwin` | `eas-cli-v0.1.3-x86_64-apple-darwin.tar.gz` | `~/.local/bin/eas-cli` |
+| Windows | `$env:PROCESSOR_ARCHITECTURE` = `AMD64` | `x86_64-pc-windows-msvc` | `eas-cli-v0.1.3-x86_64-pc-windows-msvc.zip` | `%LOCALAPPDATA%\Programs\eas-cli\eas-cli.exe` |
+
+下载地址为 `https://github.com/WalterYOO/eas-cli/releases/download/v0.1.3/<asset>`；每个资产旁还有同名
+`<asset>.sha256`。Linux、Windows ARM 等没有预编译资产：不要自动 clone/构建，告知用户并给出手动构建/
+安装指引（见 `README.md`）。
+
+**2. 先询问用户，未确认不得下载**
+
+向用户说明版本、资产 URL、SHA-256 校验和安装路径，并明确询问是否同意，例如：
+
+> 未找到 `eas-cli`。是否从 GitHub Release 下载 `v0.1.3` 的 `<asset>`（`<url>`，SHA-256 校验）并安装到 `<install path>`？
+
+只有在用户明确同意后才执行下一步。用户拒绝、或处于无法询问用户的无交互环境时：直接停止，不下载、
+不 clone、不构建，只输出手动下载地址和安装步骤。
+
+**3. 用户同意后：下载、校验、安装**
+
+1. 创建临时目录，下载资产和 `<asset>.sha256`（`curl -fsSL` 或 PowerShell `Invoke-WebRequest`）；
+   不要 `curl | sh` 或直接执行下载内容。
+2. 先校验 SHA-256，失败立即停止并清理临时文件：
+   - macOS：在临时目录执行 `shasum -a 256 -c "<asset>.sha256"`。
+   - Windows：取 `.sha256` 首字段（小写），与
+     `(Get-FileHash -Algorithm SHA256 <asset>).Hash.ToLower()` 比对。
+3. 解压并安装到用户目录（无需 `sudo`；不要覆盖用户已有的自定义安装，除非用户同意）：
+   - macOS：`tar -xzf <asset>`；`mkdir -p ~/.local/bin`；
+     `install -m 755 eas-cli ~/.local/bin/eas-cli`。
+   - Windows：`Expand-Archive <asset> -DestinationPath pkg`；
+     `New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\eas-cli"`；
+     `Copy-Item pkg\eas-cli.exe "$env:LOCALAPPDATA\Programs\eas-cli\eas-cli.exe" -Force`。
+4. 用安装后的绝对路径验证 `--version` 与 `--json version`，确认版本为 `0.1.3`；失败则报告错误，
+   不要继续使用未验证的二进制。
+5. 清理临时目录。若安装目录不在 `PATH`，本次直接用绝对路径调用；如需修改 `PATH`，单独告知用户，
+   不要擅自修改 shell 配置。
 
 ## 核心模型
 

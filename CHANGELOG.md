@@ -5,10 +5,11 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.1.3] - 2026-12-24
 
 ### 新增
 
+- 发布与安装：新增 GitHub Actions Release workflow（tag 与 `Cargo.toml` 版本一致时构建并发布 macOS arm64/x86_64、Windows x64 预编译资产及 SHA-256）；skill 在未找到 `eas-cli` 时先询问用户，确认后从 GitHub Release 下载安装，不再要求 clone/编译。
 - 读信展示与本地预览（P15）：
   - 默认 human 改为终端富文本（AST：段落/列表/表格/引用/代码/链接/内嵌图占位，ANSI 仅 TTY 且受 `NO_COLOR` 控制，输出前净化控制字符与 ESC/CSI/OSC）；新增 `--agent` 输出稳定结构 JSON `eas-blocks-v1`（schema v1，`paragraph/list/table/image/code` blocks、`links`、`attachments`、`inline_images`、独立 `smime` 投影、`warnings`、`truncated`）；新增 `--open` 生成 `<数据目录>/preview/...` 并在浏览器打开（头栏 + iframe `sandbox=""` + CSP + DOM/CSS allowlist 净化，默认拦截远程图片 `data-eas-remote-src`，`--allow-remote` 仅放行 HTTPS；内嵌 CID 图片需魔数识别并受数量/体积上限约束，普通附件 fail-closed 无链接，S/MIME 内层附件三校验 raster 图片可点击，其余写 `.bin`）。兼容矩阵：`--agent` 与 `--json/--html/--open` 互斥，`--open` 与 `--json/--agent/--html` 互斥，`--allow-remote/--print-path` 需配 `--open`；旧 `--html`/`--json`/`--html --json` 语义保留。
   - P15 模式 HTML Fetch 策略：非 S/MIME 与顶层 detached 在 `body_html` 缺失/为空或 `html_state != full` 时即使 `body_text` 非空也 Fetch HTML；顶层加密/opaque signedData 使用权威内层 `InnerMime`（HTML/纯文本/CID/内层附件，仅内存、深度/数量/64 MiB 上限），不构造外层 Type=2，失败也不回退外层缓存正文/HTML；`--fetch` 对非 S/MIME/detached 强制重取外层，对加密/opaque 绕过本地缓存重取 p7m/opaque p7s；旧模式行为不变。
