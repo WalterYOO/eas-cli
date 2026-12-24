@@ -2295,6 +2295,12 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
         });
         let checked = std::rc::Rc::new(RefCell::new(Vec::new()));
         let checked_clone = checked.clone();
+        // 用 pfx_path 强制走可注入 CommandRunner 的 openssl 分支，Windows 上也验证候选
+        // HTML 传入验签命令（未配置 pfx_path 时 Windows 会走原生证书库路径）。
+        let verify_config = SmimeConfig {
+            pfx_path: Some(PathBuf::from("synthetic-test-only.pfx")),
+            ..SmimeConfig::default()
+        };
         *mock.verify.borrow_mut() = Box::new(move |message, bytes, fetched| {
             assert_eq!(message.body_text.as_deref(), Some("old outer text"));
             let runner = HtmlCandidateRunner {
@@ -2304,7 +2310,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n"
             smime_service::verify_signed_bytes(
                 message,
                 bytes,
-                &SmimeConfig::default(),
+                &verify_config,
                 &runner,
                 fetched,
                 crate::smime::MAX_MIME_TOTAL_BYTES,

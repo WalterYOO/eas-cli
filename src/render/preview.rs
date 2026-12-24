@@ -1408,6 +1408,7 @@ fn cleanup_previews_at(
 ) -> Result<Vec<String>> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+        SYNCHRONIZE,
     };
 
     let mut warnings = Vec::new();
@@ -1500,7 +1501,7 @@ fn cleanup_previews_at(
                 account_handle.raw(),
                 std::ffi::OsStr::new(final_name),
                 &final_path,
-                FILE_READ_ATTRIBUTES | READ_CONTROL,
+                FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 secure_fs::WindowsRelativeKind::Any,
             ) {
@@ -2354,7 +2355,7 @@ fn is_link_like(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        return link_like || meta.file_attributes() & 0x400 != 0;
+        link_like || meta.file_attributes() & 0x400 != 0
     }
     #[cfg(not(windows))]
     {

@@ -821,6 +821,23 @@ fn security_descriptor_dacl_sddl(
 }
 
 #[cfg(windows)]
+fn normalize_private_dacl_sddl(sddl: &[u16]) -> std::io::Result<String> {
+    let text = String::from_utf16_lossy(sddl);
+    // 通过受保护 DACL 收紧后，Windows 读取 SDDL 常带 `AI`（auto-inherited）标志；
+    // 它只描述继承来源，不改变访问权限；仍要求 DACL 受保护（`P`）。
+    if let Some(rest) = text.strip_prefix("D:PAI(") {
+        return Ok(format!("D:P({rest}"));
+    }
+    if text.starts_with("D:P(") {
+        return Ok(text);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "private DACL is not a protected DACL",
+    ))
+}
+
+#[cfg(windows)]
 pub(crate) fn verify_windows_private_acl_handle(
     handle: windows_sys::Win32::Foundation::HANDLE,
     is_dir: bool,
@@ -850,7 +867,9 @@ pub(crate) fn verify_windows_private_acl_handle(
     let guard = LocalAllocPtr(descriptor as _);
     let actual_sddl = security_descriptor_dacl_sddl(descriptor)?;
     drop(guard);
-    if actual_sddl != expected_sddl {
+    let expected_normalized = normalize_private_dacl_sddl(&expected_sddl)?;
+    let actual_normalized = normalize_private_dacl_sddl(&actual_sddl)?;
+    if actual_normalized != expected_normalized {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("private DACL verification failed for {}", path.display()),
@@ -1230,7 +1249,7 @@ pub(crate) fn write_private_file_relative_windows(
     };
     use windows_sys::Win32::Foundation::GENERIC_WRITE;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_NORMAL, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+        DELETE, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     };
 
     let descriptor = private_security_descriptor(false).map_err(|err| {
@@ -1249,7 +1268,7 @@ pub(crate) fn write_private_file_relative_windows(
         parent,
         name,
         display,
-        GENERIC_WRITE | READ_CONTROL | WRITE_DAC | DELETE | SYNCHRONIZE,
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | DELETE | SYNCHRONIZE,
         0,
         FILE_CREATE,
         FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
@@ -1636,9 +1655,11 @@ pub(crate) fn windows_handle_identity(
     ))
 }
 
-/// 用 `SetFileInformationByHandle(FileRenameInfo)` 把已打开对象相对固定根目录重命名。
+/// 用 `NtSetInformationFile(FileRenameInformation)` 把已打开对象相对固定根目录重命名。
 ///
 /// 仅以 `new_name` 作为相对目标名，`ReplaceIfExists = false`；不解析源或目标的裸路径。
+/// 注：Win32 `SetFileInformationByHandle(FileRenameInfo)` 当前拒绝非空 `RootDirectory`
+/// （返回 `ERROR_INVALID_PARAMETER`），因此使用原生接口保留相对根句柄语义。
 #[cfg(windows)]
 pub(crate) fn rename_windows_handle_relative(
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -1646,17 +1667,18 @@ pub(crate) fn rename_windows_handle_relative(
     new_name: &std::ffi::OsStr,
     display: &Path,
 ) -> std::io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
+    use windows_sys::Wdk::Storage::FileSystem::{
+        NtSetInformationFile, RtlNtStatusToDosErrorNoTeb, FILE_RENAME_INFORMATION,
     };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
     let units = windows_relative_name(new_name, display)?;
     let name_bytes = units.len() * 2;
-    let filename_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let filename_offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
     // 末尾多留一个 WCHAR 的零终止空间；FileNameLength 不计入终止符。
     let total_bytes = filename_offset + name_bytes + 2;
     let mut buffer = vec![0u64; total_bytes.div_ceil(std::mem::size_of::<u64>())];
-    let info = buffer.as_mut_ptr() as *mut FILE_RENAME_INFO;
+    let info = buffer.as_mut_ptr() as *mut FILE_RENAME_INFORMATION;
     unsafe {
         // Vec<u64> 初始为零，ReplaceIfExists（union 首字段）保持 false。
         (*info).RootDirectory = root_directory;
@@ -1664,16 +1686,20 @@ pub(crate) fn rename_windows_handle_relative(
         let target = (buffer.as_mut_ptr() as *mut u8).add(filename_offset) as *mut u16;
         std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
     }
-    let ok = unsafe {
-        SetFileInformationByHandle(
+    let mut iostatus: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        NtSetInformationFile(
             handle,
-            FileRenameInfo,
+            &mut iostatus,
             buffer.as_ptr().cast(),
             total_bytes as u32,
+            // FileRenameInformation = 10 (FILE_INFORMATION_CLASS)
+            10,
         )
     };
-    if ok == 0 {
-        let err = std::io::Error::last_os_error();
+    if status < 0 {
+        let dos = unsafe { RtlNtStatusToDosErrorNoTeb(status) };
+        let err = std::io::Error::from_raw_os_error(dos as i32);
         return Err(std::io::Error::new(
             err.kind(),
             format!("failed to rename handle to {}: {err}", display.display()),
@@ -2093,6 +2119,18 @@ Show-Acl 'private' {private}
         let missing = dir.join("missing-dir");
         let err = tighten_dir_permissions(&missing).expect_err("missing dir must fail");
         assert!(matches!(err, Error::Io(_)), "err={err}");
+    }
+
+    #[test]
+    fn private_dacl_sddl_accepts_auto_inherited_protected_flag_only() {
+        let expected: Vec<u16> = "D:P(A;OICI;FA;;;S-1-5-18)".encode_utf16().collect();
+        let actual: Vec<u16> = "D:PAI(A;OICI;FA;;;S-1-5-18)".encode_utf16().collect();
+        assert_eq!(
+            normalize_private_dacl_sddl(&actual).expect("PAI normalized"),
+            normalize_private_dacl_sddl(&expected).expect("P normalized")
+        );
+        let unprotected: Vec<u16> = "D:AI(A;OICI;FA;;;S-1-5-18)".encode_utf16().collect();
+        assert!(normalize_private_dacl_sddl(&unprotected).is_err());
     }
 
     #[test]
