@@ -411,7 +411,8 @@
   证书。输出 MIME 头摘要 + 附件名列表 + MIME 字节数；S/MIME 模式还会输出 `Mode:` 与外层头（空
   payload）。耗时/Message-ID 每次不同。
 - 真实发送：非幂等，只发一次不重试；HTTP 200 为成功。`--no-save-sent` 不加
-  `SaveInSentItems=1`（默认加，但本服务器实测不生效）。
+  `SaveInSentItems=1`（默认加，但本服务器实测不生效）。skill 规则：真实发送默认加 `--bcc <自己>`
+  （当前账号邮箱）留副本到收件箱以便确认发出；`send --eml` 与 `--bcc` 冲突，不适用。
 - S/MIME：`--sign` 仅签名（opaque `application/pkcs7-mime; smime-type=signed-data`，文件名
   `smime.p7s`）；`--encrypt` 仅加密（`enveloped-data`，文件名 `smime.p7m`，AES-128-CBC）；两者同用
   为先签名后加密；都不给时用 `[smime] default_mode`（默认 plain）。Windows 未配置 pfx 时可使用

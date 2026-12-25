@@ -386,7 +386,8 @@
   大邮件耗时、HTTP 200 不保证送达）仅以 warning 提示；Bcc 独立性未验证，非 UTF-8/8bit 历史 MIME
   拒绝；不规范（子部件无 MIME 头）的签名 MIME 经服务器可能被规范化而破坏验签。
 - **SaveInSentItems 不生效**：服务器实测忽略 `SaveInSentItems=1`，发出的信不会出现在「已发送」；
-  不要靠 sync 已发送确认发送成功（发送成功的依据是 `send` 退出 0 / `sent: 1 message`）。
+  不要靠 sync 已发送确认发送成功。真实发信（`send`/`reply`/`draft send`）默认加 `--bcc <自己>`（当前
+  账号邮箱）让副本回到收件箱，再 `sync` 收件箱按主题确认；`send --eml` 与 `--bcc` 冲突，不适用。
 - **move 无 Sync 事件**：MoveItems 后服务器不会向源/目标文件夹下发 Sync 变更；客户端本地立即
   relocate。重新全量同步或在其他客户端查看前可能存在短暂不一致。
 - **detached 签名验签**：仅无内嵌 eContent 的 detached `smime.p7s` 才用缓存 `Body` 验签；EAS

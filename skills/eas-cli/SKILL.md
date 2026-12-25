@@ -115,6 +115,11 @@ description: >-
   `no local mailbox data ... run eas-cli sync first`。它们会打开本地 DB，可能创建父目录/数据库并初始化
   或迁移 schema；配置有效但无本地数据时会先建 DB 再退出 1（无配置时在配置加载阶段退出，不建 DB）。
   `whoami`/`version` 不依赖 DB。
+- **发信必须留副本（`--bcc <自己>`）**：本服务器忽略 `SaveInSentItems=1`，发出的信不会进「已发送」，
+  无法从 Sent 判断是否发出。所有真实发信（`send`、`send --reply-to`、`reply`、`draft send`）默认追加
+  `--bcc <自己>`（当前账号邮箱，`eas-cli whoami` 可取；已有其它 `--bcc` 时再追加一个，不要覆盖），
+  让副本回到自己的收件箱，再用 `sync` + `list -f 收件箱`/`search` 确认送达/已发出。`--dry-run` 不是
+  真实发信，可带可不带；`send --eml` 与 `--bcc` 冲突，不适用此规则（原始 EML 需自带 Bcc 或另行确认）。
 - **文件夹**：默认收件箱按文件夹类型 type=2 解析（`1` 只是常见 server_id 示例，不保证固定）；
   默认不带 `-f` 即是收件箱，不要硬编码 `-f 1`。`-f/--folder` 接受显示名（如 `收件箱`、
   `垃圾邮件`）、实际 server_id（以 `folders`/本地库为准）或类型名（`inbox`/`收件箱` 无同名
@@ -298,11 +303,12 @@ eas-cli export 1 -o /tmp/mail.eml --json           # 原始 MIME 导出 .eml（�
 ### 发信
 
 ```bash
-eas-cli send --to bob@example.com --subject "主题" --body "正文" --dry-run
+# 以下 --bcc 地址替换为当前账号邮箱（`eas-cli whoami` 查看），即 --bcc <自己>
+eas-cli send --to bob@example.com --subject "主题" --body "正文" --bcc me@example.com --dry-run
 eas-cli send --to bob@example.com,carol@example.com --cc dave@example.com \
-  --subject "周报" --body-file report.txt --attach report.pdf --dry-run
-eas-cli send --to bob@example.com --subject "HTML" --body "<b>hi</b>" --html
-printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-file -
+  --subject "周报" --body-file report.txt --attach report.pdf --bcc me@example.com --dry-run
+eas-cli send --to bob@example.com --subject "HTML" --body "<b>hi</b>" --html --bcc me@example.com
+printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-file - --bcc me@example.com
 ```
 
 - 必须 `--subject` + (`--body` 或 `--body-file`，二选一)；收件人至少一个（`--to/--cc/--bcc`
@@ -316,6 +322,9 @@ printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-fil
   地址/原因仍可能正常显示。
 - 真实发送前先 `--dry-run` 核对。真实发送非幂等、不自动重试；`--no-save-sent` 省略
   `SaveInSentItems=1`（本服务器上该参数不生效）。
+- **真实发送默认加 `--bcc <自己>`**（当前账号邮箱）：Sent 不保存副本，只有副本回到自己收件箱后才能
+  确认邮件已发出；`--bcc` 可重复，已有业务 Bcc 时再加一个自己的地址。发送后 `sync` 收件箱再按主题
+  查找副本；`send --eml` 不接受 `--bcc`（与原始 EML 透传冲突）。
 - S/MIME：`--sign`、`--encrypt` 或两者同用（sign-then-encrypt）；`[smime] default_mode` 仅在未给
   这两个 flag 时生效。Windows 未配置 pfx 时可使用原生证书库身份/原生 CryptoAPI。详见
   `references/smime.md`。
@@ -323,14 +332,16 @@ printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-fil
 ### 回复（`reply` / `send --reply-to` / `draft new --reply-to`）
 
 ```bash
-eas-cli send --reply-to 62 --to bob@example.com --body "收到"   # 自动 Re: 主题/引用/线程头
-eas-cli send --reply-to 62 --all --no-quote --body "收到"
-eas-cli reply 1 --body "收到"                                    # 直接发送，TARGET 规则同 read/mark
-eas-cli reply 1 --all --html --body "<p>收到</p>" --bcc secret@example.com
+eas-cli send --reply-to 62 --to bob@example.com --body "收到" --bcc me@example.com   # 自动 Re: 主题/引用/线程头
+eas-cli send --reply-to 62 --all --no-quote --body "收到" --bcc me@example.com
+eas-cli reply 1 --body "收到" --bcc me@example.com               # 直接发送，TARGET 规则同 read/mark
+eas-cli reply 1 --all --html --body "<p>收到</p>" --bcc secret@example.com --bcc me@example.com
 eas-cli draft new --reply-to 62 --to bob@example.com --body "回复草稿"
+# 以上 me@example.com 替换为当前账号邮箱（`eas-cli whoami`）；已有业务 Bcc 时再追加自己的地址
 ```
 
 - `--reply-to` 是本地 `message.id`（非 seq/ServerId）；原邮件线程头按需 MIME Fetch 并缓存，`--dry-run` 不 Fetch。`draft new --reply-to` 的回复草稿在 `draft edit`/`draft send` 后保留线程头；不继承原邮件附件。`reply`/`send --reply-to` 自动推导收件人为空且未提供 `--bcc` 时退出 1；`draft new --reply-to` 允许空收件人/空正文。
+- 真实发送同样默认带 `--bcc <自己>`（`reply`/`send --reply-to` 都支持且可重复），用于确认邮件已发出；`--dry-run` 可带可不带。
 
 ### 草稿（`draft new/import/edit/send/delete`；固定草稿箱 Type=3，不用 `-f`）
 
@@ -340,7 +351,7 @@ eas-cli draft new --to bob@example.com --subject "HTML" --body "<b>hi</b>" --htm
 eas-cli draft edit 1 --subject "改后主题" --body "edited body"
 eas-cli draft edit 1 --cc "" --text --no-attach
 eas-cli draft send 1 --dry-run
-eas-cli draft send 1 --bcc secret@example.com
+eas-cli draft send 1 --bcc secret@example.com --bcc me@example.com  # me@example.com 替换为当前账号邮箱
 eas-cli draft delete 1
 ```
 
@@ -351,6 +362,8 @@ eas-cli draft delete 1
   在 `SendMail` 成功后才为删草稿读取/bootstrap SyncKey（缺失时先 bootstrap；bootstrap 或删除失败仅
   导致草稿保留 + warning，不得重跑）；Drafts 同步固定 `FilterType=0`
   （`sync -f 草稿箱`/`sync --all` 都看得到旧草稿）。
+- `draft send` 真实发送默认带 `--bcc <自己>`（当前账号邮箱；与已有 `--bcc` 可同时使用），否则服务器
+  不存 Sent 副本、无法确认是否发出。
 - 外部 S/MIME 草稿（signed/encrypted 或含 `smime.p7m`/`smime.p7s` 特征）与导入的原始 EML 草稿
   （本地 `body_state=import-incomplete`）`draft edit`/`draft send` 直接拒绝（`draft delete` 可删，
   导入草稿详见下方「EML 导入」）；草稿附件始终按当前 `FileReference` 经 ItemOperations Fetch
@@ -546,7 +559,8 @@ pfx 时可为 `windows_store`，不写缓存）。有缺失证书时先打印结
 
 ## 已知限制/易错点（详见 `references/troubleshooting.md`）
 
-- `SaveInSentItems=1` 在本服务器不生效：发出的信不会自动出现在「已发送」。
+- `SaveInSentItems=1` 在本服务器不生效：发出的信不会自动出现在「已发送」；因此 skill 规则要求真实发信
+  默认加 `--bcc <自己>`（当前账号邮箱）留副本到收件箱，再用 `sync` + `list`/`search` 确认（`send --eml` 例外）。
 - `move` 后服务器不下发 Sync 变更事件，本地即时 relocate；其他客户端/全量同步前可能不一致。
 - 签名邮件 `smime.p7s` 为 opaque signedData（内嵌 eContent）时以 eContent 正文为权威（不回退缓存
   正文/HTML）；detached 签名因 EAS `Body` 不是原始签名 MIME，验签可能返回 `verification_failed`
