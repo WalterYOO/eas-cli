@@ -401,6 +401,7 @@
 - 正文：默认 `text/plain; charset=utf-8`；`--html` 为 `text/html; charset=utf-8`。有 `--attach`
   时为 `multipart/mixed`，附件 base64、`Content-Disposition: attachment`，Content-Type 按扩展名推断
   （未知 `application/octet-stream`，如 `pdf`/`png`/`docx` 等）。中文主题与文件名做 RFC 2047 编码。
+  skill 规则：发信默认写 HTML 邮件，总是显式传 `--html` 并写 HTML 正文，只有用户明确要求纯文本时才用纯文本。
 - 头：From（当前账号）、To（非空才写）、Cc（非空才写）、Bcc（非空才写，供服务器路由）、Subject、
   Date、Message-ID、MIME-Version。**Bcc 地址只出现在提交给服务器的 raw MIME；成功输出
   （human/JSON）、`--dry-run` 和 MIME 摘要只显示 Bcc 数量**（`bcc_count` /
@@ -470,7 +471,8 @@ eas-cli reply <TARGET> [--id] [-f/--folder NAME] [--body TEXT | --body-file PATH
 - 收件人/主题/引用/线程头推导与 `send --reply-to` 相同；`--bcc` 可重复、不加逗号 delimiter；
   自动推导 To/Cc 为空且无 `--bcc` 时 `invalid input` 退出 1。`--all` 回复全部；`--dry-run`
   不联网、不取密码、不 Fetch 原邮件 MIME/正文、不写缓存，输出可能的 `threading_unavailable` 与
-  `warnings`。
+  `warnings`。skill 规则：回复（含 `send --reply-to`、`draft new --reply-to`）默认带 `--html` 写 HTML
+  正文，只有用户明确要求纯文本时才不加 `--html`。
 - JSON：在 send 输出字段上固定增加 7 个回复字段：`reply_to_id`、`original_server_id`、
   `original_message_id`、`in_reply_to`、`references`、`threading_unavailable`、`warnings`。
   human 显著打印 `threading_unavailable`/warnings；不展示 Bcc 地址/原邮件正文/凭据。
@@ -533,7 +535,8 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
   继承、`draft send` 重建 MIME 时保留；reply-origin 草稿输出固定增加 7 个回复字段（`reply_to_id`/
   `original_server_id`/`original_message_id` 为 null），普通草稿 JSON/human 保持旧格式。
 - `--body` 与 `--body-file` 互斥（clap，退出 2）；`--body-file -` 读 stdin；`--html` 正文按
-  `text/html` 存储，默认 `text/plain`；`--attach` 可重复，附件以 `multipart/mixed` 写入 MIME。
+  `text/html` 存储，默认 `text/plain`（skill 规则：`draft new` 默认总是显式带 `--html` 写 HTML 正文，
+  只有用户明确要求纯文本时才不写 `--html`）；`--attach` 可重复，附件以 `multipart/mixed` 写入 MIME。
 - 本地先校验字段/附件并构造 MIME（取密码前）；随后 `Sync Add`，要求整体 Status=1、逐项
   `Status=1` 且 ServerId 非空；Add 成功后执行一次 Drafts 增量 Sync 读回服务器规范化结果（附件
   `FileReference`/大小、`DateReceived`、`Read=1` 等）。读回 Sync 失败时草稿已创建：输出
@@ -573,7 +576,8 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
   ServerId（`DeletesAsMoves=0`）；成功后 **ServerId 改变**，默认序号由新行重新计算。
 - 至少给一个变更参数（`--to/--cc/--subject/--body/--body-file/--html/--text/--attach/--no-attach`），
   否则 `invalid input` 退出 1。省略字段不变；`--to ""` / `--cc ""`（空列表）清空；`--subject ""`
-  清空；`--body`/`--body-file` 省略不变；`--html`/`--text` 切换正文类型（互斥，默认保持原类型）；
+  清空；`--body`/`--body-file` 省略不变；`--html`/`--text` 切换正文类型（互斥，默认保持原类型；
+  skill 规则：默认显式 `--html` 写 HTML 正文，只有用户明确要求纯文本时才用 `--text`）；
   未给 `--attach` 保留现有附件（始终按当前 `FileReference` 经 ItemOperations Fetch 取字节，
   不信任 `local_path`），`--attach` 替换全部，
   `--no-attach` 清空（与 `--attach` 互斥）。`--body`/`--body-file` 互斥（clap）。
@@ -609,7 +613,8 @@ eas-cli draft delete <TARGET> [--id] [--local] [--json]
   取不到附件拒绝发送、不删草稿）。显示名地址按邮箱地址正确解析。复用 `send` 的 MIME / S/MIME 管线：
   `--sign`、`--encrypt`、`[smime] default_mode`、`--pfx`、`--pfx-pass-stdin`（规则同 `send`：
   `--pfx-pass-stdin` 不能与 `--dry-run` 同用，需要签名/加密且使用 pfx 身份；`--body-file` 不适用）。
-  `--bcc` 仅本次发送加入 MIME，输出只显示数量。
+  `--bcc` 仅本次发送加入 MIME，输出只显示数量。发送沿用草稿本身的正文类型；skill 规则要求
+  `draft new`/`draft edit` 默认写 HTML，因此 `draft send` 默认也是 HTML。
 - 顺序：`SendMail`（非幂等、不重试）→ HTTP 200 后对草稿执行 Sync Delete（`DeletesAsMoves=0`，此时
   才读取/bootstrap 草稿箱 SyncKey，缺失时先 bootstrap）并删本地行。SendMail 失败保留草稿并直接
   报错；SendMail 成功但删草稿失败（含 SyncKey bootstrap 失败）：**退出码 0**，`sent=true, draft_deleted=false` +

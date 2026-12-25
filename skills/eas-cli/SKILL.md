@@ -120,6 +120,12 @@ description: >-
   `--bcc <自己>`（当前账号邮箱，`eas-cli whoami` 可取；已有其它 `--bcc` 时再追加一个，不要覆盖），
   让副本回到自己的收件箱，再用 `sync` + `list -f 收件箱`/`search` 确认送达/已发出。`--dry-run` 不是
   真实发信，可带可不带；`send --eml` 与 `--bcc` 冲突，不适用此规则（原始 EML 需自带 Bcc 或另行确认）。
+- **正文默认 HTML（不要写纯文本）**：发信/回复/草稿（`send`、`send --reply-to`、`reply`、`draft new`、`draft edit`）
+  默认显式带 `--html`，`--body`/`--body-file` 写 HTML 正文（`<p>`、`<br>`、`<ul>/<li>`、`<a href>`、`<table>` 等），
+  不要省略 `--html` 或写纯文本正文。CLI 的 `send`/`reply`/`draft new` 默认是纯文本、`draft edit` 未给
+  `--html`/`--text` 时保持原类型，所以必须显式 `--html`。只有用户明确要求纯文本时才用纯文本
+  （`send`/`reply` 不加 `--html`、`draft edit --text`）。`draft send` 沿用草稿本身的内容类型
+  （新建/编辑时已写 HTML）；`send --eml`、`draft import` 原样透传原始 EML，不适用该规则。
 - **文件夹**：默认收件箱按文件夹类型 type=2 解析（`1` 只是常见 server_id 示例，不保证固定）；
   默认不带 `-f` 即是收件箱，不要硬编码 `-f 1`。`-f/--folder` 接受显示名（如 `收件箱`、
   `垃圾邮件`）、实际 server_id（以 `folders`/本地库为准）或类型名（`inbox`/`收件箱` 无同名
@@ -303,12 +309,12 @@ eas-cli export 1 -o /tmp/mail.eml --json           # 原始 MIME 导出 .eml（�
 ### 发信
 
 ```bash
-# 以下 --bcc 地址替换为当前账号邮箱（`eas-cli whoami` 查看），即 --bcc <自己>
-eas-cli send --to bob@example.com --subject "主题" --body "正文" --bcc me@example.com --dry-run
+# 以下 --bcc 地址替换为当前账号邮箱（`eas-cli whoami` 查看），即 --bcc <自己>；正文写 HTML 并显式 --html
+eas-cli send --to bob@example.com --subject "主题" --body "<p>正文</p>" --html --bcc me@example.com --dry-run
 eas-cli send --to bob@example.com,carol@example.com --cc dave@example.com \
-  --subject "周报" --body-file report.txt --attach report.pdf --bcc me@example.com --dry-run
-eas-cli send --to bob@example.com --subject "HTML" --body "<b>hi</b>" --html --bcc me@example.com
-printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-file - --bcc me@example.com
+  --subject "周报" --body-file report.html --html --attach report.pdf --bcc me@example.com --dry-run
+eas-cli send --to bob@example.com --subject "HTML" --body "<p><b>hi</b></p>" --html --bcc me@example.com
+printf '<p>body</p>\n' | eas-cli send --to bob@example.com --subject "stdin" --body-file - --html --bcc me@example.com
 ```
 
 - 必须 `--subject` + (`--body` 或 `--body-file`，二选一)；收件人至少一个（`--to/--cc/--bcc`
@@ -325,6 +331,8 @@ printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-fil
 - **真实发送默认加 `--bcc <自己>`**（当前账号邮箱）：Sent 不保存副本，只有副本回到自己收件箱后才能
   确认邮件已发出；`--bcc` 可重复，已有业务 Bcc 时再加一个自己的地址。发送后 `sync` 收件箱再按主题
   查找副本；`send --eml` 不接受 `--bcc`（与原始 EML 透传冲突）。
+- **正文默认 HTML**：总是显式传 `--html`，`--body`/`--body-file` 写 HTML；只有用户明确要求纯文本时
+  才省略 `--html` 或改纯文本。
 - S/MIME：`--sign`、`--encrypt` 或两者同用（sign-then-encrypt）；`[smime] default_mode` 仅在未给
   这两个 flag 时生效。Windows 未配置 pfx 时可使用原生证书库身份/原生 CryptoAPI。详见
   `references/smime.md`。
@@ -332,24 +340,25 @@ printf 'body\n' | eas-cli send --to bob@example.com --subject "stdin" --body-fil
 ### 回复（`reply` / `send --reply-to` / `draft new --reply-to`）
 
 ```bash
-eas-cli send --reply-to 62 --to bob@example.com --body "收到" --bcc me@example.com   # 自动 Re: 主题/引用/线程头
-eas-cli send --reply-to 62 --all --no-quote --body "收到" --bcc me@example.com
-eas-cli reply 1 --body "收到" --bcc me@example.com               # 直接发送，TARGET 规则同 read/mark
+eas-cli send --reply-to 62 --to bob@example.com --body "<p>收到</p>" --html --bcc me@example.com   # 自动 Re: 主题/引用/线程头
+eas-cli send --reply-to 62 --all --no-quote --body "<p>收到</p>" --html --bcc me@example.com
+eas-cli reply 1 --body "<p>收到</p>" --html --bcc me@example.com     # 直接发送，TARGET 规则同 read/mark
 eas-cli reply 1 --all --html --body "<p>收到</p>" --bcc secret@example.com --bcc me@example.com
-eas-cli draft new --reply-to 62 --to bob@example.com --body "回复草稿"
+eas-cli draft new --reply-to 62 --to bob@example.com --body "<p>回复草稿</p>" --html
 # 以上 me@example.com 替换为当前账号邮箱（`eas-cli whoami`）；已有业务 Bcc 时再追加自己的地址
 ```
 
 - `--reply-to` 是本地 `message.id`（非 seq/ServerId）；原邮件线程头按需 MIME Fetch 并缓存，`--dry-run` 不 Fetch。`draft new --reply-to` 的回复草稿在 `draft edit`/`draft send` 后保留线程头；不继承原邮件附件。`reply`/`send --reply-to` 自动推导收件人为空且未提供 `--bcc` 时退出 1；`draft new --reply-to` 允许空收件人/空正文。
 - 真实发送同样默认带 `--bcc <自己>`（`reply`/`send --reply-to` 都支持且可重复），用于确认邮件已发出；`--dry-run` 可带可不带。
+- **回复默认 HTML**：`reply`/`send --reply-to`/`draft new --reply-to` 都显式 `--html` 并写 HTML 正文（引用原文也会按 HTML 生成）；只有用户明确要求纯文本时才不加 `--html`。
 
 ### 草稿（`draft new/import/edit/send/delete`；固定草稿箱 Type=3，不用 `-f`）
 
 ```bash
-eas-cli draft new --to bob@example.com --subject "草稿" --body "draft body"
-eas-cli draft new --to bob@example.com --subject "HTML" --body "<b>hi</b>" --html --attach a.pdf
-eas-cli draft edit 1 --subject "改后主题" --body "edited body"
-eas-cli draft edit 1 --cc "" --text --no-attach
+eas-cli draft new --to bob@example.com --subject "草稿" --body "<p>draft body</p>" --html
+eas-cli draft new --to bob@example.com --subject "HTML" --body "<p><b>hi</b></p>" --html --attach a.pdf
+eas-cli draft edit 1 --subject "改后主题" --body "<p>edited body</p>" --html
+eas-cli draft edit 1 --cc "" --html --no-attach
 eas-cli draft send 1 --dry-run
 eas-cli draft send 1 --bcc secret@example.com --bcc me@example.com  # me@example.com 替换为当前账号邮箱
 eas-cli draft delete 1
@@ -364,15 +373,19 @@ eas-cli draft delete 1
   （`sync -f 草稿箱`/`sync --all` 都看得到旧草稿）。
 - `draft send` 真实发送默认带 `--bcc <自己>`（当前账号邮箱；与已有 `--bcc` 可同时使用），否则服务器
   不存 Sent 副本、无法确认是否发出。
+- **草稿正文默认 HTML**：`draft new` 与 `draft edit` 都显式 `--html` 并写 HTML 正文；`draft new` 不加
+  `--html` 会存成纯文本，`draft edit` 不加 `--html`/`--text` 会保持旧类型，因此不能省略。只有用户
+  明确要求纯文本时才用 `--text`/不写 `--html`。
 - 外部 S/MIME 草稿（signed/encrypted 或含 `smime.p7m`/`smime.p7s` 特征）与导入的原始 EML 草稿
   （本地 `body_state=import-incomplete`）`draft edit`/`draft send` 直接拒绝（`draft delete` 可删，
   导入草稿详见下方「EML 导入」）；草稿附件始终按当前 `FileReference` 经 ItemOperations Fetch
   取字节（不信任 `local_path`），取不到则拒绝，不会静默少附件发送。
 - `draft new` 至少给一个字段（`--to/--cc/--subject/--body/--body-file/--attach`）；写入走
   `Sync Add` + `Body.Type=4` 完整 MIME（不要期望 Email 字段单独写入）；`--html` 表示正文按
-  `text/html` 存储。
+  `text/html` 存储（skill 规则：默认总是带 `--html` 写 HTML）。
 - `draft edit` 是**替换式**：先 Add 新 MIME 草稿，成功后 Delete 旧草稿（`DeletesAsMoves=0`），
-  所以成功后 **ServerId 改变**；省略字段不变，空字符串/空列表清空，`--html`/`--text` 切换类型，
+  所以成功后 **ServerId 改变**；省略字段不变，空字符串/空列表清空，`--html`/`--text` 切换类型
+  （skill 规则：默认显式 `--html`，只有用户明确要求纯文本才用 `--text`），
   未给 `--attach` 保留现有附件、`--attach` 替换全部、`--no-attach` 清空；至少给一个变更参数。
   Add 成功但删旧失败时退出码 0，输出 `old_draft_deleted=false` + warning，不重试 Add；按提示手动
   `draft delete <旧> --id`。
